@@ -1,5 +1,6 @@
 ---
 created: "{{date:YYYY-MM-DD}}"
+domain: dev
 kind: troubleshooting # 可选枚举: troubleshooting(排障踩坑) | pattern(最佳实践/用法) | mechanism(底层原理)
 stack:
   - 待填技术栈

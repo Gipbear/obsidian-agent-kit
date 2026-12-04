@@ -27,34 +27,35 @@
 | [`docs/02-ai-integration-workflows.md`](./docs/02-ai-integration-workflows.md) | **专题二：Obsidian 结合 AI 最大化效能实战指南**（四大主流架构对比、输入→连接→内化→产出全生命周期工作流、Karpathy LLM Wiki 实践、防污染与四层隐私防御体系） |
 | [`docs/03-essential-plugins-guide.md`](./docs/03-essential-plugins-guide.md) | **专题三：非 AI 必装基础效率插件全景指南**（老插件退役避坑盘点、Bases vs Dataview vs Tasks 深度边界辨析、6 大场景精选插件与新手三阶段渐进装机路线图） |
 | [`docs/04-ai-plugins-and-mcp-comparison.md`](./docs/04-ai-plugins-and-mcp-comparison.md) | **专题四：AI 专属插件与 MCP 连接工具深度横评**（Claudian、Copilot v4、Smart Connections、YOLO / Smart Composer、Khoj、Web Clipper Interpreter、Local REST API MCP 多维对比与三类人群配装方案） |
-| [`starter-vault/`](./starter-vault/) | **开箱即用 AI 协作知识库脚手架**：内含 `AGENTS.md`、防冲突 `.gitignore`、`templates/dev-knowledge-card.md` 开发人话模板、`dsh-setup/`（**DeepSeek Harness 原生全局 Skill 与配置**）及 `DevKnowledge.base` 数据库视图 |
+| [`starter-vault/`](./starter-vault/) | **开箱即用 AI 工作操作系统脚手架**：内含 `dsh-setup/`（**DeepSeek Harness 三大全局人话 Skill：`dev-note` 技术卡、`work-sop` 职场打法卡、`daily-log` 增量工作日记**）、`templates/` 对应纯模板、`WorkOS.base` 四合一原生数据库视图（含述职高光台账）及防冲突 `.gitignore` |
 
 ---
 
 ## 快速使用脚手架（Starter Vault & DeepSeek Harness 接入）
 
-### 1. 在 DeepSeek Harness (`dsh`) 中一键挂载全局「人话沉淀」Skill
+### 1. 在 DeepSeek Harness (`dsh`) 中一键挂载三大全局「说人话」Skills
 
-无论你在哪个业务代码仓库里用 `dsh` 写代码，将 `dsh-setup` 安装到 `~/.dsh` 后，遇到值得记录的坑随时说一句「把这个坑沉淀成笔记」，`dsh` 就会自动按需加载模板并写入你的 Obsidian 草稿箱（平时写代码零额外 Token 负担）：
+将 `dsh-setup/skills/*` 安装到 `~/.dsh/skills/` 后，无论你在哪个代码仓库或日常目录下启动 `dsh`，它都会按需自动匹配对应模板（平时零额外 Token 消耗）：
 
 ```bash
 mkdir -p ~/.dsh/skills
-cp -r starter-vault/dsh-setup/skills/dev-note ~/.dsh/skills/
-# 将全局规则追加到 ~/.dsh/AGENTS.md（请先将其中的路径改为你本机真实的 Obsidian 目录）
+cp -r starter-vault/dsh-setup/skills/* ~/.dsh/skills/
+# 将全局路由规则写入 ~/.dsh/AGENTS.md（请先将其中的 ~/ObsidianVault 改为你本机真实路径）
 cat starter-vault/dsh-setup/AGENTS.global.md >> ~/.dsh/AGENTS.md
 ```
 
-启动 `dsh` 时通过 `--add-dir` 放行你的 Obsidian 草稿目录写入权限（可配成 Shell alias）：
+启动 `dsh` 时放行 Obsidian 草稿箱与日记目录的写入权限（建议配入 `~/.bashrc` 或 `~/.zshrc`）：
 
 ```bash
-dsh --profile cli --add-dir ~/ObsidianVault/40_AI_Drafts
+alias dshw='dsh --profile cli --add-dir ~/ObsidianVault/40_AI_Drafts --add-dir ~/ObsidianVault/50_Daily'
 ```
 
 ### 2. 初始化 Obsidian Vault 本地防护与原生数据库视图
 
 ```bash
+mkdir -p /path/to/your-vault/{10_Sources,20_Permanent,30_Projects,40_AI_Drafts,50_Daily,90_Archive}
 cp starter-vault/AGENTS.md /path/to/your-vault/
 cp starter-vault/.gitignore /path/to/your-vault/
-cp starter-vault/DevKnowledge.base /path/to/your-vault/
+cp starter-vault/WorkOS.base /path/to/your-vault/
 cd /path/to/your-vault && git init && git add -A && git commit -m "chore: baseline snapshot before AI integration"
 ```

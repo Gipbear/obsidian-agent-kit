@@ -1,0 +1,42 @@
+views:
+  - type: table
+    name: 全库经验卡片速查 (技术 + 职场)
+    filters:
+      and:
+        - 'domain != ""'
+    order:
+      - file.name
+      - domain
+      - kind
+      - tldr
+      - created
+  - type: kanban
+    name: 经验分类看板
+    filters:
+      and:
+        - 'domain != ""'
+    groupBy: kind
+    order:
+      - file.name
+      - domain
+      - tldr
+  - type: table
+    name: 每日工作日记时间线
+    filters:
+      and:
+        - 'type == "daily-log"'
+    order:
+      - file.name
+      - focus
+      - highlight
+      - date
+  - type: table
+    name: 述职高光台账 (Brag Doc)
+    filters:
+      and:
+        - 'type == "daily-log"'
+        - 'highlight == true'
+    order:
+      - file.name
+      - focus
+      - date

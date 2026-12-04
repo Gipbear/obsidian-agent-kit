@@ -1,4 +1,7 @@
 # Global Standing Orders (~/.dsh/AGENTS.md)
 
-- 开发经验沉淀目录：所有提炼生成的开发笔记默认写入 `~/ObsidianVault/40_AI_Drafts/`（请替换为你本机真实的 Obsidian 草稿目录绝对路径），严禁直接覆盖 `20_Permanent/` 下的人工原创笔记。
-- 知识卡片规范：每当需要将当前会话的排障经验、代码技巧或技术原理整理成 `.md` 文档时，必须先调用 `skill` 工具加载 `dev-note` 技能并严格按其 5 段式人话模板落盘，严禁自由发挥章节结构。
+- Obsidian 写入边界：经验卡片（技术卡与工作技巧卡）默认写入 `~/ObsidianVault/40_AI_Drafts/`，每日工作日记固定写入 `~/ObsidianVault/50_Daily/YYYY-MM-DD.md`（请将 `~/ObsidianVault` 替换为你本机真实路径）；未经确认严禁改写 `20_Permanent/`。
+- 技能强制路由：
+  1. 沉淀代码排障、技术用法或底层机制 -> 必须先调用 `skill` 加载 `dev-note`。
+  2. 沉淀日常工作经验、沟通汇报套路、流程 SOP 或效率技巧 -> 必须先调用 `skill` 加载 `work-sop`。
+  3. 记录或补充今日工作进展、明日待办与会议备忘 -> 必须先调用 `skill` 加载 `daily-log`（若当日文件已存在，必须先读后改做增量合并，严禁覆盖）。
