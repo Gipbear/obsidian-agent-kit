@@ -3,8 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
+  discoverSystemObsidianVaults,
   getDefaultGlobalConfigPath,
-  loadConfig,
+  selectAutoDiscoveredVault,
   writeConfigFile,
 } from "../config/loader.js";
 import { VaultSecurityGuard } from "../security/guard.js";
@@ -26,7 +27,11 @@ import {
   writeVaultNote,
   type UpdateNoteMode,
 } from "../core/notes.js";
-import { scaffoldVaultDirectories, searchVaultNotes } from "../core/vault.js";
+import {
+  loadOrBootstrapConfig,
+  scaffoldVaultDirectories,
+  searchVaultNotes,
+} from "../core/vault.js";
 import { getAdapter, listAdapters } from "../adapters/index.js";
 
 function resolveDefaultOakCliInvocation(): string {
@@ -94,18 +99,14 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     allowPositionals: true,
   });
 
-  if (!values.vault) {
-    throw new Error("请通过 --vault <路径> 指定本地 Obsidian 知识库根目录，例如: oak init --vault ~/ObsidianVault");
-  }
-
   const targetConfigPath =
     values.config ??
     (values.local
       ? path.resolve(process.cwd(), "obsidian.config.yaml")
       : getDefaultGlobalConfigPath());
 
-  if (!values.force && fs.existsSync(targetConfigPath)) {
-    const loaded = loadConfig(targetConfigPath);
+  if (!values.force && !values.vault && fs.existsSync(targetConfigPath)) {
+    const loaded = loadOrBootstrapConfig(targetConfigPath);
     const guard = new VaultSecurityGuard(loaded.config);
     const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force: false });
     if (values.json) {
@@ -115,13 +116,53 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
       return;
     }
     process.stdout.write(
-      `已存在配置文件 (${loaded.configPath})，已补齐缺失的知识库目录与视图（如需重写配置请加 --force）。\n`
+      `已存在配置文件 (${loaded.configPath})，已补齐缺失的知识库目录、视图与 Obsidian 核心插件配置（如需重写配置请加 --force）。\n`
     );
+    if (scaffolded.configuredObsidianFiles.length > 0) {
+      process.stdout.write(`对齐 Obsidian 配置: ${scaffolded.configuredObsidianFiles.join(", ")}\n`);
+    }
+    return;
+  }
+
+  let targetVaultPath = values.vault;
+  let autoDetectedVault = false;
+  if (!targetVaultPath) {
+    const discovered = discoverSystemObsidianVaults();
+    const pick = selectAutoDiscoveredVault(discovered);
+    if (pick.selected) {
+      targetVaultPath = pick.selected.path;
+      autoDetectedVault = true;
+    } else {
+      const existingList = discovered.filter((v) => v.exists);
+      const hint =
+        existingList.length > 1
+          ? `本机检测到多个 Obsidian 知识库，请通过 --vault 明确指定其中一个:\n${existingList.map((v) => `  - "${v.path}"${v.open ? " [当前打开]" : ""}`).join("\n")}`
+          : "未在本机 Obsidian 配置中探测到现成知识库，请通过 --vault <路径> 指定，例如: oak init --vault \"~/Documents/Obsidian Vault\"";
+      throw new Error(hint);
+    }
+  }
+
+  if (!values.force && fs.existsSync(targetConfigPath)) {
+    const loaded = loadOrBootstrapConfig(targetConfigPath);
+    const guard = new VaultSecurityGuard(loaded.config);
+    const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force: false });
+    if (values.json) {
+      process.stdout.write(
+        `${JSON.stringify({ reusedExistingConfig: true, configPath: loaded.configPath, vaultPath: loaded.resolvedVaultPath, ...scaffolded }, null, 2)}\n`
+      );
+      return;
+    }
+    process.stdout.write(
+      `已存在配置文件 (${loaded.configPath})，已补齐缺失的知识库目录、视图与 Obsidian 核心插件配置（如需切换 Vault 或重写配置请加 --force）。\n`
+    );
+    if (scaffolded.configuredObsidianFiles.length > 0) {
+      process.stdout.write(`对齐 Obsidian 配置: ${scaffolded.configuredObsidianFiles.join(", ")}\n`);
+    }
     return;
   }
 
   const written = writeConfigFile(targetConfigPath, {
-    vault: { path: values.vault },
+    vault: { path: targetVaultPath },
     ...(values["dsh-home"]
       ? {
           agents: {
@@ -145,6 +186,7 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     process.stdout.write(
       `${JSON.stringify(
         {
+          autoDetectedVault,
           configPath: written.configPath,
           vaultPath: written.resolvedVaultPath,
           ...scaffolded,
@@ -157,12 +199,17 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   }
 
   process.stdout.write(`配置已生成: ${written.configPath}\n`);
-  process.stdout.write(`Obsidian 知识库目录已就绪: ${written.resolvedVaultPath}\n`);
+  process.stdout.write(
+    `Obsidian 知识库目录已就绪${autoDetectedVault ? "（自动从系统 obsidian.json 识别）" : ""}: ${written.resolvedVaultPath}\n`
+  );
   if (scaffolded.createdDirs.length > 0) {
     process.stdout.write(`新建子目录: ${scaffolded.createdDirs.join(", ")}\n`);
   }
   if (scaffolded.writtenFiles.length > 0) {
     process.stdout.write(`写入库级文件: ${scaffolded.writtenFiles.join(", ")}\n`);
+  }
+  if (scaffolded.configuredObsidianFiles.length > 0) {
+    process.stdout.write(`对齐 Obsidian 核心插件配置: ${scaffolded.configuredObsidianFiles.join(", ")}\n`);
   }
   process.stdout.write(`\n下一步请运行: oak sync --agent dsh\n`);
 }
@@ -180,7 +227,7 @@ async function cmdSync(rawArgs: string[]): Promise<void> {
     allowPositionals: true,
   });
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const adapter = getAdapter(values.agent ?? "dsh");
   const result = await adapter.sync({
     config: loaded.config,
@@ -219,7 +266,7 @@ async function cmdDoctor(rawArgs: string[]): Promise<void> {
     allowPositionals: true,
   });
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend, statuses } = await resolveBackend(loaded.config, guard);
 
@@ -334,7 +381,7 @@ async function cmdCardCreate(rawArgs: string[]): Promise<void> {
   }
   const domain = values.domain as CardDomain;
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -412,7 +459,7 @@ async function cmdDailyAppend(rawArgs: string[]): Promise<void> {
     allowPositionals: true,
   });
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -457,7 +504,7 @@ async function cmdSearch(rawArgs: string[]): Promise<void> {
   });
 
   const query = positionals.join(" ");
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -495,7 +542,7 @@ async function cmdNoteList(rawArgs: string[]): Promise<void> {
     allowPositionals: true,
   });
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -531,7 +578,7 @@ async function cmdNoteRead(rawArgs: string[]): Promise<void> {
     throw new Error("请提供要读取的笔记相对路径，例如: oak note read \"40_AI_Drafts/Dev/xxx.md\"");
   }
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
   const result = await readVaultNote(guard, backend, targetPath);
@@ -580,7 +627,7 @@ async function cmdNoteWrite(rawArgs: string[]): Promise<void> {
     throw new Error("请通过 --content、--file 或 --stdin 提供笔记正文内容");
   }
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -659,7 +706,7 @@ async function cmdNoteUpdate(rawArgs: string[]): Promise<void> {
     throw new Error("请指定更新操作：局部替换 (--old/--new)、追加 (--append)、前置插入 (--prepend) 或全文替换 (--content/--file/--stdin)");
   }
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -705,7 +752,7 @@ async function cmdNoteMove(rawArgs: string[]): Promise<void> {
     throw new Error("请提供源路径与目标路径，例如: oak note move \"00_Inbox/draft.md\" \"30_Projects/draft.md\"");
   }
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -741,7 +788,7 @@ async function cmdNoteDelete(rawArgs: string[]): Promise<void> {
     throw new Error("请提供要删除的笔记相对路径，例如: oak note delete \"40_AI_Drafts/Dev/old.md\"");
   }
 
-  const loaded = loadConfig(values.config);
+  const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
   const { backend } = await resolveBackend(loaded.config, guard);
 

@@ -1,8 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { ObsidianKitConfig } from "../config/schema.js";
+import {
+  discoverSystemObsidianVaults,
+  getDefaultGlobalConfigPath,
+  loadConfig,
+  resolveConfigCandidates,
+  selectAutoDiscoveredVault,
+  writeConfigFile,
+  type LoadedConfigResult,
+} from "../config/loader.js";
 import type { ObsidianBackend } from "../backends/index.js";
-import type { VaultSecurityGuard } from "../security/guard.js";
+import { VaultSecurityGuard } from "../security/guard.js";
 import { parseMarkdownNote } from "./markdown.js";
 
 export interface VaultSearchHit {
@@ -267,11 +276,161 @@ tags:
 - 
 `;
 
-export function scaffoldVaultDirectories(
+export interface ScaffoldVaultResult {
+  createdDirs: string[];
+  writtenFiles: string[];
+  configuredObsidianFiles: string[];
+}
+
+function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+  if (!fs.existsSync(filePath)) {
+    return null;
+  }
+  try {
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function configureObsidianVaultSettings(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
   options?: { force?: boolean }
-): { createdDirs: string[]; writtenFiles: string[] } {
+): string[] {
+  const obsidianDir = path.join(guard.vaultRoot, ".obsidian");
+  fs.mkdirSync(obsidianDir, { recursive: true });
+
+  const configuredFiles: string[] = [];
+  const dailyFolder = config.vault.dirs.dailyLogs.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const templatesFolder = config.vault.dirs.templates.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const dailyTemplateRel = `${templatesFolder}/daily-work-log`;
+
+  // 1. Align .obsidian/daily-notes.json (non-destructive merge)
+  const dailyNotesPath = path.join(obsidianDir, "daily-notes.json");
+  const existingDaily = readJsonObjectSafe(dailyNotesPath);
+  if (existingDaily !== null || !fs.existsSync(dailyNotesPath)) {
+    const base = existingDaily ?? {};
+    const nextDaily: Record<string, unknown> = { ...base };
+    let changed = !fs.existsSync(dailyNotesPath);
+
+    if (options?.force || !nextDaily.folder) {
+      if (nextDaily.folder !== dailyFolder) {
+        nextDaily.folder = dailyFolder;
+        changed = true;
+      }
+    }
+    if (options?.force || !nextDaily.format) {
+      if (nextDaily.format !== "YYYY-MM-DD") {
+        nextDaily.format = "YYYY-MM-DD";
+        changed = true;
+      }
+    }
+    if (options?.force || !nextDaily.template) {
+      if (nextDaily.template !== dailyTemplateRel) {
+        nextDaily.template = dailyTemplateRel;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      fs.writeFileSync(dailyNotesPath, `${JSON.stringify(nextDaily, null, 2)}\n`, "utf8");
+      configuredFiles.push(".obsidian/daily-notes.json");
+    }
+  }
+
+  // 2. Align .obsidian/templates.json (non-destructive merge)
+  const templatesCfgPath = path.join(obsidianDir, "templates.json");
+  const existingTemplates = readJsonObjectSafe(templatesCfgPath);
+  if (existingTemplates !== null || !fs.existsSync(templatesCfgPath)) {
+    const base = existingTemplates ?? {};
+    const nextTemplates: Record<string, unknown> = { ...base };
+    let changed = !fs.existsSync(templatesCfgPath);
+
+    if (options?.force || !nextTemplates.folder) {
+      if (nextTemplates.folder !== templatesFolder) {
+        nextTemplates.folder = templatesFolder;
+        changed = true;
+      }
+    }
+    if (!nextTemplates.dateFormat) {
+      nextTemplates.dateFormat = "YYYY-MM-DD";
+      changed = true;
+    }
+    if (!nextTemplates.timeFormat) {
+      nextTemplates.timeFormat = "HH:mm";
+      changed = true;
+    }
+
+    if (changed) {
+      fs.writeFileSync(templatesCfgPath, `${JSON.stringify(nextTemplates, null, 2)}\n`, "utf8");
+      configuredFiles.push(".obsidian/templates.json");
+    }
+  }
+
+  // 3. Ensure essential core plugins (daily-notes, templates, bases, properties) are enabled if core-plugins.json exists
+  const corePluginsPath = path.join(obsidianDir, "core-plugins.json");
+  if (fs.existsSync(corePluginsPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(corePluginsPath, "utf8"));
+      const requiredPlugins = ["daily-notes", "templates", "bases", "properties"];
+      let changed = false;
+
+      if (Array.isArray(parsed)) {
+        for (const pluginId of requiredPlugins) {
+          if (!parsed.includes(pluginId)) {
+            parsed.push(pluginId);
+            changed = true;
+          }
+        }
+        if (changed) {
+          fs.writeFileSync(corePluginsPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+          configuredFiles.push(".obsidian/core-plugins.json");
+        }
+      } else if (parsed && typeof parsed === "object") {
+        const record = parsed as Record<string, unknown>;
+        for (const pluginId of requiredPlugins) {
+          if (record[pluginId] !== true) {
+            record[pluginId] = true;
+            changed = true;
+          }
+        }
+        if (changed) {
+          fs.writeFileSync(corePluginsPath, `${JSON.stringify(record, null, 2)}\n`, "utf8");
+          configuredFiles.push(".obsidian/core-plugins.json");
+        }
+      }
+    } catch {
+      // Leave user's core-plugins.json untouched if unparsable
+    }
+  }
+
+  // 4. Enable automatic WikiLink updates on rename in .obsidian/app.json unless user explicitly set it
+  const appJsonPath = path.join(obsidianDir, "app.json");
+  const existingApp = readJsonObjectSafe(appJsonPath);
+  if (existingApp !== null || !fs.existsSync(appJsonPath)) {
+    const base = existingApp ?? {};
+    if (base.alwaysUpdateLinks === undefined) {
+      const nextApp = { ...base, alwaysUpdateLinks: true };
+      fs.writeFileSync(appJsonPath, `${JSON.stringify(nextApp, null, 2)}\n`, "utf8");
+      configuredFiles.push(".obsidian/app.json");
+    }
+  }
+
+  return configuredFiles;
+}
+
+export function scaffoldVaultDirectories(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  options?: { force?: boolean; configureObsidian?: boolean }
+): ScaffoldVaultResult {
   fs.mkdirSync(guard.vaultRoot, { recursive: true });
   const createdDirs: string[] = [];
   const writtenFiles: string[] = [];
@@ -302,5 +461,45 @@ export function scaffoldVaultDirectories(
     }
   }
 
-  return { createdDirs, writtenFiles };
+  const configuredObsidianFiles =
+    options?.configureObsidian === false
+      ? []
+      : configureObsidianVaultSettings(config, guard, { force: options?.force });
+
+  return { createdDirs, writtenFiles, configuredObsidianFiles };
+}
+
+export interface BootstrapConfigResult extends LoadedConfigResult {
+  autoInitialized: boolean;
+  scaffolded?: ScaffoldVaultResult;
+}
+
+export function loadOrBootstrapConfig(explicitPath?: string, cwd = process.cwd()): BootstrapConfigResult {
+  const candidates = resolveConfigCandidates(explicitPath, cwd);
+  const existing = candidates.find((c) => fs.existsSync(c));
+  if (existing || explicitPath) {
+    const loaded = loadConfig(explicitPath, cwd);
+    return { ...loaded, autoInitialized: false };
+  }
+
+  const discovered = discoverSystemObsidianVaults();
+  const pick = selectAutoDiscoveredVault(discovered);
+  if (!pick.selected) {
+    // Delegate to loadConfig() to throw the rich diagnostic listing discovered vaults
+    const loaded = loadConfig(undefined, cwd);
+    return { ...loaded, autoInitialized: false };
+  }
+
+  const targetConfigPath = getDefaultGlobalConfigPath();
+  const written = writeConfigFile(targetConfigPath, {
+    vault: { path: pick.selected.path },
+  });
+  const guard = new VaultSecurityGuard(written.config);
+  const scaffolded = scaffoldVaultDirectories(written.config, guard, { force: false });
+
+  return {
+    ...written,
+    autoInitialized: true,
+    scaffolded,
+  };
 }

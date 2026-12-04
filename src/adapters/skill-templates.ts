@@ -239,5 +239,36 @@ ${cliWithCfg} search "关键词" --domain work --json
 拿到 \`relPosixPath\` 后，如需查看任意单篇笔记的完整正文，优先调用 \`oak_note_read\`（或运行 \`${cliWithCfg} note read "<relPosixPath>"\`）；如需列出某个子目录的笔记清单，可调用 \`oak_note_list\`（或运行 \`${cliWithCfg} note list --dir "40_AI_Drafts"\`）。`,
   };
 
-  return [devNoteSkill, workSopSkill, dailyLogSkill, vaultSearchSkill];
+  const obsidianInitSkill: CanonicalSkillSpec = {
+    name: "obsidian-init",
+    description:
+      "自动探测本机已安装的 Obsidian 知识库（obsidian.json），完成首次初始化或切换 Vault，并自动对齐 Obsidian 日记、模板与 Bases 核心插件配置。",
+    whenToUse:
+      "用户首次安装/运行本套件、询问如何配置 Obsidian、想要初始化新知识库或切换绑定另一个 Vault 时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# Obsidian 零配置初始化与核心插件对齐技能
+
+当用户首次使用、希望检查或重新对齐 Obsidian 配置、或切换目标 Vault 时执行以下步骤：
+
+## 一、 执行步骤
+
+1. **优先调用原生 \`oak_init\` 工具**（若不可用则运行终端命令 \`${oakCmd} init\`）：
+   - 不传 \`vaultPath\` 时，\`oak_init\` 会自动读取系统 \`Obsidian/obsidian.json\`，识别当前打开或唯一存在的 Vault；
+   - 若本机存在多个 Vault 且无法自动唯一确定，工具会返回 \`discoveredVaults\` 列表，此时向用户展示候选路径并询问要绑定哪一个，再传入 \`vaultPath\` 重新调用 \`oak_init\`。
+2. **自动完成的初始化内容**：
+   - 生成或复用 \`~/.config/obsidian-agent-kit/config.yaml\`；
+   - 创建 9 个标准目录（\`00_Inbox\` ~ \`99_Templates\`）、\`WorkOS.base\`（Obsidian 原生四视图总控台）、3 套卡片/日记模板、\`.gitignore\` 与 \`AGENTS.md\`；
+   - 无损对齐 Vault 内 \`.obsidian/\` 核心插件配置：开启 \`daily-notes\` / \`templates\` / \`bases\` / \`properties\`，将今日日记目录指向 \`${config.vault.dirs.dailyLogs}\`（绑定 \`${config.vault.dirs.templates}/daily-work-log\` 模板），将模板目录指向 \`${config.vault.dirs.templates}\`，并开启重命名自动更新双链（\`alwaysUpdateLinks: true\`）。
+
+\`\`\`${shellLang}
+# 自动探测本机 Obsidian 已注册的 Vault 并初始化
+${oakCmd} init
+
+# 或显式指定路径（新建或绑定指定 Vault）
+${oakCmd} init --vault "~/Documents/Obsidian Vault"
+\`\`\``,
+  };
+
+  return [obsidianInitSkill, devNoteSkill, workSopSkill, dailyLogSkill, vaultSearchSkill];
 }

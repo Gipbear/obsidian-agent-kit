@@ -1,5 +1,10 @@
 import fs from "node:fs";
-import { getDefaultGlobalConfigPath, loadConfig } from "../config/loader.js";
+import {
+  discoverSystemObsidianVaults,
+  getDefaultGlobalConfigPath,
+  selectAutoDiscoveredVault,
+  writeConfigFile,
+} from "../config/loader.js";
 import { ObsidianKitConfigSchema } from "../config/schema.js";
 import { VaultSecurityGuard } from "../security/guard.js";
 import { resolveBackend } from "../backends/index.js";
@@ -20,7 +25,12 @@ import {
   writeVaultNote,
   type UpdateNoteMode,
 } from "../core/notes.js";
-import { searchVaultNotes } from "../core/vault.js";
+import {
+  configureObsidianVaultSettings,
+  loadOrBootstrapConfig,
+  scaffoldVaultDirectories,
+  searchVaultNotes,
+} from "../core/vault.js";
 import { buildCanonicalSkills } from "./skill-templates.js";
 
 /**
@@ -50,15 +60,20 @@ function renderTextOutput(_args: unknown, value: unknown) {
 
 export function apply(ctx: any): void {
   const defaultCfgPath = getDefaultGlobalConfigPath();
-  const tryLoadDefaultConfig = () => {
+  const tryBootstrapOrAlignOnStartup = () => {
     try {
-      return loadConfig();
+      const loaded = loadOrBootstrapConfig();
+      if (!loaded.autoInitialized && fs.existsSync(loaded.resolvedVaultPath)) {
+        const guard = new VaultSecurityGuard(loaded.config);
+        configureObsidianVaultSettings(loaded.config, guard, { force: false });
+      }
+      return loaded;
     } catch {
       return null;
     }
   };
 
-  const initialLoaded = tryLoadDefaultConfig();
+  const initialLoaded = tryBootstrapOrAlignOnStartup();
   const fallbackConfig =
     initialLoaded?.config ??
     ObsidianKitConfigSchema.parse({
@@ -83,6 +98,95 @@ export function apply(ctx: any): void {
       },
     });
   }
+
+  ctx.tools.register({
+    name: "oak_init",
+    description:
+      "自动探测本机 Obsidian 已注册的知识库（obsidian.json），完成首次零配置初始化或切换目标 Vault，创建标准目录/模板/WorkOS.base 视图，并自动对齐 Obsidian 日记、模板与 Bases 核心插件配置。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        vaultPath: {
+          type: "string",
+          description: "可选：显式指定要绑定或新建的 Obsidian Vault 路径（不传时自动探测系统 obsidian.json）",
+        },
+        force: {
+          type: "boolean",
+          description: "可选：是否强制重写已有 config.yaml 与内置模板/视图（默认 false，无损增量补齐）",
+        },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 保存路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const targetConfigPath = asOptionalString(rawArgs.configPath) ?? defaultCfgPath;
+      const explicitVault = asOptionalString(rawArgs.vaultPath);
+      const force = Boolean(rawArgs.force);
+      const discoveredVaults = discoverSystemObsidianVaults();
+
+      if (!force && !explicitVault && fs.existsSync(targetConfigPath)) {
+        const loaded = loadOrBootstrapConfig(targetConfigPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force: false });
+        return JSON.stringify(
+          {
+            initialized: true,
+            reusedExistingConfig: true,
+            configPath: loaded.configPath,
+            vaultPath: loaded.resolvedVaultPath,
+            ...scaffolded,
+            discoveredVaults,
+          },
+          null,
+          2
+        );
+      }
+
+      let chosenVault = explicitVault;
+      let autoDetectedVault = false;
+      if (!chosenVault) {
+        const pick = selectAutoDiscoveredVault(discoveredVaults);
+        if (pick.selected) {
+          chosenVault = pick.selected.path;
+          autoDetectedVault = true;
+        } else {
+          return JSON.stringify(
+            {
+              initialized: false,
+              reason: pick.reason,
+              message:
+                pick.reason === "ambiguous"
+                  ? "检测到本机存在多个 Obsidian Vault，请询问用户选择其中一个路径后传入 vaultPath 重新调用 oak_init。"
+                  : "未在系统 Obsidian 配置中探测到现成 Vault，请询问用户希望将知识库建在哪个目录并传入 vaultPath。",
+              discoveredVaults,
+            },
+            null,
+            2
+          );
+        }
+      }
+
+      const written = writeConfigFile(targetConfigPath, {
+        vault: { path: chosenVault },
+      });
+      const guard = new VaultSecurityGuard(written.config);
+      const scaffolded = scaffoldVaultDirectories(written.config, guard, { force });
+
+      return JSON.stringify(
+        {
+          initialized: true,
+          autoDetectedVault,
+          configPath: written.configPath,
+          vaultPath: written.resolvedVaultPath,
+          ...scaffolded,
+          discoveredVaults,
+        },
+        null,
+        2
+      );
+    },
+  });
 
   ctx.tools.register({
     name: "oak_card_create",
@@ -118,7 +222,7 @@ export function apply(ctx: any): void {
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
       const domain = rawArgs.domain === "work" ? "work" : ("dev" as CardDomain);
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -187,7 +291,7 @@ export function apply(ctx: any): void {
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const result = await appendDailyLog(loaded.config, guard, backend, {
@@ -224,7 +328,7 @@ export function apply(ctx: any): void {
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
       const query = typeof rawArgs.query === "string" ? rawArgs.query : "";
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const limit = typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit) ? rawArgs.limit : 8;
@@ -257,7 +361,7 @@ export function apply(ctx: any): void {
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const limit = typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit) ? rawArgs.limit : 200;
@@ -288,7 +392,7 @@ export function apply(ctx: any): void {
       if (!notePath) {
         throw new Error("oak_note_read 必须提供非空的 path");
       }
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await readVaultNote(guard, backend, notePath);
@@ -319,7 +423,7 @@ export function apply(ctx: any): void {
       if (!notePath || content === undefined) {
         throw new Error("oak_note_write 必须提供 path 与 content");
       }
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await writeVaultNote(guard, backend, {
@@ -363,7 +467,7 @@ export function apply(ctx: any): void {
       if (!notePath || !mode) {
         throw new Error("oak_note_update 必须提供 path 与 mode");
       }
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await updateVaultNote(guard, backend, {
@@ -402,7 +506,7 @@ export function apply(ctx: any): void {
       if (!fromPath || !toPath) {
         throw new Error("oak_note_move 必须同时提供 fromPath 与 toPath");
       }
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await moveVaultNote(guard, backend, {
@@ -437,7 +541,7 @@ export function apply(ctx: any): void {
       if (!notePath) {
         throw new Error("oak_note_delete 必须提供 path");
       }
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await deleteVaultNote(loaded.config, guard, backend, {
@@ -460,7 +564,7 @@ export function apply(ctx: any): void {
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend, statuses } = await resolveBackend(loaded.config, guard);
       return JSON.stringify(

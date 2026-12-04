@@ -289,7 +289,8 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       oakCliInvocation: "oak",
     });
 
-    expect(syncRes.writtenFiles).toHaveLength(5);
+    expect(syncRes.writtenFiles).toHaveLength(6);
+    expect(fs.existsSync(path.join(dshHome, "skills/obsidian-init/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/dev-note/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/work-sop/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/daily-log/SKILL.md"))).toBe(true);
@@ -356,15 +357,24 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       skills: { register: (s: any) => registeredSkills.push(s) },
       tools: { register: (t: any) => registeredTools.set(t.name, t) },
     };
-    dshPlugin.apply(mockCtx);
+    const prevOakCfg = process.env.OAK_CONFIG;
+    process.env.OAK_CONFIG = cfgFile;
+    try {
+      dshPlugin.apply(mockCtx);
+    } finally {
+      if (prevOakCfg === undefined) delete process.env.OAK_CONFIG;
+      else process.env.OAK_CONFIG = prevOakCfg;
+    }
 
     expect(registeredSkills.map((s) => s.name)).toEqual([
+      "obsidian-init",
       "dev-note",
       "work-sop",
       "daily-log",
       "vault-search",
     ]);
     expect([...registeredTools.keys()]).toEqual([
+      "oak_init",
       "oak_card_create",
       "oak_daily_append",
       "oak_vault_search",
@@ -517,5 +527,99 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     expect(fs.readFileSync(path.join(vaultDir, "30_Projects/cli-note.md"), "utf8")).toContain("已替换内容");
     await runCli(["--config", cfgFile, "note", "delete", "30_Projects/cli-note.md", "--permanent", "--json"]);
     expect(fs.existsSync(path.join(vaultDir, "30_Projects/cli-note.md"))).toBe(false);
+  });
+
+  it("auto-discovers Obsidian vaults from obsidian.json on first run and aligns .obsidian core plugin settings", async () => {
+    const { loadOrBootstrapConfig } = await import("../src/core/vault.js");
+    const dshPlugin = await import("../src/adapters/dsh-plugin.js");
+
+    const root = makeTempDir("oak-autodiscover-");
+    const xdgConfig = path.join(root, "xdg-config");
+    const vaultA = path.join(root, "VaultA");
+    const vaultB = path.join(root, "VaultB");
+    fs.mkdirSync(path.join(vaultA, ".obsidian"), { recursive: true });
+    fs.mkdirSync(path.join(vaultB, ".obsidian"), { recursive: true });
+
+    // Seed an existing core-plugins.json in VaultB with bases disabled -> should be enabled non-destructively
+    fs.writeFileSync(
+      path.join(vaultB, ".obsidian", "core-plugins.json"),
+      JSON.stringify({ "file-explorer": true, "daily-notes": false, templates: false, bases: false }, null, 2),
+      "utf8"
+    );
+
+    const obsidianJsonPath = path.join(root, "obsidian.json");
+    fs.writeFileSync(
+      obsidianJsonPath,
+      JSON.stringify({
+        vaults: {
+          aaa: { path: vaultA, open: false, ts: 100 },
+          bbb: { path: vaultB, open: true, ts: 200 },
+        },
+      }),
+      "utf8"
+    );
+
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevObsJson = process.env.OBSIDIAN_APP_JSON_PATH;
+    process.env.XDG_CONFIG_HOME = xdgConfig;
+    process.env.OBSIDIAN_APP_JSON_PATH = obsidianJsonPath;
+
+    try {
+      // Zero-config first-run bootstrap picks the single open vault (VaultB)
+      const bootstrapped = loadOrBootstrapConfig(undefined, root);
+      expect(bootstrapped.autoInitialized).toBe(true);
+      expect(bootstrapped.resolvedVaultPath).toBe(path.resolve(vaultB));
+      expect(fs.existsSync(path.join(vaultB, "WorkOS.base"))).toBe(true);
+
+      const dailyCfg = JSON.parse(fs.readFileSync(path.join(vaultB, ".obsidian/daily-notes.json"), "utf8"));
+      expect(dailyCfg).toEqual({
+        folder: "50_Daily",
+        format: "YYYY-MM-DD",
+        template: "99_Templates/daily-work-log",
+      });
+
+      const templatesCfg = JSON.parse(fs.readFileSync(path.join(vaultB, ".obsidian/templates.json"), "utf8"));
+      expect(templatesCfg.folder).toBe("99_Templates");
+
+      const corePlugins = JSON.parse(fs.readFileSync(path.join(vaultB, ".obsidian/core-plugins.json"), "utf8"));
+      expect(corePlugins["file-explorer"]).toBe(true);
+      expect(corePlugins["daily-notes"]).toBe(true);
+      expect(corePlugins.templates).toBe(true);
+      expect(corePlugins.bases).toBe(true);
+
+      const appCfg = JSON.parse(fs.readFileSync(path.join(vaultB, ".obsidian/app.json"), "utf8"));
+      expect(appCfg.alwaysUpdateLinks).toBe(true);
+
+      // Ambiguous multi-open vault check via oak_init when config doesn't exist yet
+      const altCfgPath = path.join(root, "fresh-config.yaml");
+      fs.writeFileSync(
+        obsidianJsonPath,
+        JSON.stringify({
+          vaults: {
+            aaa: { path: vaultA, open: true, ts: 100 },
+            bbb: { path: vaultB, open: true, ts: 200 },
+          },
+        }),
+        "utf8"
+      );
+
+      const registeredTools = new Map<string, any>();
+      dshPlugin.apply({
+        skills: { register: () => {} },
+        tools: { register: (t: any) => registeredTools.set(t.name, t) },
+      });
+
+      const initAmbiguous = JSON.parse(
+        await registeredTools.get("oak_init").execute({ configPath: altCfgPath })
+      );
+      expect(initAmbiguous.initialized).toBe(false);
+      expect(initAmbiguous.reason).toBe("ambiguous");
+      expect(initAmbiguous.discoveredVaults).toHaveLength(2);
+    } finally {
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevObsJson === undefined) delete process.env.OBSIDIAN_APP_JSON_PATH;
+      else process.env.OBSIDIAN_APP_JSON_PATH = prevObsJson;
+    }
   });
 });
