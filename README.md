@@ -27,23 +27,34 @@
 | [`docs/02-ai-integration-workflows.md`](./docs/02-ai-integration-workflows.md) | **专题二：Obsidian 结合 AI 最大化效能实战指南**（四大主流架构对比、输入→连接→内化→产出全生命周期工作流、Karpathy LLM Wiki 实践、防污染与四层隐私防御体系） |
 | [`docs/03-essential-plugins-guide.md`](./docs/03-essential-plugins-guide.md) | **专题三：非 AI 必装基础效率插件全景指南**（老插件退役避坑盘点、Bases vs Dataview vs Tasks 深度边界辨析、6 大场景精选插件与新手三阶段渐进装机路线图） |
 | [`docs/04-ai-plugins-and-mcp-comparison.md`](./docs/04-ai-plugins-and-mcp-comparison.md) | **专题四：AI 专属插件与 MCP 连接工具深度横评**（Claudian、Copilot v4、Smart Connections、YOLO / Smart Composer、Khoj、Web Clipper Interpreter、Local REST API MCP 多维对比与三类人群配装方案） |
-| [`starter-vault/`](./starter-vault/) | **开箱即用 AI 协作知识库脚手架**：内含可直接复制到你本地 Obsidian 根目录的 `AGENTS.md` 协作宪章、`CLAUDE.md` 引用文件、防冲突 `.gitignore`、`templates/dev-knowledge-card.md` 开发经验人话模板、`prompts/deepseek-v4.1-flash-note-generator.md` 专属提示词与 `DevKnowledge.base` 原生数据库视图 |
+| [`starter-vault/`](./starter-vault/) | **开箱即用 AI 协作知识库脚手架**：内含 `AGENTS.md`、防冲突 `.gitignore`、`templates/dev-knowledge-card.md` 开发人话模板、`dsh-setup/`（**DeepSeek Harness 原生全局 Skill 与配置**）及 `DevKnowledge.base` 数据库视图 |
 
 ---
 
-## 快速使用脚手架（Starter Vault Template）
+## 快速使用脚手架（Starter Vault & DeepSeek Harness 接入）
 
-如果你准备将本地现有的 Obsidian 知识库接入 Cursor 或 Claude Code，可将 [`starter-vault/`](./starter-vault/) 下的配置文件复制到你的 Vault 根目录：
+### 1. 在 DeepSeek Harness (`dsh`) 中一键挂载全局「人话沉淀」Skill
+
+无论你在哪个业务代码仓库里用 `dsh` 写代码，将 `dsh-setup` 安装到 `~/.dsh` 后，遇到值得记录的坑随时说一句「把这个坑沉淀成笔记」，`dsh` 就会自动按需加载模板并写入你的 Obsidian 草稿箱（平时写代码零额外 Token 负担）：
+
+```bash
+mkdir -p ~/.dsh/skills
+cp -r starter-vault/dsh-setup/skills/dev-note ~/.dsh/skills/
+# 将全局规则追加到 ~/.dsh/AGENTS.md（请先将其中的路径改为你本机真实的 Obsidian 目录）
+cat starter-vault/dsh-setup/AGENTS.global.md >> ~/.dsh/AGENTS.md
+```
+
+启动 `dsh` 时通过 `--add-dir` 放行你的 Obsidian 草稿目录写入权限（可配成 Shell alias）：
+
+```bash
+dsh --profile cli --add-dir ~/ObsidianVault/40_AI_Drafts
+```
+
+### 2. 初始化 Obsidian Vault 本地防护与原生数据库视图
 
 ```bash
 cp starter-vault/AGENTS.md /path/to/your-vault/
-cp starter-vault/CLAUDE.md /path/to/your-vault/
 cp starter-vault/.gitignore /path/to/your-vault/
-```
-
-随后在你的 Vault 目录初始化 Git 快照即可安全起步：
-
-```bash
-cd /path/to/your-vault
-git init && git add -A && git commit -m "chore: baseline snapshot before AI integration"
+cp starter-vault/DevKnowledge.base /path/to/your-vault/
+cd /path/to/your-vault && git init && git add -A && git commit -m "chore: baseline snapshot before AI integration"
 ```
