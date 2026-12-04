@@ -82,11 +82,11 @@ export class DshAdapter implements AgentAdapter {
         "# Obsidian Agent Kit 全局路由规则（由 `oak sync --agent dsh` 自动维护）",
         "",
         `- 本地 Obsidian 知识库根目录：\`${ctx.resolvedVaultPath}\`（禁止直接改写 \`${ctx.config.security.readOnlyDirs.join("`、`")}\`，严禁访问 \`${ctx.config.security.denyDirs.join("`、`")}\`）。`,
-        "- 经验与日志工具路由：",
-        "  1. 沉淀代码排障、技术方案或底层机制 -> 调用 `skill` 加载 `dev-note` 并通过 `oak card create --domain dev` 落盘。",
-        "  2. 沉淀日常工作经验、沟通套路或流程 SOP -> 调用 `skill` 加载 `work-sop` 并通过 `oak card create --domain work` 落盘。",
-        "  3. 记录或补充今日工作日记、待办与会议备忘 -> 调用 `skill` 加载 `daily-log` 并通过 `oak daily append` 增量更新。",
-        "  4. 检索过往踩坑记录或工作打法 -> 调用 `skill` 加载 `vault-search`。",
+        "- 经验与日志工具路由（若存在原生 `oak_*` 工具优先调用，支持在 `dsh-remote` 远程会话中直接跨端落盘本机 Obsidian；否则调用 `oak` CLI）：",
+        "  1. 沉淀代码排障、技术方案或底层机制 -> 调用 `skill` 加载 `dev-note`，通过 `oak_card_create`（`domain: \"dev\"`）或 `oak card create --domain dev` 落盘。",
+        "  2. 沉淀日常工作经验、沟通套路或流程 SOP -> 调用 `skill` 加载 `work-sop`，通过 `oak_card_create`（`domain: \"work\"`）或 `oak card create --domain work` 落盘。",
+        "  3. 记录或补充今日工作日记、待办与会议备忘 -> 调用 `skill` 加载 `daily-log`，通过 `oak_daily_append` 或 `oak daily append` 增量更新。",
+        "  4. 检索过往踩坑记录或工作打法 -> 调用 `skill` 加载 `vault-search`，通过 `oak_vault_search` 或 `oak search` 查询。",
       ].join("\n");
 
       const updated = upsertManagedAgentsBlock(existing, managedBody);

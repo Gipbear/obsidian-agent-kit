@@ -205,26 +205,54 @@ export class LocalRestApiBackend implements ObsidianBackend {
   }
 }
 
-export function probeObsidianCli(config: ObsidianKitConfig): BackendStatus {
-  const bin = config.backend.obsidianCli.bin;
-  try {
-    const output = execFileSync(bin, ["--version"], {
-      timeout: config.backend.obsidianCli.timeoutMs,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    return {
-      kind: "obsidian-cli",
-      available: true,
-      detail: `检测到官方 CLI (${bin}: ${output || "available"})`,
-    };
-  } catch {
-    return {
-      kind: "obsidian-cli",
-      available: false,
-      detail: `本机未检测到运行中的 ${bin} 命令（离线状态下将自动使用安全文件引擎）`,
-    };
+function resolveObsidianCliCandidates(configuredBin: string): string[] {
+  const candidates = [configuredBin];
+  if (process.platform === "win32" && configuredBin === "obsidian") {
+    const localAppData = process.env.LOCALAPPDATA;
+    if (localAppData) {
+      const winShim = path.join(localAppData, "Programs", "Obsidian", "Obsidian.com");
+      if (fs.existsSync(winShim)) {
+        candidates.push(winShim);
+      }
+    }
   }
+  return candidates;
+}
+
+export function probeObsidianCli(config: ObsidianKitConfig): BackendStatus {
+  const candidates = resolveObsidianCliCandidates(config.backend.obsidianCli.bin);
+  let disabledShimDetail: string | null = null;
+
+  for (const bin of candidates) {
+    try {
+      const output = execFileSync(bin, ["version"], {
+        timeout: config.backend.obsidianCli.timeoutMs,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+
+      if (/not enabled/i.test(output)) {
+        disabledShimDetail = `检测到 Obsidian CLI 入口 (${bin})，但尚未在 Obsidian「设置 -> 通用 -> 高级 -> 命令行界面」中开启（当前自动使用安全文件引擎）`;
+        continue;
+      }
+
+      return {
+        kind: "obsidian-cli",
+        available: true,
+        detail: `检测到官方 CLI (${bin}: ${output || "available"})`,
+      };
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return {
+    kind: "obsidian-cli",
+    available: false,
+    detail:
+      disabledShimDetail ??
+      `本机未检测到已启用的 ${config.backend.obsidianCli.bin} 命令（离线状态下将自动使用安全文件引擎）`,
+  };
 }
 
 export class ObsidianCliBackend extends FilesystemBackend {

@@ -95,9 +95,12 @@ export class VaultSecurityGuard {
   }
 
   private matchesAnyPrefix(relPosixPath: string, prefixes: string[]): boolean {
-    for (const prefix of prefixes) {
-      if (!prefix) continue;
-      if (relPosixPath === prefix || relPosixPath.startsWith(`${prefix}/`)) {
+    const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+    const target = caseInsensitive ? relPosixPath.toLowerCase() : relPosixPath;
+    for (const rawPrefix of prefixes) {
+      if (!rawPrefix) continue;
+      const prefix = caseInsensitive ? rawPrefix.toLowerCase() : rawPrefix;
+      if (target === prefix || target.startsWith(`${prefix}/`)) {
         return true;
       }
     }

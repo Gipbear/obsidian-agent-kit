@@ -1,13 +1,83 @@
 import type { ObsidianKitConfig } from "../config/schema.js";
 import type { CanonicalSkillSpec } from "./types.js";
 
+function renderStdinPipeExample(
+  cliWithCfg: string,
+  subcommand: string,
+  markdownTemplate: string,
+  platform: NodeJS.Platform
+): string {
+  if (platform === "win32") {
+    const fileSubcmd = subcommand.replace("--stdin", '--file "$tmpCard" --delete-file');
+    return [
+      "（Windows PowerShell 推荐通过 UTF-8 临时文件传入，彻底规避 PowerShell 5.1 管道编码乱码与内嵌代码转义冲突）：",
+      "```powershell",
+      '$tmpCard = Join-Path $env:TEMP "oak-card-draft.md"',
+      "[System.IO.File]::WriteAllText($tmpCard, @'",
+      markdownTemplate,
+      "'@, [System.Text.UTF8Encoding]::new($false))",
+      `${cliWithCfg} ${fileSubcmd}`,
+      "```",
+      "*（注：若卡片正文代码示例中恰好包含顶格的 `'@`，也可先用内置 `write` 工具把草稿写到临时文件，再执行上方最后一行 `oak ... --file` 命令）*",
+    ].join("\n");
+  }
+
+  return [
+    "```bash",
+    `cat <<'__OAK_CARD_EOF__' | ${cliWithCfg} ${subcommand}`,
+    markdownTemplate,
+    "__OAK_CARD_EOF__",
+    "```",
+  ].join("\n");
+}
+
 export function buildCanonicalSkills(
   config: ObsidianKitConfig,
   oakCmd: string,
-  configPath: string
+  configPath: string,
+  platform: NodeJS.Platform = process.platform
 ): CanonicalSkillSpec[] {
   const cliWithCfg = `${oakCmd} --config "${configPath}"`;
   const bannedList = config.notes.forbiddenPhrases.map((w) => `「${w}」`).join("");
+  const cont = platform === "win32" ? "`" : "\\";
+  const shellLang = platform === "win32" ? "powershell" : "bash";
+
+  const devCardMarkdown = `---
+kind: troubleshooting
+stack:
+  - Python
+tags:
+  - bugfix
+tldr: 一句话人话结论（不超过45字）
+---
+
+# [现象/动作 + 核心技术点]
+
+> [!abstract] 一句话人话结论
+> 遇到 **【具体症状或需求】** 时，别 **【踩坑做法】**，直接 **【正确做法】**；因为 **【一句大白话本质原因】**。
+
+## 1. 什么时候会用到 / 撞见它？
+
+- **触发场景**：（1-2句话说明写什么功能、什么环境下遇到）
+- **典型症状 / 报错**：（保留原始英文报错关键词或肉眼可见异常）
+
+## 2. 直接抄的解法（最小可用代码）
+
+（给出 \`[反例 - 踩坑写法]\` 与 \`[正例 - 推荐写法]\` 最小代码或命令对比）
+
+## 3. 为什么会这样？（大白话底层逻辑）
+
+1. **直觉误区**：我们原本以为……
+2. **底层真相**：实际上底层是这么干的……（说白了就是……，最多3-4步因果链）
+
+## 4. 边界与踩坑红线
+
+- **适用前提**：（版本、环境或配置前提；未验证写“待实测确认”）
+- **什么时候别这么干**：（副作用或不适用场景）
+
+## 5. 关联卡片
+
+- [[核心技术概念]]`;
 
   const devNoteSkill: CanonicalSkillSpec = {
     name: "dev-note",
@@ -19,82 +89,30 @@ export function buildCanonicalSkills(
     disableModelInvocation: false,
     bodyMarkdown: `# 开发技术「说人话」卡片沉淀技能
 
-你必须使用 \`obsidian-agent-kit\` 的确定性命令行工具落盘，严禁手动猜测目录或自由发挥章节标题。
+你必须使用 \`obsidian-agent-kit\` 的确定性工具落盘，严禁手动猜测目录或自由发挥章节标题。
+> **优先通道**：若当前会话工具列表中已注册 \`oak_card_create\` / \`oak_vault_search\` 工具（例如在安装 DSH 插件或连接远程 Ubuntu 时），**直接调用原生工具**落盘本地 Obsidian，无需执行终端命令。
 
 ## 一、 标准执行步骤
 
-1. **先查重（可选）**：若不确定库内是否已有同类卡片，先运行：
-   \`\`\`bash
+1. **先查重（可选）**：优先调用 \`oak_vault_search\`，或在本地终端运行：
+   \`\`\`${shellLang}
    ${cliWithCfg} search "关键词" --domain dev --json
    \`\`\`
 2. **提炼并脱敏**：从当前会话提取真实报错、改前 vs 改后核心代码（剥离业务私有函数名与真实密钥，浓缩为 15 行内最小通用示例）以及底层机制。
-3. **调用确定性命令校验并落盘**（自动校验 5 段式标题、拦截禁用官腔与泄露密钥、自动补全库内 \`[[双链]]\`）：
-   \`\`\`bash
-   cat <<'EOF' | ${cliWithCfg} card create --domain dev --stdin
-   ---
-   kind: troubleshooting
-   stack:
-     - TypeScript
-   tags:
-     - bugfix
-   tldr: 一句话人话结论（不超过45字）
-   ---
-
-   # [现象/动作 + 核心技术点]
-
-   > [!abstract] 一句话人话结论
-   > 遇到 **【具体症状或需求】** 时，别 **【踩坑做法】**，直接 **【正确做法】**；因为 **【一句大白话本质原因】**。
-
-   ## 1. 什么时候会用到 / 撞见它？
-
-   - **触发场景**：（1-2句话说明写什么功能、什么环境下遇到）
-   - **典型症状 / 报错**：（保留原始英文报错关键词或肉眼可见异常）
-
-   ## 2. 直接抄的解法（最小可用代码）
-
-   （给出 \`[反例 - 踩坑写法]\` 与 \`[正例 - 推荐写法]\` 最小代码或命令对比）
-
-   ## 3. 为什么会这样？（大白话底层逻辑）
-
-   1. **直觉误区**：我们原本以为……
-   2. **底层真相**：实际上底层是这么干的……（说白了就是……，最多3-4步因果链）
-
-   ## 4. 边界与踩坑红线
-
-   - **适用前提**：（版本、环境或配置前提；未验证写“待实测确认”）
-   - **什么时候别这么干**：（副作用或不适用场景）
-
-   ## 5. 关联卡片
-
-   - [[核心技术概念]]
-   EOF
-   \`\`\`
+3. **确定性校验并落盘**（自动校验 5 段式标题、拦截禁用官腔与泄露密钥、自动补全库内 \`[[双链]]\`）：
+   - **方式 A（推荐，若 \`oak_card_create\` 工具可用）**：直接传入 \`domain: "dev"\` 与结构化字段（或 \`rawMarkdown\`）。
+   - **方式 B（本地终端 CLI）**：
+${renderStdinPipeExample(cliWithCfg, "card create --domain dev --stdin", devCardMarkdown, platform)}
    *（注：\`kind\` 仅限 \`troubleshooting\` / \`pattern\` / \`mechanism\` 三选一）*
 
 ## 二、 文风硬约束（针对 DeepSeek-V4.1-Flash）
 
-- **严禁增删或改名 \`## 1.\` 至 \`## 5.\` 标题**（否则 \`oak card create\` 会直接报错拦截）。
+- **严禁增删或改名 \`## 1.\` 至 \`## 5.\` 标题**（否则 \`oak\` 会直接报错拦截）。
 - **禁用词黑名单**：全文禁止出现 ${bannedList}。
 - **人话校准**：不说“状态引用未能响应式同步导致脏读”，直说“\`useEffect\` 漏写依赖项，定时器里拿到的永远是第一帧的旧值 \`0\`”。`,
   };
 
-  const workSopSkill: CanonicalSkillSpec = {
-    name: "work-sop",
-    description:
-      "将日常工作经验、跨部门沟通套路、需求评审防坑、项目复盘或效率技巧通过 oak 工具沉淀为去官腔的 Obsidian 实战打法卡（SOP）。",
-    whenToUse:
-      "用户希望沉淀非纯代码类的工作方法、沟通话术、推进流程、故障复盘或办公技巧时调用。",
-    userInvocable: true,
-    disableModelInvocation: false,
-    bodyMarkdown: `# 日常工作经验与实战技巧（SOP）沉淀技能
-
-拒绝周报官腔与“加强沟通、提高重视”等正确的废话，产出一张**下次遇到同类局面 10 秒就能照着抄作业**的实战卡片，并通过 \`oak\` 工具落盘。
-
-## 一、 调用确定性命令校验并落盘
-
-\`\`\`bash
-cat <<'EOF' | ${cliWithCfg} card create --domain work --stdin
----
+  const workSopMarkdown = `---
 kind: sop
 tags:
   - work-sop
@@ -129,9 +147,26 @@ tldr: 一句话实战口诀（45字以内，写具体动作而非口号）
 
 ## 5. 关联卡片
 
-- [[相关流程或项目]]
-EOF
-\`\`\`
+- [[相关流程或项目]]`;
+
+  const workSopSkill: CanonicalSkillSpec = {
+    name: "work-sop",
+    description:
+      "将日常工作经验、跨部门沟通套路、需求评审防坑、项目复盘或效率技巧通过 oak 工具沉淀为去官腔的 Obsidian 实战打法卡（SOP）。",
+    whenToUse:
+      "用户希望沉淀非纯代码类的工作方法、沟通话术、推进流程、故障复盘或办公技巧时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# 日常工作经验与实战技巧（SOP）沉淀技能
+
+拒绝周报官腔与“加强沟通、提高重视”等正确的废话，产出一张**下次遇到同类局面 10 秒就能照着抄作业**的实战卡片，并通过 \`oak\` 落盘。
+
+## 一、 确定性校验并落盘
+
+- **方式 A（推荐，若 \`oak_card_create\` 原生工具可用）**：直接调用 \`oak_card_create\`，传入 \`domain: "work"\` 与对应字段（即使当前连接在远程 Ubuntu 也能直接写入本机 Obsidian）。
+- **方式 B（本地终端 CLI）**：
+
+${renderStdinPipeExample(cliWithCfg, "card create --domain work --stdin", workSopMarkdown, platform)}
 *（注：\`kind\` 仅限 \`sop\` / \`communication\` / \`retro\` / \`efficiency\` 四选一）*
 
 ## 二、 反周报黑话禁令
@@ -150,19 +185,20 @@ EOF
     disableModelInvocation: false,
     bodyMarkdown: `# 每日工作日记（增量合并模式）
 
-严禁手动用通用 \`write\` 覆盖当日日记！必须调用 \`oak daily append\`，它会自动读取当天已有的 \`YYYY-MM-DD.md\`，在 4 个固定板块内去重追加并勾选已完成事项，100% 保护早些时候记下的内容。
+严禁手动用通用 \`write\` 覆盖当日日记！必须调用 \`oak_daily_append\` 原生工具或 \`oak daily append\` 命令，它会自动读取当天已有的 \`YYYY-MM-DD.md\`，在 4 个固定板块内去重追加并勾选已完成事项，100% 保护早些时候记下的内容。
 
-## 一、 命令调用格式
+## 一、 调用方式
 
-根据用户口述或当前刚刚完成的代码改动，组装对应参数执行（每个列表型参数均可重复传入多次）：
+- **方式 A（推荐，若 \`oak_daily_append\` 原生工具可用）**：直接传入 \`focus\`、\`progress\`、\`doneMatches\`、\`todos\`、\`insights\`、\`memos\`、\`highlight\`。
+- **方式 B（本地终端 CLI，每个列表型参数均可重复传入多次）**：
 
-\`\`\`bash
-${cliWithCfg} daily append \\
-  --focus "今日核心主线（25字以内）" \\
-  --progress "[模块名] 具体完成结果与量化数字（禁写‘积极参与、深入排查’等虚词）" \\
-  --done "已完成待办的匹配关键词（自动将早上的 [ ] 勾选为 [x]）" \\
-  --todo "找谁 / 干什么 / 期望截止时间（明早打开直接干）" \\
-  --insight "今日踩坑或新技巧速记 -> 建议拆卡：[[建议卡片标题]]" \\
+\`\`\`${shellLang}
+${cliWithCfg} daily append ${cont}
+  --focus "今日核心主线（25字以内）" ${cont}
+  --progress "[模块名] 具体完成结果与量化数字（禁写‘积极参与、深入排查’等虚词）" ${cont}
+  --done "已完成待办的匹配关键词（自动将早上的 [ ] 勾选为 [x]）" ${cont}
+  --todo "找谁 / 干什么 / 期望截止时间（明早打开直接干）" ${cont}
+  --insight "今日踩坑或新技巧速记 -> 建议拆卡：[[建议卡片标题]]" ${cont}
   --memo "[会议/沟通留痕] 谁拍板了什么决定或口头排期"
 \`\`\`
 
@@ -171,7 +207,7 @@ ${cliWithCfg} daily append \\
 
 ## 二、 拆卡联动建议
 
-执行完毕后，若 \`--insight\` 中包含值得长期复用的技术坑或工作打法，可在回复末尾简短提醒用户：「如需将其中某条经验拆分为独立知识卡片，直接告诉我就行。」`,
+执行完毕后，若 \`insights\` 中包含值得长期复用的技术坑或工作打法，可在回复末尾简短提醒用户：「如需将其中某条经验拆分为独立知识卡片，直接告诉我就行。」`,
   };
 
   const vaultSearchSkill: CanonicalSkillSpec = {
@@ -184,9 +220,12 @@ ${cliWithCfg} daily append \\
     disableModelInvocation: false,
     bodyMarkdown: `# Obsidian 知识库检索技能
 
-当需要调取用户过往沉淀的开发排障经验、工作 SOP 或历史工作日记时，运行以下命令：
+当需要调取用户过往沉淀的开发排障经验、工作 SOP 或历史工作日记时：
 
-\`\`\`bash
+- **优先方式**：若 \`oak_vault_search\` 原生工具可用（支持带 \`readTopHit: true\` 直接返回最佳命中卡片全文），直接调用该工具。
+- **本地终端 CLI**：
+
+\`\`\`${shellLang}
 # 全库检索（跳过 Private / Finance 等隐私黑名单目录）
 ${cliWithCfg} search "关键词1 关键词2" --limit 8 --json
 

@@ -306,6 +306,7 @@ async function cmdCardCreate(rawArgs: string[]): Promise<void> {
       links: { type: "string" },
       stdin: { type: "boolean", default: false },
       file: { type: "string" },
+      "delete-file": { type: "boolean", default: false },
       strict: { type: "boolean", default: false },
       overwrite: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
@@ -324,8 +325,9 @@ async function cmdCardCreate(rawArgs: string[]): Promise<void> {
 
   let result;
   if (values.stdin || values.file) {
-    const rawMarkdown = values.file
-      ? fs.readFileSync(path.resolve(values.file), "utf8")
+    const resolvedInputFile = values.file ? path.resolve(values.file) : undefined;
+    const rawMarkdown = resolvedInputFile
+      ? fs.readFileSync(resolvedInputFile, "utf8")
       : readStdinSync();
     result = await saveValidatedRawCard(loaded.config, guard, backend, {
       domain,
@@ -334,6 +336,9 @@ async function cmdCardCreate(rawArgs: string[]): Promise<void> {
       strictStyle: values.strict,
       overwrite: values.overwrite,
     });
+    if (resolvedInputFile && values["delete-file"] && fs.existsSync(resolvedInputFile)) {
+      fs.unlinkSync(resolvedInputFile);
+    }
   } else {
     if (!values.title || !values.tldr || !values.scenario || !values.solution || !values.rationale || !values.boundaries) {
       throw new Error(
@@ -463,44 +468,77 @@ async function cmdSearch(rawArgs: string[]): Promise<void> {
   }
 }
 
+function extractLeadingGlobalArgs(argv: string[]): { remaining: string[]; globalConfig?: string } {
+  const remaining: string[] = [];
+  let globalConfig: string | undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    if (token === "--config" && i + 1 < argv.length) {
+      globalConfig = argv[i + 1];
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--config=")) {
+      globalConfig = token.slice("--config=".length);
+      continue;
+    }
+    remaining.push(token);
+  }
+
+  return { remaining, globalConfig };
+}
+
+function injectGlobalConfig(subArgs: string[], globalConfig?: string): string[] {
+  if (!globalConfig) {
+    return subArgs;
+  }
+  if (subArgs.includes("--config") || subArgs.some((arg) => arg.startsWith("--config="))) {
+    return subArgs;
+  }
+  return ["--config", globalConfig, ...subArgs];
+}
+
 export async function runCli(argv = process.argv.slice(2)): Promise<void> {
-  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
+  const { remaining, globalConfig } = extractLeadingGlobalArgs(argv);
+
+  if (remaining.length === 0 || remaining[0] === "-h" || remaining[0] === "--help") {
     printHelp();
     return;
   }
 
-  const [first, second, ...rest] = argv;
+  const [first, second, ...rest] = remaining;
   if (second === "-h" || second === "--help") {
     printHelp();
     return;
   }
 
   if (first === "init") {
-    await cmdInit(argv.slice(1));
+    await cmdInit(injectGlobalConfig(remaining.slice(1), globalConfig));
     return;
   }
   if (first === "sync") {
-    await cmdSync(argv.slice(1));
+    await cmdSync(injectGlobalConfig(remaining.slice(1), globalConfig));
     return;
   }
   if (first === "doctor") {
-    await cmdDoctor(argv.slice(1));
+    await cmdDoctor(injectGlobalConfig(remaining.slice(1), globalConfig));
     return;
   }
   if (first === "adapters") {
-    await cmdAdapters(argv.slice(1));
+    await cmdAdapters(remaining.slice(1));
     return;
   }
   if (first === "card" && second === "create") {
-    await cmdCardCreate(rest);
+    await cmdCardCreate(injectGlobalConfig(rest, globalConfig));
     return;
   }
   if (first === "daily" && second === "append") {
-    await cmdDailyAppend(rest);
+    await cmdDailyAppend(injectGlobalConfig(rest, globalConfig));
     return;
   }
   if (first === "search") {
-    await cmdSearch(argv.slice(1));
+    await cmdSearch(injectGlobalConfig(remaining.slice(1), globalConfig));
     return;
   }
 

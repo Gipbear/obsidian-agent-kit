@@ -7,13 +7,30 @@
     "oak": "./bin/oak.js",
     "obsidian-agent-kit": "./bin/oak.js"
   },
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./dsh": "./dist/dsh.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "files": [
     "bin",
     "dist",
-    "obsidian.config.example.yaml"
+    "!dist/*.tgz",
+    "cordis.patch.yml",
+    "obsidian.config.example.yaml",
+    "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/bundle-dsh.mjs",
+    "pack:dsh": "npm run build && npm pack --pack-destination dist",
     "dev": "tsx src/cli/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

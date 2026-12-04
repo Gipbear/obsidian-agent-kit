@@ -300,4 +300,88 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       openCode.sync({ config, configPath, resolvedVaultPath, oakCliInvocation: "oak" })
     ).rejects.toThrow(/二期规划预留接口/);
   });
+
+  it("supports leading --config before CLI subcommands and registers native DSH plugin tools", async () => {
+    const { runCli } = await import("../src/cli/index.js");
+    const dshPlugin = await import("../src/adapters/dsh-plugin.js");
+
+    const root = makeTempDir("oak-cli-plugin-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+
+    await runCli(["init", "--vault", vaultDir, "--config", cfgFile, "--json"]);
+    await runCli([
+      "--config",
+      cfgFile,
+      "daily",
+      "append",
+      "--date",
+      "2026-12-04",
+      "--focus",
+      "本地联调验证",
+      "--progress",
+      "修复 CLI 前置 --config 参数解析",
+      "--json",
+    ]);
+
+    expect(fs.existsSync(path.join(vaultDir, "50_Daily/2026-12-04.md"))).toBe(true);
+
+    // Case-insensitive deny check on Windows/macOS
+    if (process.platform === "win32" || process.platform === "darwin") {
+      const { config } = loadConfig(cfgFile);
+      const guard = new VaultSecurityGuard(config);
+      expect(() => guard.assertCanRead("private/secret.md")).toThrow(/隐私黑名单拦截/);
+      expect(() => guard.assertCanWrite("20_permanent/note.md")).toThrow(/只读目录保护拦截/);
+    }
+
+    // Native DSH host plugin registration & execution
+    const registeredSkills: any[] = [];
+    const registeredTools = new Map<string, any>();
+    const mockCtx = {
+      effect: (fn: () => void) => fn(),
+      skills: { register: (s: any) => registeredSkills.push(s) },
+      tools: { register: (t: any) => registeredTools.set(t.name, t) },
+    };
+    dshPlugin.apply(mockCtx);
+
+    expect(registeredSkills.map((s) => s.name)).toEqual([
+      "dev-note",
+      "work-sop",
+      "daily-log",
+      "vault-search",
+    ]);
+    expect([...registeredTools.keys()]).toEqual([
+      "oak_card_create",
+      "oak_daily_append",
+      "oak_vault_search",
+      "oak_doctor",
+    ]);
+
+    const cardOut = JSON.parse(
+      await registeredTools.get("oak_card_create").execute({
+        configPath: cfgFile,
+        domain: "dev",
+        kind: "troubleshooting",
+        title: "PowerShell管道UTF8乱码踩坑",
+        tldr: "PowerShell 5.1 管道默认非UTF8，必须显式设置 OutputEncoding 或走原生工具",
+        scenario: "- Windows 下通过管道传中文 Markdown 出现问号乱码",
+        solution: "优先调用 oak_card_create 原生工具，或在 PowerShell 设置 UTF8Encoding($false)",
+        rationale: "PowerShell 5.1 向外部进程写 stdin 默认采用系统活动代码页",
+        boundaries: "- PowerShell 7+ 默认已改为 UTF-8",
+        stack: ["PowerShell", "Node.js"],
+      })
+    );
+    expect(fs.existsSync(cardOut.absPath)).toBe(true);
+
+    const searchOut = JSON.parse(
+      await registeredTools.get("oak_vault_search").execute({
+        configPath: cfgFile,
+        query: "PowerShell 乱码",
+        domain: "dev",
+        readTopHit: true,
+      })
+    );
+    expect(searchOut.hits).toHaveLength(1);
+    expect(searchOut.topHitContent).toContain("PowerShell管道UTF8乱码踩坑");
+  });
 });
