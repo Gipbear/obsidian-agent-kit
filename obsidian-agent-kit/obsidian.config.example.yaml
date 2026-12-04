@@ -1,0 +1,89 @@
+# obsidian-agent-kit 统一配置文件示例
+# 默认全局读取路径: ~/.config/obsidian-agent-kit/config.yaml
+# 也可通过环境变量 OAK_CONFIG 或命令行 --config 指定路径
+
+version: 1
+
+vault:
+  # 本地 Obsidian 知识库根目录（支持 ~ 自动展开为当前用户主目录）
+  path: "~/ObsidianVault"
+  # 知识库内部子目录映射（相对于 vault.path）
+  dirs:
+    inbox: "00_Inbox"
+    sources: "10_Sources"
+    permanent: "20_Permanent"
+    projects: "30_Projects"
+    devNotes: "40_AI_Drafts/Dev"
+    workSops: "40_AI_Drafts/Work"
+    dailyLogs: "50_Daily"
+    archive: "90_Archive"
+    templates: "99_Templates"
+
+security:
+  # 只读保护目录（允许检索与读取，工具层硬拦截任何新建/修改/覆盖）
+  readOnlyDirs:
+    - "10_Sources"
+    - "20_Permanent"
+  # 私密禁区黑名单（工具层硬拦截一切读取、检索与写入，防敏感信息外泄）
+  denyDirs:
+    - "Private"
+    - "Finance"
+    - ".git"
+    - ".obsidian"
+  # 写入前自动扫描疑似私钥/Token（如 sk- / AKIA / PRIVATE KEY），命中则拒绝落盘
+  blockSecretsOnWrite: true
+
+backend:
+  # 操作 Obsidian 的通道策略:
+  # - "auto"         : 优先 Local REST API -> 其次官方 Obsidian CLI (v1.12+) -> 离线自动降级为内置安全文件引擎
+  # - "rest-api"     : 强制使用 Obsidian Local REST API 插件
+  # - "obsidian-cli" : 强制使用官方 obsidian 命令行
+  # - "filesystem"   : 直接使用内置确定性文件引擎（无需启动 Obsidian 桌面客户端）
+  mode: "auto"
+  obsidianCli:
+    bin: "obsidian"
+    timeoutMs: 5000
+  restApi:
+    baseUrl: "http://127.0.0.1:27123"
+    apiKeyEnv: "OBSIDIAN_REST_API_KEY"
+    insecureTls: true
+    timeoutMs: 5000
+
+notes:
+  # 经验卡片文件名格式: "date-slug" (如 2026-12-04-redis-lock.md) | "title" (如 Redis锁踩坑.md)
+  fileNameStyle: "date-slug"
+  # 写入卡片时自动扫描全库已有标题与 aliases，在「5. 关联卡片」补全 [[双链]]
+  autoLinkExistingNotes: true
+  # “不说人话”硬性审查词表（发现时自动告警并在 --strict 模式下拦截）
+  forbiddenPhrases:
+    - "总而言之"
+    - "综上所述"
+    - "在现代软件开发中"
+    - "值得注意的是"
+    - "赋能"
+    - "抓手"
+    - "对齐颗粒度"
+    - "拉通"
+    - "组合拳"
+    - "强有力的支撑"
+    - "优雅地解决"
+
+agents:
+  dsh:
+    enabled: true
+    dshHome: "~/.dsh"
+    # 是否以幂等注释块方式自动维护 ~/.dsh/AGENTS.md（绝不破坏你原有的自定义规则）
+    manageGlobalAgentsMd: true
+    # 生成 dsh 启动 --add-dir 参数时放行的子目录键名（对应 vault.dirs）
+    sandboxAllowedDirKeys:
+      - "devNotes"
+      - "workSops"
+      - "dailyLogs"
+      - "inbox"
+  # 二期预留目标（一期保留统一接口定义）
+  opencode:
+    enabled: false
+    configDir: "~/.config/opencode"
+  cursor:
+    enabled: false
+    rulesDir: ".cursor/rules"

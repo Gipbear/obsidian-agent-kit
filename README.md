@@ -23,6 +23,7 @@
 
 | 路径 | 内容说明 |
 | :--- | :--- |
+| [`obsidian-agent-kit/`](./obsidian-agent-kit/) | **核心工程工作区（TypeScript + Node.js）**：配置驱动的 Obsidian 确定性操作内核（CLI `oak`）与多 Agent 技能编译套件（一期完整支持 `dsh`，预留 `opencode` / `cursor` 扩展接口） |
 | [`docs/01-obsidian-core-features.md`](./docs/01-obsidian-core-features.md) | **专题一：Obsidian 核心功能体系与最新演进**（底层哲学、双链与图谱、Properties 与 Bases 数据库边界、Canvas、PDF 坐标级深层引用、CLI/Headless、多端同步方案对比与原生痛点） |
 | [`docs/02-ai-integration-workflows.md`](./docs/02-ai-integration-workflows.md) | **专题二：Obsidian 结合 AI 最大化效能实战指南**（四大主流架构对比、输入→连接→内化→产出全生命周期工作流、Karpathy LLM Wiki 实践、防污染与四层隐私防御体系） |
 | [`docs/03-essential-plugins-guide.md`](./docs/03-essential-plugins-guide.md) | **专题三：非 AI 必装基础效率插件全景指南**（老插件退役避坑盘点、Bases vs Dataview vs Tasks 深度边界辨析、6 大场景精选插件与新手三阶段渐进装机路线图） |
@@ -31,31 +32,22 @@
 
 ---
 
-## 快速使用脚手架（Starter Vault & DeepSeek Harness 接入）
+## 快速上手：使用 `obsidian-agent-kit` 工作区（推荐）
 
-### 1. 在 DeepSeek Harness (`dsh`) 中一键挂载三大全局「说人话」Skills
-
-将 `dsh-setup/skills/*` 安装到 `~/.dsh/skills/` 后，无论你在哪个代码仓库或日常目录下启动 `dsh`，它都会按需自动匹配对应模板（平时零额外 Token 消耗）：
+进入 [`obsidian-agent-kit/`](./obsidian-agent-kit/) 工程目录，即可通过统一配置与 CLI `oak` 一键初始化本地 Obsidian 目录并编译安装 `dsh` 全局技能：
 
 ```bash
-mkdir -p ~/.dsh/skills
-cp -r starter-vault/dsh-setup/skills/* ~/.dsh/skills/
-# 将全局路由规则写入 ~/.dsh/AGENTS.md（请先将其中的 ~/ObsidianVault 改为你本机真实路径）
-cat starter-vault/dsh-setup/AGENTS.global.md >> ~/.dsh/AGENTS.md
+cd obsidian-agent-kit
+npm install && npm run build
+
+# 1. 生成统一配置文件 (~/.config/obsidian-agent-kit/config.yaml) 并初始化知识库目录与 WorkOS.base
+./bin/oak.js init --vault ~/ObsidianVault
+
+# 2. 编译并同步 4 个确定性技能至 ~/.dsh/skills/ 及幂等更新 ~/.dsh/AGENTS.md
+./bin/oak.js sync --agent dsh
+
+# 3. 诊断连接通道与安全边界
+./bin/oak.js doctor
 ```
 
-启动 `dsh` 时放行 Obsidian 草稿箱与日记目录的写入权限（建议配入 `~/.bashrc` 或 `~/.zshrc`）：
-
-```bash
-alias dshw='dsh --profile cli --add-dir ~/ObsidianVault/40_AI_Drafts --add-dir ~/ObsidianVault/50_Daily'
-```
-
-### 2. 初始化 Obsidian Vault 本地防护与原生数据库视图
-
-```bash
-mkdir -p /path/to/your-vault/{10_Sources,20_Permanent,30_Projects,40_AI_Drafts,50_Daily,90_Archive}
-cp starter-vault/AGENTS.md /path/to/your-vault/
-cp starter-vault/.gitignore /path/to/your-vault/
-cp starter-vault/WorkOS.base /path/to/your-vault/
-cd /path/to/your-vault && git init && git add -A && git commit -m "chore: baseline snapshot before AI integration"
-```
+详细配置项说明见 [`obsidian-agent-kit/obsidian.config.example.yaml`](./obsidian-agent-kit/obsidian.config.example.yaml) 与 [`obsidian-agent-kit/README.md`](./obsidian-agent-kit/README.md)。

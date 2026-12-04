@@ -1,0 +1,34 @@
+{
+  "name": "obsidian-agent-kit",
+  "version": "0.1.0",
+  "description": "Configuration-driven Obsidian toolkit, deterministic note engine, and multi-agent skill compiler (DSH first, extensible to OpenCode & Cursor)",
+  "type": "module",
+  "bin": {
+    "oak": "./bin/oak.js",
+    "obsidian-agent-kit": "./bin/oak.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "obsidian.config.example.yaml"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx src/cli/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.7"
+  }
+}

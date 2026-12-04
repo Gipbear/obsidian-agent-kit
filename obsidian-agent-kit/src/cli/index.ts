@@ -1,0 +1,521 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import {
+  getDefaultGlobalConfigPath,
+  loadConfig,
+  writeConfigFile,
+} from "../config/loader.js";
+import { VaultSecurityGuard } from "../security/guard.js";
+import { resolveBackend } from "../backends/index.js";
+import {
+  saveStructuredCard,
+  saveValidatedRawCard,
+  type CardDomain,
+  type DevCardKind,
+  type WorkCardKind,
+} from "../core/cards.js";
+import { appendDailyLog } from "../core/daily.js";
+import { scaffoldVaultDirectories, searchVaultNotes } from "../core/vault.js";
+import { getAdapter, listAdapters } from "../adapters/index.js";
+
+function resolveDefaultOakCliInvocation(): string {
+  const currentFile = fileURLToPath(import.meta.url);
+  const pkgRoot = path.resolve(path.dirname(currentFile), "../..");
+  const binScript = path.join(pkgRoot, "bin", "oak.js");
+  if (fs.existsSync(binScript)) {
+    return `node "${binScript}"`;
+  }
+  return "oak";
+}
+
+function readStdinSync(): string {
+  return fs.readFileSync(0, "utf8");
+}
+
+function printHelp(): void {
+  const help = `obsidian-agent-kit (oak) — 配置驱动的 Obsidian 操作内核与多 Agent 技能套件
+
+用法:
+  oak <command> [options]
+
+核心命令:
+  init            初始化统一配置文件并创建 Obsidian 标准目录与 WorkOS.base 视图
+  sync            编译并同步技能与全局路由规则至目标 Agent（一期默认: --agent dsh）
+  doctor          诊断配置文件、Obsidian 连接通道、目录权限与 Agent 技能安装状态
+  adapters        查看当前已就绪与二期预留的 Agent 适配器列表
+  card create     校验 5 段式人话结构、脱敏审查并写入技术卡 (dev) 或职场打法卡 (work)
+  daily append    按章节增量合并更新每日工作日记（支持勾选已完成待办与述职高光标记）
+  search <query>  在遵守隐私黑名单的前提下快速检索库内卡片与日记
+
+常用示例:
+  oak init --vault ~/ObsidianVault
+  oak sync --agent dsh
+  oak doctor
+  cat card.md | oak card create --domain dev --stdin
+  oak daily append --focus "支付联调" --progress "慢SQL从4.2s降到180ms" --done "联调回调" --highlight
+  oak search "慢SQL 索引" --domain dev --json
+
+全局选项:
+  --config <path> 显式指定配置文件路径（默认依次查找 ./obsidian.config.yaml 与 ~/.config/obsidian-agent-kit/config.yaml）
+  --json          以结构化 JSON 格式输出结果（便于 Agent 调用解析）
+  -h, --help      查看帮助信息
+`;
+  process.stdout.write(help);
+}
+
+async function cmdInit(rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      vault: { type: "string" },
+      config: { type: "string" },
+      local: { type: "boolean", default: false },
+      "dsh-home": { type: "string" },
+      force: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  if (!values.vault) {
+    throw new Error("请通过 --vault <路径> 指定本地 Obsidian 知识库根目录，例如: oak init --vault ~/ObsidianVault");
+  }
+
+  const targetConfigPath =
+    values.config ??
+    (values.local
+      ? path.resolve(process.cwd(), "obsidian.config.yaml")
+      : getDefaultGlobalConfigPath());
+
+  if (!values.force && fs.existsSync(targetConfigPath)) {
+    const loaded = loadConfig(targetConfigPath);
+    const guard = new VaultSecurityGuard(loaded.config);
+    const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force: false });
+    if (values.json) {
+      process.stdout.write(
+        `${JSON.stringify({ reusedExistingConfig: true, configPath: loaded.configPath, vaultPath: loaded.resolvedVaultPath, ...scaffolded }, null, 2)}\n`
+      );
+      return;
+    }
+    process.stdout.write(
+      `已存在配置文件 (${loaded.configPath})，已补齐缺失的知识库目录与视图（如需重写配置请加 --force）。\n`
+    );
+    return;
+  }
+
+  const written = writeConfigFile(targetConfigPath, {
+    vault: { path: values.vault },
+    ...(values["dsh-home"]
+      ? {
+          agents: {
+            dsh: {
+              enabled: true,
+              dshHome: values["dsh-home"],
+              manageGlobalAgentsMd: true,
+              sandboxAllowedDirKeys: ["devNotes", "workSops", "dailyLogs", "inbox"],
+            },
+            opencode: { enabled: false, configDir: "~/.config/opencode" },
+            cursor: { enabled: false, rulesDir: ".cursor/rules" },
+          },
+        }
+      : {}),
+  });
+
+  const guard = new VaultSecurityGuard(written.config);
+  const scaffolded = scaffoldVaultDirectories(written.config, guard, { force: values.force });
+
+  if (values.json) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          configPath: written.configPath,
+          vaultPath: written.resolvedVaultPath,
+          ...scaffolded,
+        },
+        null,
+        2
+      )}\n`
+    );
+    return;
+  }
+
+  process.stdout.write(`配置已生成: ${written.configPath}\n`);
+  process.stdout.write(`Obsidian 知识库目录已就绪: ${written.resolvedVaultPath}\n`);
+  if (scaffolded.createdDirs.length > 0) {
+    process.stdout.write(`新建子目录: ${scaffolded.createdDirs.join(", ")}\n`);
+  }
+  if (scaffolded.writtenFiles.length > 0) {
+    process.stdout.write(`写入库级文件: ${scaffolded.writtenFiles.join(", ")}\n`);
+  }
+  process.stdout.write(`\n下一步请运行: oak sync --agent dsh\n`);
+}
+
+async function cmdSync(rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      agent: { type: "string", default: "dsh" },
+      config: { type: "string" },
+      "oak-bin": { type: "string" },
+      "dry-run": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const loaded = loadConfig(values.config);
+  const adapter = getAdapter(values.agent ?? "dsh");
+  const result = await adapter.sync({
+    config: loaded.config,
+    configPath: loaded.configPath,
+    resolvedVaultPath: loaded.resolvedVaultPath,
+    oakCliInvocation: values["oak-bin"] ?? resolveDefaultOakCliInvocation(),
+    dryRun: values["dry-run"],
+  });
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(
+    `${values["dry-run"] ? "[预览模式] " : ""}已完成 ${adapter.displayName} 同步:\n`
+  );
+  for (const file of result.writtenFiles) {
+    process.stdout.write(`  - ${file}\n`);
+  }
+  if (result.recommendedLaunchCommand) {
+    process.stdout.write(`\n推荐启动命令（建议写入 ~/.bashrc 或 ~/.zshrc 别名）:\n  ${result.recommendedLaunchCommand}\n`);
+  }
+  for (const note of result.notes) {
+    process.stdout.write(`  * ${note}\n`);
+  }
+}
+
+async function cmdDoctor(rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend, statuses } = await resolveBackend(loaded.config, guard);
+
+  const adapterChecks = await Promise.all(
+    listAdapters().map((adapter) =>
+      adapter.inspect({
+        config: loaded.config,
+        configPath: loaded.configPath,
+        resolvedVaultPath: loaded.resolvedVaultPath,
+        oakCliInvocation: resolveDefaultOakCliInvocation(),
+      })
+    )
+  );
+
+  const report = {
+    configPath: loaded.configPath,
+    vaultPath: loaded.resolvedVaultPath,
+    vaultExists: fs.existsSync(loaded.resolvedVaultPath),
+    activeBackend: backend.kind,
+    backendProbes: statuses,
+    security: {
+      readOnlyDirs: loaded.config.security.readOnlyDirs,
+      denyDirs: loaded.config.security.denyDirs,
+      blockSecretsOnWrite: loaded.config.security.blockSecretsOnWrite,
+    },
+    adapters: adapterChecks,
+  };
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`=== Obsidian Agent Kit 环境诊断 ===\n`);
+  process.stdout.write(`配置文件  : ${report.configPath}\n`);
+  process.stdout.write(`知识库路径: ${report.vaultPath} (${report.vaultExists ? "正常" : "目录不存在"})\n`);
+  process.stdout.write(`当前激活通道: ${report.activeBackend}\n\n`);
+  process.stdout.write(`[Obsidian 连接通道检测]\n`);
+  for (const st of statuses) {
+    process.stdout.write(`  - ${st.kind}: ${st.available ? "可用" : "未就绪"} (${st.detail})\n`);
+  }
+  process.stdout.write(`\n[安全读写边界]\n`);
+  process.stdout.write(`  - 只读保护区: ${report.security.readOnlyDirs.join(", ")}\n`);
+  process.stdout.write(`  - 私密禁区  : ${report.security.denyDirs.join(", ")}\n`);
+  process.stdout.write(`\n[多 Agent 适配器状态]\n`);
+  for (const ad of adapterChecks) {
+    process.stdout.write(
+      `  - ${ad.agent} [${ad.maturity === "ready" ? "一期已就绪" : "二期预留"}]: ${ad.installed ? "已安装同步" : "未同步"}\n`
+    );
+    for (const detail of ad.details) {
+      process.stdout.write(`      ${detail}\n`);
+    }
+  }
+}
+
+async function cmdAdapters(rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const rows = listAdapters().map((a) => ({
+    id: a.id,
+    displayName: a.displayName,
+    maturity: a.maturity,
+  }));
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(rows, null, 2)}\n`);
+    return;
+  }
+
+  for (const row of rows) {
+    process.stdout.write(
+      `- ${row.id.padEnd(10)} | ${row.displayName.padEnd(24)} | ${row.maturity === "ready" ? "一期已就绪" : "二期预留接口"}\n`
+    );
+  }
+}
+
+async function cmdCardCreate(rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      domain: { type: "string", default: "dev" },
+      kind: { type: "string" },
+      title: { type: "string" },
+      tldr: { type: "string" },
+      rule: { type: "string" },
+      scenario: { type: "string" },
+      solution: { type: "string" },
+      rationale: { type: "string" },
+      boundaries: { type: "string" },
+      stack: { type: "string" },
+      tags: { type: "string" },
+      links: { type: "string" },
+      stdin: { type: "boolean", default: false },
+      file: { type: "string" },
+      strict: { type: "boolean", default: false },
+      overwrite: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  if (values.domain !== "dev" && values.domain !== "work") {
+    throw new Error(`--domain 仅支持 "dev" 或 "work"，当前值: "${values.domain}"`);
+  }
+  const domain = values.domain as CardDomain;
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  let result;
+  if (values.stdin || values.file) {
+    const rawMarkdown = values.file
+      ? fs.readFileSync(path.resolve(values.file), "utf8")
+      : readStdinSync();
+    result = await saveValidatedRawCard(loaded.config, guard, backend, {
+      domain,
+      title: values.title,
+      rawMarkdown,
+      strictStyle: values.strict,
+      overwrite: values.overwrite,
+    });
+  } else {
+    if (!values.title || !values.tldr || !values.scenario || !values.solution || !values.rationale || !values.boundaries) {
+      throw new Error(
+        "结构化创建卡片需提供 --title, --tldr, --scenario, --solution, --rationale, --boundaries，或使用 --stdin 直接传入完整 5 段式 Markdown"
+      );
+    }
+    const defaultKind = domain === "dev" ? "troubleshooting" : "sop";
+    result = await saveStructuredCard(loaded.config, guard, backend, {
+      domain,
+      kind: (values.kind ?? defaultKind) as DevCardKind | WorkCardKind,
+      title: values.title,
+      tldr: values.tldr,
+      oneLineRule: values.rule,
+      scenario: values.scenario,
+      solution: values.solution,
+      rationale: values.rationale,
+      boundaries: values.boundaries,
+      stack: values.stack ? values.stack.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+      tags: values.tags ? values.tags.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+      relatedLinks: values.links ? values.links.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+      strictStyle: values.strict,
+      overwrite: values.overwrite,
+    });
+  }
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`知识卡片已落盘: ${result.absPath}\n`);
+  if (result.autoDiscoveredLinks.length > 0) {
+    process.stdout.write(`自动关联库内已有卡片: ${result.autoDiscoveredLinks.map((l) => `[[${l}]]`).join(", ")}\n`);
+  }
+  if (result.styleWarnings.length > 0) {
+    process.stdout.write(`文风提醒（检测到官腔套话，建议精简）: ${result.styleWarnings.join("、")}\n`);
+  }
+}
+
+async function cmdDailyAppend(rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      date: { type: "string" },
+      focus: { type: "string" },
+      highlight: { type: "boolean", default: false },
+      progress: { type: "string", multiple: true },
+      todo: { type: "string", multiple: true },
+      done: { type: "string", multiple: true },
+      insight: { type: "string", multiple: true },
+      memo: { type: "string", multiple: true },
+      strict: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  const result = await appendDailyLog(loaded.config, guard, backend, {
+    date: values.date,
+    focus: values.focus,
+    highlight: values.highlight,
+    progress: values.progress,
+    todos: values.todo,
+    doneMatches: values.done,
+    insights: values.insight,
+    memos: values.memo,
+    strictStyle: values.strict,
+  });
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(
+    `${result.createdNew ? "已新建" : "已增量更新"}工作日记: ${result.absPath}${result.highlight ? " [已标记述职高光]" : ""}\n`
+  );
+  if (result.checkedOffCount > 0) {
+    process.stdout.write(`自动勾选已完成待办: ${result.checkedOffCount} 项\n`);
+  }
+  if (result.styleWarnings.length > 0) {
+    process.stdout.write(`文风提醒（检测到官腔套话）: ${result.styleWarnings.join("、")}\n`);
+  }
+}
+
+async function cmdSearch(rawArgs: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      domain: { type: "string" },
+      limit: { type: "string", default: "10" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const query = positionals.join(" ");
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  const hits = await searchVaultNotes(backend, query, {
+    domain: values.domain,
+    limit: Number.parseInt(values.limit ?? "10", 10) || 10,
+  });
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(hits, null, 2)}\n`);
+    return;
+  }
+
+  if (hits.length === 0) {
+    process.stdout.write("未检索到匹配的笔记。\n");
+    return;
+  }
+
+  for (const hit of hits) {
+    process.stdout.write(
+      `- [${hit.domain ?? hit.kind ?? "note"}] ${hit.title} (${hit.relPosixPath})${hit.tldr ? `\n    结论: ${hit.tldr}` : ""}\n`
+    );
+  }
+}
+
+export async function runCli(argv = process.argv.slice(2)): Promise<void> {
+  if (argv.length === 0 || argv[0] === "-h" || argv[0] === "--help") {
+    printHelp();
+    return;
+  }
+
+  const [first, second, ...rest] = argv;
+  if (second === "-h" || second === "--help") {
+    printHelp();
+    return;
+  }
+
+  if (first === "init") {
+    await cmdInit(argv.slice(1));
+    return;
+  }
+  if (first === "sync") {
+    await cmdSync(argv.slice(1));
+    return;
+  }
+  if (first === "doctor") {
+    await cmdDoctor(argv.slice(1));
+    return;
+  }
+  if (first === "adapters") {
+    await cmdAdapters(argv.slice(1));
+    return;
+  }
+  if (first === "card" && second === "create") {
+    await cmdCardCreate(rest);
+    return;
+  }
+  if (first === "daily" && second === "append") {
+    await cmdDailyAppend(rest);
+    return;
+  }
+  if (first === "search") {
+    await cmdSearch(argv.slice(1));
+    return;
+  }
+
+  throw new Error(`未知命令: "${argv.join(" ")}"。请运行 oak --help 查看可用命令。`);
+}
+
+const invokedDirectly =
+  process.argv[1] &&
+  path.resolve(process.argv[1]).endsWith(path.normalize("cli/index.js")) ||
+  (process.argv[1] && path.resolve(process.argv[1]).endsWith(path.normalize("cli/index.ts"))) ||
+  (process.argv[1] && path.resolve(process.argv[1]).endsWith(path.normalize("bin/oak.js")));
+
+if (invokedDirectly) {
+  runCli().catch((err) => {
+    process.stderr.write(`[oak 错误] ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}

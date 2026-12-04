@@ -1,0 +1,204 @@
+import type { ObsidianKitConfig } from "../config/schema.js";
+import type { CanonicalSkillSpec } from "./types.js";
+
+export function buildCanonicalSkills(
+  config: ObsidianKitConfig,
+  oakCmd: string,
+  configPath: string
+): CanonicalSkillSpec[] {
+  const cliWithCfg = `${oakCmd} --config "${configPath}"`;
+  const bannedList = config.notes.forbiddenPhrases.map((w) => `「${w}」`).join("");
+
+  const devNoteSkill: CanonicalSkillSpec = {
+    name: "dev-note",
+    description:
+      "将代码排障踩坑、技术实现方案或底层机制通过 oak 工具沉淀为结构固定、只说工程师人话的 Obsidian 技术卡片。",
+    whenToUse:
+      "用户在开发或排障后希望把定位的 Bug、代码技巧或底层原理写成 .md 技术卡片存入 Obsidian 时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# 开发技术「说人话」卡片沉淀技能
+
+你必须使用 \`obsidian-agent-kit\` 的确定性命令行工具落盘，严禁手动猜测目录或自由发挥章节标题。
+
+## 一、 标准执行步骤
+
+1. **先查重（可选）**：若不确定库内是否已有同类卡片，先运行：
+   \`\`\`bash
+   ${cliWithCfg} search "关键词" --domain dev --json
+   \`\`\`
+2. **提炼并脱敏**：从当前会话提取真实报错、改前 vs 改后核心代码（剥离业务私有函数名与真实密钥，浓缩为 15 行内最小通用示例）以及底层机制。
+3. **调用确定性命令校验并落盘**（自动校验 5 段式标题、拦截禁用官腔与泄露密钥、自动补全库内 \`[[双链]]\`）：
+   \`\`\`bash
+   cat <<'EOF' | ${cliWithCfg} card create --domain dev --stdin
+   ---
+   kind: troubleshooting
+   stack:
+     - TypeScript
+   tags:
+     - bugfix
+   tldr: 一句话人话结论（不超过45字）
+   ---
+
+   # [现象/动作 + 核心技术点]
+
+   > [!abstract] 一句话人话结论
+   > 遇到 **【具体症状或需求】** 时，别 **【踩坑做法】**，直接 **【正确做法】**；因为 **【一句大白话本质原因】**。
+
+   ## 1. 什么时候会用到 / 撞见它？
+
+   - **触发场景**：（1-2句话说明写什么功能、什么环境下遇到）
+   - **典型症状 / 报错**：（保留原始英文报错关键词或肉眼可见异常）
+
+   ## 2. 直接抄的解法（最小可用代码）
+
+   （给出 \`[反例 - 踩坑写法]\` 与 \`[正例 - 推荐写法]\` 最小代码或命令对比）
+
+   ## 3. 为什么会这样？（大白话底层逻辑）
+
+   1. **直觉误区**：我们原本以为……
+   2. **底层真相**：实际上底层是这么干的……（说白了就是……，最多3-4步因果链）
+
+   ## 4. 边界与踩坑红线
+
+   - **适用前提**：（版本、环境或配置前提；未验证写“待实测确认”）
+   - **什么时候别这么干**：（副作用或不适用场景）
+
+   ## 5. 关联卡片
+
+   - [[核心技术概念]]
+   EOF
+   \`\`\`
+   *（注：\`kind\` 仅限 \`troubleshooting\` / \`pattern\` / \`mechanism\` 三选一）*
+
+## 二、 文风硬约束（针对 DeepSeek-V4.1-Flash）
+
+- **严禁增删或改名 \`## 1.\` 至 \`## 5.\` 标题**（否则 \`oak card create\` 会直接报错拦截）。
+- **禁用词黑名单**：全文禁止出现 ${bannedList}。
+- **人话校准**：不说“状态引用未能响应式同步导致脏读”，直说“\`useEffect\` 漏写依赖项，定时器里拿到的永远是第一帧的旧值 \`0\`”。`,
+  };
+
+  const workSopSkill: CanonicalSkillSpec = {
+    name: "work-sop",
+    description:
+      "将日常工作经验、跨部门沟通套路、需求评审防坑、项目复盘或效率技巧通过 oak 工具沉淀为去官腔的 Obsidian 实战打法卡（SOP）。",
+    whenToUse:
+      "用户希望沉淀非纯代码类的工作方法、沟通话术、推进流程、故障复盘或办公技巧时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# 日常工作经验与实战技巧（SOP）沉淀技能
+
+拒绝周报官腔与“加强沟通、提高重视”等正确的废话，产出一张**下次遇到同类局面 10 秒就能照着抄作业**的实战卡片，并通过 \`oak\` 工具落盘。
+
+## 一、 调用确定性命令校验并落盘
+
+\`\`\`bash
+cat <<'EOF' | ${cliWithCfg} card create --domain work --stdin
+---
+kind: sop
+tags:
+  - work-sop
+tldr: 一句话实战口诀（45字以内，写具体动作而非口号）
+---
+
+# [具体局面 + 动作招式，例如：需求评审防口径反复横跳的三步确认法]
+
+> [!abstract] 一句话实战口诀
+> 碰到 **【什么具体工作局面】** 时，千万别 **【本能踩坑做法】**，直接 **【最管用的核心动作】**。
+
+## 1. 适用局面（什么时候掏出这招？）
+
+- **典型场景**：（开什么会、推进什么事、面对谁的时候遇到）
+- **危险信号**：（对方说出什么话或出现什么苗头，说明马上要踩坑）
+
+## 2. 实操打法（照着抄的步骤 / 现成话术清单）
+
+1. **第一步**：……
+2. **第二步**：……
+3. **现成话术 / 检查项（可直接复制发出）**：
+   > 「……」
+
+## 3. 为什么这招管用？（点破本质）
+
+- **以前为什么翻车**：（直白点破信息差、责任模糊或人性惰性在哪）
+- **这招解决了什么**：（1-2句话讲清为什么这样改就能推得动）
+
+## 4. 翻车红线（什么时候别硬套？）
+
+- （例外情况说明，如线上紧急止血先救火再补单）
+
+## 5. 关联卡片
+
+- [[相关流程或项目]]
+EOF
+\`\`\`
+*（注：\`kind\` 仅限 \`sop\` / \`communication\` / \`retro\` / \`efficiency\` 四选一）*
+
+## 二、 反周报黑话禁令
+
+- 严禁出现 ${bannedList} 及「提升协同意识」「加强前期沟通」。
+- 凡是想写“加强沟通”的地方，必须改写成**具体发什么清单、找谁确认、设什么截止时间**。`,
+  };
+
+  const dailyLogSkill: CanonicalSkillSpec = {
+    name: "daily-log",
+    description:
+      "通过 oak 工具增量记录或更新每日工作日记（Daily Work Journal），自动合并今日进展、勾选已完成待办、记录防扯皮备忘并标记述职高光。",
+    whenToUse:
+      "用户说“记一下今天日报/日记”、“今天干了xxx”、“下班总结一下”或补充明日待办与会议拍板结论时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# 每日工作日记（增量合并模式）
+
+严禁手动用通用 \`write\` 覆盖当日日记！必须调用 \`oak daily append\`，它会自动读取当天已有的 \`YYYY-MM-DD.md\`，在 4 个固定板块内去重追加并勾选已完成事项，100% 保护早些时候记下的内容。
+
+## 一、 命令调用格式
+
+根据用户口述或当前刚刚完成的代码改动，组装对应参数执行（每个列表型参数均可重复传入多次）：
+
+\`\`\`bash
+${cliWithCfg} daily append \\
+  --focus "今日核心主线（25字以内）" \\
+  --progress "[模块名] 具体完成结果与量化数字（禁写‘积极参与、深入排查’等虚词）" \\
+  --done "已完成待办的匹配关键词（自动将早上的 [ ] 勾选为 [x]）" \\
+  --todo "找谁 / 干什么 / 期望截止时间（明早打开直接干）" \\
+  --insight "今日踩坑或新技巧速记 -> 建议拆卡：[[建议卡片标题]]" \\
+  --memo "[会议/沟通留痕] 谁拍板了什么决定或口头排期"
+\`\`\`
+
+- **述职高光标记**：若当天有明确的性能量化提升、重大线上止血或核心里程碑交付，额外加上 \`--highlight\` 参数（自动汇入 Obsidian \`WorkOS.base\` 的年度述职高光台账）。
+- **补记历史日期**：如需补记昨天或指定日期，加上 \`--date YYYY-MM-DD\`。
+
+## 二、 拆卡联动建议
+
+执行完毕后，若 \`--insight\` 中包含值得长期复用的技术坑或工作打法，可在回复末尾简短提醒用户：「如需将其中某条经验拆分为独立知识卡片，直接告诉我就行。」`,
+  };
+
+  const vaultSearchSkill: CanonicalSkillSpec = {
+    name: "vault-search",
+    description:
+      "在本地 Obsidian 知识库中按关键词快速检索历史技术排障卡片、工作 SOP 与工作日记（自动遵守隐私黑名单过滤）。",
+    whenToUse:
+      "遇到似曾相识的 Bug、查找以前沉淀过的配置/流程打法、或需要核对过往工作日记决策时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# Obsidian 知识库检索技能
+
+当需要调取用户过往沉淀的开发排障经验、工作 SOP 或历史工作日记时，运行以下命令：
+
+\`\`\`bash
+# 全库检索（跳过 Private / Finance 等隐私黑名单目录）
+${cliWithCfg} search "关键词1 关键词2" --limit 8 --json
+
+# 仅检索开发技术卡片
+${cliWithCfg} search "关键词" --domain dev --json
+
+# 仅检索日常工作经验 SOP
+${cliWithCfg} search "关键词" --domain work --json
+\`\`\`
+
+拿到 \`relPosixPath\` 后，如需查看某张卡片的完整代码解法，再读取 \`${config.vault.path}/<relPosixPath>\` 对应文件。`,
+  };
+
+  return [devNoteSkill, workSopSkill, dailyLogSkill, vaultSearchSkill];
+}
