@@ -63,18 +63,16 @@ export function apply(ctx: any): void {
   );
 
   for (const spec of skillSpecs) {
-    ctx.effect(() =>
-      ctx.skills.register({
-        name: spec.name,
-        source: "bundled",
-        description: spec.description,
-        content: spec.bodyMarkdown,
-        invocation: {
-          modelInvocable: !spec.disableModelInvocation,
-          userInvocable: spec.userInvocable,
-        },
-      })
-    );
+    ctx.skills.register({
+      name: spec.name,
+      source: "bundled",
+      description: spec.description,
+      content: spec.bodyMarkdown,
+      invocation: {
+        modelInvocable: !spec.disableModelInvocation,
+        userInvocable: spec.userInvocable,
+      },
+    });
   }
 
   ctx.tools.register({
