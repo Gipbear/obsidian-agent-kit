@@ -25,6 +25,7 @@ import {
   writeVaultNote,
   type UpdateNoteMode,
 } from "../core/notes.js";
+import { buildCrossWorkspaceSessionsDigest } from "../core/session-digest.js";
 import {
   configureObsidianVaultSettings,
   loadOrBootstrapConfig,
@@ -191,7 +192,7 @@ export function apply(ctx: any): void {
   ctx.tools.register({
     name: "oak_card_create",
     description:
-      "校验 5 段式人话结构、拦截官腔与泄露密钥、自动发现库内 [[双链]]，并将技术经验卡 (dev) 或工作 SOP 卡 (work) 直接写入本机 Obsidian Vault（支持远程 dsh-remote 会话跨端落盘）。",
+      "校验 5 段式人话结构、拦截官腔与泄露密钥、自动发现库内 [[双链]]，并将技术经验卡 (dev) 或工作 SOP 卡 (work) 直接写入本机 Obsidian Vault。必须遵循终态直述原则：只写最终落地的定稿方案，严禁带入同日试错过程或“相比之前方案改进”等防御性描述。",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -280,10 +281,16 @@ export function apply(ctx: any): void {
         date: { type: "string", description: "可选日期 YYYY-MM-DD（默认当天本地日期）" },
         focus: { type: "string", description: "今日核心主线（25字以内）" },
         highlight: { type: "boolean", description: "是否标记为年度述职高光事项" },
-        progress: { type: "array", items: { type: "string" }, description: "今日实打实推进的结果与量化事实列表" },
-        todos: { type: "array", items: { type: "string" }, description: "明日接力待办列表" },
+        yesterdayDate: { type: "string", description: "可选：预生成今日晨间日记时关联的昨日日期 YYYY-MM-DD" },
+        yesterdaySummary: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：顶部 [!summary] 昨日完成速览条目列表（供早间打开今日日记时一眼回顾昨天干了什么）",
+        },
+        progress: { type: "array", items: { type: "string" }, description: "今日实打实推进的最终结果与量化事实列表（不写来回折腾流水账）" },
+        todos: { type: "array", items: { type: "string" }, description: "今日待办与遗留接力列表（支持 [昨日遗留] / [今日顺延] 前缀）" },
         doneMatches: { type: "array", items: { type: "string" }, description: "已完成待办匹配关键词列表（自动将已有 [ ] 勾选为 [x]）" },
-        insights: { type: "array", items: { type: "string" }, description: "今日踩坑或经验苗头列表" },
+        insights: { type: "array", items: { type: "string" }, description: "今日踩坑或方案转向留痕列表（一句话客观简记取舍）" },
         memos: { type: "array", items: { type: "string" }, description: "会议拍板结论或防扯皮备忘列表" },
         strict: { type: "boolean", description: "是否启用严格反套话拦截" },
         configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
@@ -298,6 +305,8 @@ export function apply(ctx: any): void {
         date: asOptionalString(rawArgs.date),
         focus: asOptionalString(rawArgs.focus),
         highlight: Boolean(rawArgs.highlight),
+        yesterdayDate: asOptionalString(rawArgs.yesterdayDate),
+        yesterdaySummary: asOptionalStringArray(rawArgs.yesterdaySummary),
         progress: asOptionalStringArray(rawArgs.progress),
         todos: asOptionalStringArray(rawArgs.todos),
         doneMatches: asOptionalStringArray(rawArgs.doneMatches),
@@ -306,6 +315,57 @@ export function apply(ctx: any): void {
         strictStyle: Boolean(rawArgs.strict),
       });
       return JSON.stringify(result, null, 2);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_sessions_digest",
+    description:
+      "跨全部工作区（含本机与 dsh-remote 远程工作区）汇总指定日期窗口内的 DSH 活跃会话：提取用户诉求、每个会话最终敲定落地的结论与未闭环待办，专为每日凌晨自动复盘与生成今日待办设计。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        date: {
+          type: "string",
+          description: "可选：目标复盘日期 YYYY-MM-DD（上午 12:00 前调用默认自动取昨天日期，下午调用默认取今天）",
+        },
+        dayBoundaryHour: {
+          type: "number",
+          description: "可选：逻辑跨天分界钟点 0..12（默认 4，即昨日 04:00 至今日 04:00，保证凌晨加班归入前一天工作）",
+        },
+        maxSessions: { type: "number", description: "可选：最多返回的活跃会话数（默认 25）" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    isConcurrencySafe: () => true,
+    async execute(rawArgs: Record<string, unknown> = {}, exec?: any) {
+      const queryEngine = typeof ctx.get === "function" ? ctx.get("sessionQuery") : ctx.sessionQuery;
+      if (!queryEngine || typeof queryEngine.listSessions !== "function") {
+        throw new Error("当前宿主未挂载 sessionQuery 服务，无法执行跨工作区会话汇总");
+      }
+      const callerSessionId =
+        typeof exec?.agent?.session?.id === "string"
+          ? exec.agent.session.id
+          : typeof exec?.sessionId === "string"
+            ? exec.sessionId
+            : undefined;
+      const dayBoundaryHour =
+        typeof rawArgs.dayBoundaryHour === "number" && Number.isFinite(rawArgs.dayBoundaryHour)
+          ? rawArgs.dayBoundaryHour
+          : 4;
+      const maxSessions =
+        typeof rawArgs.maxSessions === "number" && Number.isFinite(rawArgs.maxSessions)
+          ? rawArgs.maxSessions
+          : 25;
+
+      const digest = await buildCrossWorkspaceSessionsDigest(queryEngine, {
+        date: asOptionalString(rawArgs.date),
+        dayBoundaryHour,
+        maxSessions,
+        excludeSessionId: callerSessionId,
+      });
+      return JSON.stringify(digest, null, 2);
     },
   });
 
@@ -403,7 +463,7 @@ export function apply(ctx: any): void {
   ctx.tools.register({
     name: "oak_note_write",
     description:
-      "在本机 Obsidian 可写区（如 00_Inbox、30_Projects、40_AI_Drafts 等）新建或覆盖通用 Markdown 笔记，内置密钥防泄露与只读区保护。",
+      "在本机 Obsidian 可写区（如 00_Inbox、30_Projects、40_AI_Drafts 等）新建或覆盖通用 Markdown 笔记，内置密钥防泄露与只读区保护。写方案或总结文档时须遵循终态直述原则：直述最终定稿方案，不写同日被推翻初版细节与防御性补丁描述。",
     parameters: {
       type: "object",
       additionalProperties: false,

@@ -29,6 +29,18 @@ export const DEFAULT_FORBIDDEN_PHRASES = [
   "优雅地解决",
 ];
 
+export const DEFAULT_DEFENSIVE_HISTORY_PHRASES = [
+  "相比之前的方案",
+  "在此前方案的基础上",
+  "在上一版方案中",
+  "原本我们采用",
+  "起初我们尝试",
+  "一开始我们",
+  "后来我们改用",
+  "注意这里已经不再",
+  "为避免再次出现此前",
+];
+
 export const ObsidianKitConfigSchema = z.object({
   version: z.literal(1).default(1),
   vault: z.object({
@@ -66,6 +78,7 @@ export const ObsidianKitConfigSchema = z.object({
       fileNameStyle: z.enum(["date-slug", "title"]).default("date-slug"),
       autoLinkExistingNotes: z.boolean().default(true),
       forbiddenPhrases: z.array(z.string()).default(DEFAULT_FORBIDDEN_PHRASES),
+      defensiveHistoryPhrases: z.array(z.string()).default(DEFAULT_DEFENSIVE_HISTORY_PHRASES),
     })
     .default({}),
   agents: z

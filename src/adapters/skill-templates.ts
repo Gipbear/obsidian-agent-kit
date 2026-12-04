@@ -38,7 +38,12 @@ export function buildCanonicalSkills(
   platform: NodeJS.Platform = process.platform
 ): CanonicalSkillSpec[] {
   const cliWithCfg = `${oakCmd} --config "${configPath}"`;
-  const bannedList = config.notes.forbiddenPhrases.map((w) => `「${w}」`).join("");
+  const bannedList = [
+    ...config.notes.forbiddenPhrases,
+    ...(config.notes.defensiveHistoryPhrases ?? []),
+  ]
+    .map((w) => `「${w}」`)
+    .join("");
   const cont = platform === "win32" ? "`" : "\\";
   const shellLang = platform === "win32" ? "powershell" : "bash";
 
@@ -108,6 +113,10 @@ ${renderStdinPipeExample(cliWithCfg, "card create --domain dev --stdin", devCard
 ## 二、 文风硬约束（针对 DeepSeek-V4.1-Flash）
 
 - **严禁增删或改名 \`## 1.\` 至 \`## 5.\` 标题**（否则 \`oak\` 会直接报错拦截）。
+- **终态直述铁律（严禁带入试错历史包袱与防御性描述）**：
+  - **只写最终敲定落地的方案本身**：如果在当天会话里本来先试了方案一、聊着觉得不对改成了方案二，或者当场修掉了初版漏洞，**笔记里一字不提被推翻的方案一细节**，直接把方案二当作定稿写清楚。
+  - **禁止伪造“迭代演进”叙事**：严禁因为一开始没想好、中途换了写法，就在文档里反复写「相比之前的方案一」「在上一版基础上改进为」「注意这里已不再使用…」「为防止再次出现此前的…」等防御性补丁口吻。
+  - **客观选型对比替代过程流水账**：若被弃做法确实是典型易踩误区，最多以静态客观的「方案对比 / 为什么不用 X」说明两者的适用边界，绝不按对话先后顺序记流水账。
 - **禁用词黑名单**：全文禁止出现 ${bannedList}。
 - **人话校准**：不说“状态引用未能响应式同步导致脏读”，直说“\`useEffect\` 漏写依赖项，定时器里拿到的永远是第一帧的旧值 \`0\`”。`,
   };
@@ -169,9 +178,10 @@ tldr: 一句话实战口诀（45字以内，写具体动作而非口号）
 ${renderStdinPipeExample(cliWithCfg, "card create --domain work --stdin", workSopMarkdown, platform)}
 *（注：\`kind\` 仅限 \`sop\` / \`communication\` / \`retro\` / \`efficiency\` 四选一）*
 
-## 二、 反周报黑话禁令
+## 二、 反周报黑话与反防御性流水账禁令
 
 - 严禁出现 ${bannedList} 及「提升协同意识」「加强前期沟通」。
+- **只写定稿打法，不带讨论摇摆过程**：不要写“起初我们打算怎么沟通、后来改成了…”，直接给出最终验证有效的步骤与现成话术；若需提醒反面做法，直接放进第 4 节「翻车红线」客观直述。
 - 凡是想写“加强沟通”的地方，必须改写成**具体发什么清单、找谁确认、设什么截止时间**。`,
   };
 
@@ -270,5 +280,66 @@ ${oakCmd} init --vault "~/Documents/Obsidian Vault"
 \`\`\``,
   };
 
-  return [obsidianInitSkill, devNoteSkill, workSopSkill, dailyLogSkill, vaultSearchSkill];
+  const nightlyReviewSkill: CanonicalSkillSpec = {
+    name: "nightly-review",
+    description:
+      "每日凌晨跨工作区汇总昨日 DSH 会话进展，收尾更新昨日工作日记，并自动生成带昨日速览与遗留待办接力的今日晨间日记（支持一键配置 DSH 定时任务）。",
+    whenToUse:
+      "用户希望设置/调整每日凌晨自动总结会话的定时任务，或触发[OAK-NIGHTLY-REVIEW]跨会话复盘昨天干了什么、遗留今天要做什么时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# 每日凌晨跨会话自动复盘与晨间待办接力技能
+
+本技能支持 **「配置凌晨定时任务」** 与 **「执行跨会话复盘落盘」** 两种模式。
+
+---
+
+## 模式 A：当用户要求开启或修改「每日凌晨定时总结」任务时
+
+直接调用 DSH 内置的 \`schedule_create\`（若已存在同类任务则先 \`schedule_list\` 查看并用 \`schedule_edit\` 更新），推荐参数如下：
+
+- \`title\`: \`"每日工作会话复盘与今日待办生成"\`
+- \`target\`: \`"new"\`（每次凌晨运行独立新建干净会话，避免历史上下文累积膨胀）
+- \`rrule\`: \`"DTSTART;TZID=Asia/Shanghai:20261205T033000\\nRRULE:FREQ=DAILY"\`（若用户指定了其他时间如 02:00 / 04:00，按用户指定钟点调整 \`T033000\`）
+- \`prompt\`:
+  \`\`\`text
+  [OAK-NIGHTLY-REVIEW] 请加载 skill "nightly-review" 执行每日凌晨复盘：调用 oak_sessions_digest 汇总昨日全部会话，收尾更新昨日工作日记，并为今天预生成包含昨日完成速览与遗留接力待办的晨间日记草稿（严守终态直述原则，不带过程试错包袱）。
+  \`\`\`
+
+> 说明：若夜间电脑休眠或 DSH 关闭，早上打开 DSH 桌面端时宿主会自动补跑最近错过的一次任务。
+
+---
+
+## 模式 B：执行复盘（凌晨定时触发或用户手动执行 \`/nightly-review\`）
+
+### 第 1 步：拉取跨工作区会话摘要
+调用 \`oak_sessions_digest\`（凌晨运行时不传 \`date\` 默认自动汇总昨天 \`04:00\` 至今天 \`04:00\` 窗口内的本机 + 远程 \`dsh-remote\` 全部活跃会话；若用户在白天手动说“复盘今天”，则传当天 \`date\`）。
+- 若 \`activeSessionsCount === 0\`（昨天没有任何实质对话，例如周末休息）：**不要硬编空日记刷屏**，直接简短回复“昨日无活跃研发会话，跳过自动日记写入”即可结束。
+
+### 第 2 步：收尾更新【昨天】的工作日记（\`date = digest.targetDate\`）
+调用 \`oak_daily_append\`（传入 \`date: digest.targetDate\`）：
+- \`focus\`: 25 字以内概括昨日核心主线；
+- \`progress\`: **只写昨日最终跑通、敲定或交付的实打实结果**（按 \`[项目/模块] 结果事实\` 提炼）；
+- \`doneMatches\`: 若昨日会话完成了早间日记里列出的待办，传入匹配词自动将 \`[ ]\` 勾选为 \`[x]\`；
+- \`insights\`: 若昨日会话经历过有参考价值的排障定位或**方案转向**（例如“原本考虑方案 A，讨论后改用方案 B 落地”），**仅在此板块用一句话客观简记取舍原因**，绝不在推进项或正式文档里反复啰嗦；
+- \`highlight\`: 若昨日有显著性能优化量化成果或里程碑突破，设为 \`true\`。
+
+### 第 3 步：预生成【今天】的晨间工作台日记（\`date = digest.todayDate\`）
+调用 \`oak_daily_append\`（传入 \`date: digest.todayDate\`），方便用户早上打开 Obsidian 点击「今日日记」直接查看、手改并顺手补充今天的新安排：
+- \`yesterdayDate\`: \`digest.targetDate\`
+- \`yesterdaySummary\`: 3~5 条极简人话，浓缩昨天干成了什么（会自动渲染为顶部 \`> [!summary] 昨日完成速览\` 折叠块并双链到昨日日记）；
+- \`todos\`: 汇总昨天各会话未闭环的遗留项（\`[昨日遗留] ...\`）以及顺理成章今天接着要验证/推进的下一步（\`[今日顺延] ...\`），控制在精炼可执行的颗粒度，留出空间给用户早上手改。
+
+### 第 4 步：写作红线（必守）
+- **严禁防御性描述与试错流水账**：同日会话里一开始没想好、中途换掉的初版草稿或当场修掉的小错，不要当作大事总结，更禁止出现「相比之前的方案」「在此前基础上改进」「为防止再次出现…」等防御性废话。`,
+  };
+
+  return [
+    obsidianInitSkill,
+    devNoteSkill,
+    workSopSkill,
+    dailyLogSkill,
+    nightlyReviewSkill,
+    vaultSearchSkill,
+  ];
 }

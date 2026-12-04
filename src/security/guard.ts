@@ -12,6 +12,7 @@ const SECRET_PATTERNS: Array<{ name: string; regex: RegExp }> = [
 export interface ContentInspectionResult {
   leakedSecrets: string[];
   matchedForbiddenPhrases: string[];
+  matchedDefensivePhrases: string[];
 }
 
 export class VaultSecurityGuard {
@@ -74,22 +75,37 @@ export class VaultSecurityGuard {
       phrase.length > 0 && markdown.includes(phrase)
     );
 
-    return { leakedSecrets, matchedForbiddenPhrases };
+    const defensiveList = this.config.notes.defensiveHistoryPhrases ?? [];
+    const matchedDefensivePhrases = defensiveList.filter(
+      (phrase) => phrase.length > 0 && markdown.includes(phrase)
+    );
+
+    return { leakedSecrets, matchedForbiddenPhrases, matchedDefensivePhrases };
   }
 
-  public assertContentSafeForWrite(markdown: string, options?: { strictStyle?: boolean }): ContentInspectionResult {
+  public assertContentSafeForWrite(
+    markdown: string,
+    options?: { strictStyle?: boolean; allowProcessNotes?: boolean }
+  ): ContentInspectionResult {
     const inspection = this.inspectContent(markdown);
     if (this.config.security.blockSecretsOnWrite && inspection.leakedSecrets.length > 0) {
       throw new Error(
         `敏感凭据泄露拦截: 待写入内容中检测到疑似真实密钥 (${inspection.leakedSecrets.join(", ")})，请脱敏后重试`
       );
     }
-    if (options?.strictStyle && inspection.matchedForbiddenPhrases.length > 0) {
+    const styleHits = [
+      ...inspection.matchedForbiddenPhrases,
+      ...(options?.allowProcessNotes ? [] : inspection.matchedDefensivePhrases),
+    ];
+    if (options?.strictStyle && styleHits.length > 0) {
       throw new Error(
-        `文风审查未通过（命中禁用官腔词: ${inspection.matchedForbiddenPhrases.join("、")}），请改写为直白工程师语言`
+        `文风审查未通过（命中禁用官腔或试错演进包袱词: ${styleHits.join("、")}），请直接按终态定稿直述`
       );
     }
-    return inspection;
+    return {
+      ...inspection,
+      matchedForbiddenPhrases: styleHits,
+    };
   }
 
   private normalizeRel(dir: string): string {

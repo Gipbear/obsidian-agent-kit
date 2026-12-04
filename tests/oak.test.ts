@@ -289,8 +289,9 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       oakCliInvocation: "oak",
     });
 
-    expect(syncRes.writtenFiles).toHaveLength(6);
+    expect(syncRes.writtenFiles).toHaveLength(7);
     expect(fs.existsSync(path.join(dshHome, "skills/obsidian-init/SKILL.md"))).toBe(true);
+    expect(fs.existsSync(path.join(dshHome, "skills/nightly-review/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/dev-note/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/work-sop/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/daily-log/SKILL.md"))).toBe(true);
@@ -371,12 +372,14 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       "dev-note",
       "work-sop",
       "daily-log",
+      "nightly-review",
       "vault-search",
     ]);
     expect([...registeredTools.keys()]).toEqual([
       "oak_init",
       "oak_card_create",
       "oak_daily_append",
+      "oak_sessions_digest",
       "oak_vault_search",
       "oak_note_list",
       "oak_note_read",
@@ -621,5 +624,159 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       if (prevObsJson === undefined) delete process.env.OBSIDIAN_APP_JSON_PATH;
       else process.env.OBSIDIAN_APP_JSON_PATH = prevObsJson;
     }
+  });
+
+  it("summarizes cross-workspace sessions for nightly review, writes morning handoff logs, and blocks defensive history phrasing", async () => {
+    const { buildCrossWorkspaceSessionsDigest, writeVaultNote } = await import("../src/index.js");
+
+    const root = makeTempDir("oak-nightly-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+    const { config } = writeConfigFile(cfgFile, { vault: { path: vaultDir } });
+    const guard = new VaultSecurityGuard(config);
+    scaffoldVaultDirectories(config, guard);
+    const backend = new FilesystemBackend(guard);
+
+    const tAfternoon = new Date(2026, 11, 4, 16, 20, 0).getTime();
+    const tLateNight = new Date(2026, 11, 5, 1, 15, 0).getTime(); // 01:15 AM on Dec 5 -> still counts as Dec 4 workday (< 04:00)
+    const nightlyCronNow = new Date(2026, 11, 5, 3, 30, 0); // 03:30 AM on Dec 5
+
+    const mockSessionQuery = {
+      async listSessions() {
+        return [
+          { header: { id: "s-remote-1", cwd: "C:/Users/me/.dsh/remote-workspaces/ubuntu-22/order-svc" } },
+          { header: { id: "s-local-2", cwd: "D:/workspace/obsidian-agent-kit" } },
+          { header: { id: "s-self-cron", cwd: "D:/workspace/default" } },
+        ];
+      },
+      async readTitle(id: string) {
+        if (id === "s-remote-1") return { title: "订单导出流式改造" };
+        return undefined;
+      },
+      async readSession(id: string) {
+        if (id === "s-remote-1") {
+          return {
+            session: { id, cwd: "C:/Users/me/.dsh/remote-workspaces/ubuntu-22/order-svc" },
+            events: [
+              {
+                type: "user/message",
+                time: tAfternoon,
+                data: { content: [{ type: "text", text: "订单 CSV 导出偶发 OOM，先看看怎么改" }] },
+              },
+              {
+                type: "user/message",
+                time: tAfternoon + 1000,
+                data: {
+                  source: { kind: "skill-invocation", form: "instructions" },
+                  content: [{ type: "text", text: "<skill_content>很长的注入指令不应被当作用户提问</skill_content>" }],
+                },
+              },
+              {
+                type: "assistant/message",
+                time: tAfternoon + 5000,
+                data: { message: { content: [{ type: "text", text: "初版打算分页查到内存拼接（后被推翻）" }] } },
+              },
+              {
+                type: "assistant/message",
+                time: tLateNight,
+                data: { message: { content: [{ type: "text", text: "已改为游标流式响应直写 HTTP，压测峰值内存稳定在 38MB。" }] } },
+              },
+              {
+                type: "todo/write",
+                time: tLateNight + 100,
+                data: {
+                  todos: [
+                    { content: "完成游标流式改造", status: "completed" },
+                    { content: "补齐大租户灰度监控告警", status: "pending" },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+        if (id === "s-local-2") {
+          return {
+            session: { id, cwd: "D:/workspace/obsidian-agent-kit" },
+            events: [
+              {
+                type: "user/message",
+                time: tAfternoon,
+                data: { content: [{ type: "text", text: "接入 Obsidian 自动对齐配置" }] },
+              },
+              {
+                type: "assistant/message",
+                time: tAfternoon + 2000,
+                data: { message: { content: [{ type: "text", text: "已完成 obsidian.json 自发现与 .obsidian 配置对齐。" }] } },
+              },
+            ],
+          };
+        }
+        return {
+          session: { id, cwd: "D:/workspace/default" },
+          events: [
+            {
+              type: "user/message",
+              time: nightlyCronNow.getTime(),
+              data: { content: [{ type: "text", text: "[OAK-NIGHTLY-REVIEW] 自动复盘" }] },
+            },
+          ],
+        };
+      },
+    };
+
+    const digest = await buildCrossWorkspaceSessionsDigest(mockSessionQuery, {
+      now: nightlyCronNow,
+      excludeSessionId: "s-self-cron",
+    });
+
+    expect(digest.targetDate).toBe("2026-12-04");
+    expect(digest.todayDate).toBe("2026-12-05");
+    expect(digest.activeSessionsCount).toBe(2);
+    expect(digest.sessions[0]?.workspace).toBe("remote:ubuntu-22/order-svc");
+    expect(digest.sessions[0]?.userRequests).toHaveLength(1); // injected skill block skipped
+    expect(digest.sessions[0]?.todos.unfinished).toEqual(["补齐大租户灰度监控告警"]);
+
+    // Nightly job pre-creates today's (2026-12-05) morning handoff note
+    await appendDailyLog(config, guard, backend, {
+      date: "2026-12-05",
+      focus: "订单导出灰度监控收尾",
+      yesterdayDate: "2026-12-04",
+      yesterdaySummary: [
+        "订单导出改为游标流式输出，峰值内存压至 38MB",
+        "完成 Obsidian 零配置自发现接入",
+      ],
+      todos: [
+        "[昨日遗留] 补齐大租户灰度监控告警",
+        "[今日顺延] 观察早高峰导出接口 P99 指标",
+      ],
+    });
+
+    // Daytime manual/AI update on 2026-12-05 must preserve top [!summary] callout and check off completed todo
+    await appendDailyLog(config, guard, backend, {
+      date: "2026-12-05",
+      doneMatches: ["灰度监控告警"],
+      progress: ["[订单服务] 大租户导出监控大盘与阈值告警上线"],
+    });
+
+    const morningNote = fs.readFileSync(path.join(vaultDir, "50_Daily/2026-12-05.md"), "utf8");
+    expect(morningNote).toContain("> [!summary] 昨日完成速览（[[2026-12-04|查看昨日完整日记]]）");
+    expect(morningNote).toContain("> - 订单导出改为游标流式输出，峰值内存压至 38MB");
+    expect(morningNote).toContain("- [x] [昨日遗留] 补齐大租户灰度监控告警");
+    expect(morningNote).toContain("- [ ] [今日顺延] 观察早高峰导出接口 P99 指标");
+
+    // Formal project doc catches defensive/trial-and-error phrasing
+    const warnNote = await writeVaultNote(guard, backend, {
+      path: "30_Projects/export-design.md",
+      content: "# 导出方案\n\n相比之前的方案，我们后来改用游标流式读取。\n",
+    });
+    expect(warnNote.styleWarnings).toContain("相比之前的方案");
+
+    await expect(
+      writeVaultNote(guard, backend, {
+        path: "30_Projects/export-design-strict.md",
+        content: "# 导出方案\n\n起初我们尝试全量加载，后来发现内存不够。\n",
+        strictStyle: true,
+      })
+    ).rejects.toThrow(/文风审查未通过/);
   });
 });

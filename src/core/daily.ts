@@ -4,9 +4,9 @@ import type { VaultSecurityGuard } from "../security/guard.js";
 import { formatLocalDate, parseMarkdownNote, serializeMarkdownNote } from "./markdown.js";
 
 const DAILY_SECTIONS = {
-  progress: "## 1. 今日实打实推进（结果与量化事实）",
-  todos: "## 2. 卡点与明日接力（明早打开直接干）",
-  insights: "## 3. 今日踩坑与经验苗头（知识复利池）",
+  todos: "## 1. 今日待办与遗留接力（早上打开直接增删调整）",
+  progress: "## 2. 今日实打实推进（结果与量化事实）",
+  insights: "## 3. 今日踩坑与方案转向（过程留痕）",
   memos: "## 4. 关键拍板与随手备忘（防扯皮留痕）",
 } as const;
 
@@ -16,6 +16,8 @@ export interface DailyAppendInput {
   date?: string;
   focus?: string;
   highlight?: boolean;
+  yesterdayDate?: string;
+  yesterdaySummary?: string[];
   progress?: string[];
   todos?: string[];
   doneMatches?: string[];
@@ -34,45 +36,60 @@ export interface DailyAppendResult {
   styleWarnings: string[];
 }
 
-function parseDailySections(body: string): Record<DailySectionKey, string[]> {
+interface ParsedDailyBody {
+  yesterdayCalloutLines: string[];
+  buckets: Record<DailySectionKey, string[]>;
+}
+
+function classifyHeading(headingLine: string): DailySectionKey | null {
+  if (/待办|接力/.test(headingLine)) return "todos";
+  if (/推进|完成/.test(headingLine)) return "progress";
+  if (/踩坑|苗头|转向/.test(headingLine)) return "insights";
+  if (/拍板|备忘/.test(headingLine)) return "memos";
+  return null;
+}
+
+function parseDailySections(body: string): ParsedDailyBody {
   const buckets: Record<DailySectionKey, string[]> = {
-    progress: [],
     todos: [],
+    progress: [],
     insights: [],
     memos: [],
   };
+  const yesterdayCalloutLines: string[] = [];
 
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   let currentKey: DailySectionKey | null = null;
+  let inTopCallout = false;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    if (trimmed.startsWith("## 1.")) {
-      currentKey = "progress";
-      continue;
-    }
-    if (trimmed.startsWith("## 2.")) {
-      currentKey = "todos";
-      continue;
-    }
-    if (trimmed.startsWith("## 3.")) {
-      currentKey = "insights";
-      continue;
-    }
-    if (trimmed.startsWith("## 4.")) {
-      currentKey = "memos";
+    if (trimmed.startsWith("## ")) {
+      inTopCallout = false;
+      currentKey = classifyHeading(trimmed);
       continue;
     }
     if (trimmed.startsWith("# ")) {
+      inTopCallout = false;
       continue;
     }
 
-    if (currentKey && trimmed.length > 0) {
+    if (currentKey === null) {
+      if (trimmed.startsWith("> [!summary]") || (inTopCallout && trimmed.startsWith(">"))) {
+        inTopCallout = true;
+        yesterdayCalloutLines.push(rawLine);
+      } else if (trimmed.length === 0 && inTopCallout) {
+        inTopCallout = false;
+      }
+      continue;
+    }
+
+    if (trimmed.length > 0) {
       buckets[currentKey].push(rawLine);
     }
   }
 
-  return buckets;
+  return { yesterdayCalloutLines, buckets };
 }
 
 function appendUniqueLines(existing: string[], additions: string[], formatter: (item: string) => string): void {
@@ -105,6 +122,37 @@ function formatTodoBullet(text: string): string {
   return `- [ ] ${text}`;
 }
 
+function buildYesterdayCallout(
+  existingLines: string[],
+  yesterdayDate?: string,
+  yesterdaySummary?: string[]
+): string[] {
+  const cleanSummary = (yesterdaySummary ?? []).map((s) => s.replace(/^[-*>\s]+/, "").trim()).filter(Boolean);
+  if (cleanSummary.length === 0) {
+    return existingLines;
+  }
+  const linkSuffix = yesterdayDate ? `（[[${yesterdayDate}|查看昨日完整日记]]）` : "";
+  const header =
+    existingLines.length > 0 && existingLines[0]!.trim().startsWith("> [!summary]")
+      ? existingLines[0]!.trim()
+      : `> [!summary] 昨日完成速览${linkSuffix}`;
+
+  const existingItems = existingLines
+    .slice(1)
+    .map((l) => l.replace(/^>\s*[-*]?\s*/, "").trim())
+    .filter(Boolean);
+  const merged = [...existingItems];
+  const seen = new Set(merged);
+  for (const item of cleanSummary) {
+    if (!seen.has(item)) {
+      merged.push(item);
+      seen.add(item);
+    }
+  }
+
+  return [header, ...merged.map((item) => `> - ${item}`)];
+}
+
 export async function appendDailyLog(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
@@ -120,9 +168,10 @@ export async function appendDailyLog(
   const alreadyExists = await backend.exists(relPosixPath);
 
   let existingFrontmatter: Record<string, unknown> = {};
+  let yesterdayCalloutLines: string[] = [];
   let buckets: Record<DailySectionKey, string[]> = {
-    progress: [],
     todos: [],
+    progress: [],
     insights: [],
     memos: [],
   };
@@ -131,7 +180,9 @@ export async function appendDailyLog(
     const rawExisting = await backend.readNote(relPosixPath);
     const parsed = parseMarkdownNote(rawExisting);
     existingFrontmatter = parsed.frontmatter;
-    buckets = parseDailySections(parsed.body);
+    const parsedBody = parseDailySections(parsed.body);
+    yesterdayCalloutLines = parsedBody.yesterdayCalloutLines;
+    buckets = parsedBody.buckets;
   }
 
   let checkedOffCount = 0;
@@ -140,8 +191,8 @@ export async function appendDailyLog(
       if (!/^-\s*\[\s\]\s+/.test(line.trim())) {
         return line;
       }
-      const matched = input.doneMatches!.some((kw) =>
-        kw.trim().length > 0 && line.toLowerCase().includes(kw.trim().toLowerCase())
+      const matched = input.doneMatches!.some(
+        (kw) => kw.trim().length > 0 && line.toLowerCase().includes(kw.trim().toLowerCase())
       );
       if (matched) {
         checkedOffCount += 1;
@@ -151,10 +202,29 @@ export async function appendDailyLog(
     });
   }
 
-  appendUniqueLines(buckets.progress, input.progress ?? [], formatBullet);
   appendUniqueLines(buckets.todos, input.todos ?? [], formatTodoBullet);
+  appendUniqueLines(buckets.progress, input.progress ?? [], formatBullet);
   appendUniqueLines(buckets.insights, input.insights ?? [], formatBullet);
   appendUniqueLines(buckets.memos, input.memos ?? [], formatBullet);
+
+  const placeholderSet = new Set([
+    "- 暂无记录",
+    "- [ ] 暂无待办阻塞项",
+    "- 暂无踩坑或拆卡苗头",
+    "- 暂无踩坑或方案转向记录",
+    "- 暂无会议拍板备忘",
+  ]);
+  for (const key of Object.keys(buckets) as DailySectionKey[]) {
+    if (buckets[key].length > 1) {
+      buckets[key] = buckets[key].filter((line) => !placeholderSet.has(line.trim()));
+    }
+  }
+
+  const calloutLines = buildYesterdayCallout(
+    yesterdayCalloutLines,
+    input.yesterdayDate,
+    input.yesterdaySummary
+  );
 
   const mergedHighlight = Boolean(existingFrontmatter.highlight) || Boolean(input.highlight);
   const mergedFocus =
@@ -177,38 +247,15 @@ export async function appendDailyLog(
     return `${heading}\n\n${content}`;
   };
 
-  const body = [
-    `# ${date} 工作日记`,
-    "",
-    renderSection(DAILY_SECTIONS.progress, buckets.progress, "- 暂无记录"),
-    "",
-    renderSection(DAILY_SECTIONS.todos, buckets.todos, "- [ ] 暂无待办阻塞项"),
-    "",
-    renderSection(DAILY_SECTIONS.insights, buckets.insights, "- 暂无踩坑或拆卡苗头"),
-    "",
-    renderSection(DAILY_SECTIONS.memos, buckets.memos, "- 暂无会议拍板备忘"),
-  ].join("\n");
-
-  for (const key of Object.keys(buckets) as DailySectionKey[]) {
-    if (buckets[key].length > 1) {
-      buckets[key] = buckets[key].filter(
-        (line) =>
-          line.trim() !== "- 暂无记录" &&
-          line.trim() !== "- [ ] 暂无待办阻塞项" &&
-          line.trim() !== "- 暂无踩坑或拆卡苗头" &&
-          line.trim() !== "- 暂无会议拍板备忘"
-      );
-    }
-  }
-
   const cleanedBody = [
     `# ${date} 工作日记`,
-    "",
-    renderSection(DAILY_SECTIONS.progress, buckets.progress, "- 暂无记录"),
+    ...(calloutLines.length > 0 ? ["", ...calloutLines] : []),
     "",
     renderSection(DAILY_SECTIONS.todos, buckets.todos, "- [ ] 暂无待办阻塞项"),
     "",
-    renderSection(DAILY_SECTIONS.insights, buckets.insights, "- 暂无踩坑或拆卡苗头"),
+    renderSection(DAILY_SECTIONS.progress, buckets.progress, "- 暂无记录"),
+    "",
+    renderSection(DAILY_SECTIONS.insights, buckets.insights, "- 暂无踩坑或方案转向记录"),
     "",
     renderSection(DAILY_SECTIONS.memos, buckets.memos, "- 暂无会议拍板备忘"),
   ].join("\n");
@@ -216,6 +263,7 @@ export async function appendDailyLog(
   const finalMarkdown = serializeMarkdownNote(frontmatter, cleanedBody);
   const inspection = guard.assertContentSafeForWrite(finalMarkdown, {
     strictStyle: input.strictStyle,
+    allowProcessNotes: true,
   });
 
   const written = await backend.writeNote(relPosixPath, finalMarkdown);

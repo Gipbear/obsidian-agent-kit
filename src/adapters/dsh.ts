@@ -87,8 +87,12 @@ export class DshAdapter implements AgentAdapter {
         "  1. 沉淀代码排障、技术方案或底层机制 -> 调用 `skill` 加载 `dev-note`，通过 `oak_card_create`（`domain: \"dev\"`）或 `oak card create --domain dev` 落盘。",
         "  2. 沉淀日常工作经验、沟通套路或流程 SOP -> 调用 `skill` 加载 `work-sop`，通过 `oak_card_create`（`domain: \"work\"`）或 `oak card create --domain work` 落盘。",
         "  3. 记录或补充今日工作日记、待办与会议备忘 -> 调用 `skill` 加载 `daily-log`，通过 `oak_daily_append` 或 `oak daily append` 增量更新。",
-        "  4. 检索过往踩坑记录或工作打法 -> 调用 `skill` 加载 `vault-search`，通过 `oak_vault_search` 或 `oak search` 查询。",
-        "  5. 通用笔记增删改查（浏览目录、按路径精读、新建/局部编辑/重命名移动可写区笔记、归档或物理删除） -> 优先调用 `oak_note_list`、`oak_note_read`、`oak_note_write`、`oak_note_update`、`oak_note_move`、`oak_note_delete`（或 `oak note <list|read|write|update|move|delete>`）；删除默认软删除归档至 `90_Archive/Deleted/`，仅在用户明确要求彻底删除时传 `permanent: true`。",
+        "  4. 每日凌晨自动总结昨日全工作区会话并预生成今日晨间待办（或配置定时任务） -> 调用 `skill` 加载 `nightly-review`，配合 `oak_sessions_digest`、`oak_daily_append` 与 `schedule_create`。",
+        "  5. 检索过往踩坑记录或工作打法 -> 调用 `skill` 加载 `vault-search`，通过 `oak_vault_search` 或 `oak search` 查询。",
+        "  6. 通用笔记增删改查（浏览目录、按路径精读、新建/局部编辑/重命名移动可写区笔记、归档或物理删除） -> 优先调用 `oak_note_list`、`oak_note_read`、`oak_note_write`、`oak_note_update`、`oak_note_move`、`oak_note_delete`（或 `oak note <list|read|write|update|move|delete>`）；删除默认软删除归档至 `90_Archive/Deleted/`，仅在用户明确要求彻底删除时传 `permanent: true`。",
+        "- **全局文档与笔记文风铁律（终态直述，禁带过程包袱与防御性描述）**：",
+        "  - 写任何方案文档、技术卡片或总结时，**只直接描述最终敲定落地的方案本身**。如果同一天讨论中途推翻了方案一改用方案二，或当场修掉了初版问题，严禁把未想好的初版细节写进定稿，禁止反复渲染“相比之前方案改进/优化”、“注意这里已不再采用…”、“为避免再次出现刚才的…”等防御性补丁话术。",
+        "  - 若确需体现取舍，在正式方案中最多保留静态客观的「方案对比」模块直陈优劣边界；当天讨论中的转向过程仅在 `50_Daily` 工作日记的「今日踩坑与方案转向」简记一句即可。",
       ].join("\n");
 
       const updated = upsertManagedAgentsBlock(existing, managedBody);
@@ -119,7 +123,14 @@ export class DshAdapter implements AgentAdapter {
 
   public async inspect(ctx: AdapterContext): Promise<AdapterInspectResult> {
     const dshHome = path.resolve(expandHome(ctx.config.agents.dsh.dshHome));
-    const expectedSkills = ["obsidian-init", "dev-note", "work-sop", "daily-log", "vault-search"];
+    const expectedSkills = [
+      "obsidian-init",
+      "dev-note",
+      "work-sop",
+      "daily-log",
+      "nightly-review",
+      "vault-search",
+    ];
     const presentSkills = expectedSkills.filter((name) =>
       fs.existsSync(path.join(dshHome, "skills", name, "SKILL.md"))
     );
