@@ -1,0 +1,19 @@
+filters:
+  and:
+    - 'kind != ""'
+views:
+  - type: table
+    name: 开发经验全库速查表
+    order:
+      - file.name
+      - kind
+      - stack
+      - tldr
+      - created
+  - type: kanban
+    name: 按知识类型看板
+    groupBy: kind
+    order:
+      - file.name
+      - stack
+      - tldr

@@ -27,7 +27,7 @@
 | [`docs/02-ai-integration-workflows.md`](./docs/02-ai-integration-workflows.md) | **专题二：Obsidian 结合 AI 最大化效能实战指南**（四大主流架构对比、输入→连接→内化→产出全生命周期工作流、Karpathy LLM Wiki 实践、防污染与四层隐私防御体系） |
 | [`docs/03-essential-plugins-guide.md`](./docs/03-essential-plugins-guide.md) | **专题三：非 AI 必装基础效率插件全景指南**（老插件退役避坑盘点、Bases vs Dataview vs Tasks 深度边界辨析、6 大场景精选插件与新手三阶段渐进装机路线图） |
 | [`docs/04-ai-plugins-and-mcp-comparison.md`](./docs/04-ai-plugins-and-mcp-comparison.md) | **专题四：AI 专属插件与 MCP 连接工具深度横评**（Claudian、Copilot v4、Smart Connections、YOLO / Smart Composer、Khoj、Web Clipper Interpreter、Local REST API MCP 多维对比与三类人群配装方案） |
-| [`starter-vault/`](./starter-vault/) | **开箱即用 AI 协作知识库脚手架**：内含可直接复制到你本地 Obsidian 根目录的 `AGENTS.md` 协作宪章、`CLAUDE.md` 引用文件与防冲突 `.gitignore` 模板 |
+| [`starter-vault/`](./starter-vault/) | **开箱即用 AI 协作知识库脚手架**：内含可直接复制到你本地 Obsidian 根目录的 `AGENTS.md` 协作宪章、`CLAUDE.md` 引用文件、防冲突 `.gitignore`、`templates/dev-knowledge-card.md` 开发经验人话模板、`prompts/deepseek-v4.1-flash-note-generator.md` 专属提示词与 `DevKnowledge.base` 原生数据库视图 |
 
 ---
 
