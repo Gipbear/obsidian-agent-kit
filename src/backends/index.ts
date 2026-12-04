@@ -19,6 +19,7 @@ export interface ObsidianBackend {
   exists(relPosixPath: string): Promise<boolean>;
   readNote(relPosixPath: string): Promise<string>;
   writeNote(relPosixPath: string, content: string): Promise<{ absPath: string; relPosixPath: string }>;
+  deleteNote(relPosixPath: string): Promise<{ absPath: string; relPosixPath: string }>;
   listMarkdownFiles(): Promise<string[]>;
 }
 
@@ -46,6 +47,17 @@ export class FilesystemBackend implements ObsidianBackend {
     const tmpPath = `${resolved.absPath}.oak-tmp-${process.pid}`;
     fs.writeFileSync(tmpPath, content, "utf8");
     fs.renameSync(tmpPath, resolved.absPath);
+    return resolved;
+  }
+
+  public async deleteNote(
+    relPosixPath: string
+  ): Promise<{ absPath: string; relPosixPath: string }> {
+    const resolved = this.guard.assertCanWrite(relPosixPath);
+    if (!fs.existsSync(resolved.absPath)) {
+      throw new Error(`待删除笔记不存在: ${resolved.relPosixPath}`);
+    }
+    fs.unlinkSync(resolved.absPath);
     return resolved;
   }
 
@@ -148,12 +160,24 @@ export class LocalRestApiBackend implements ObsidianBackend {
     return resolved;
   }
 
+  public async deleteNote(
+    relPosixPath: string
+  ): Promise<{ absPath: string; relPosixPath: string }> {
+    const resolved = this.guard.assertCanWrite(relPosixPath);
+    const encoded = resolved.relPosixPath.split("/").map(encodeURIComponent).join("/");
+    const res = await this.request("DELETE", `/vault/${encoded}`);
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw new Error(`Local REST API 删除笔记失败 (${res.statusCode}): ${resolved.relPosixPath}`);
+    }
+    return resolved;
+  }
+
   public async listMarkdownFiles(): Promise<string[]> {
     return this.fsFallback.listMarkdownFiles();
   }
 
   private request(
-    method: "GET" | "PUT",
+    method: "GET" | "PUT" | "DELETE",
     urlPath: string,
     body?: string,
     contentType = "application/json"

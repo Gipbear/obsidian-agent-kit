@@ -201,6 +201,17 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
           });
           return;
         }
+        if (req.method === "DELETE") {
+          if (!store.has(key)) {
+            res.writeHead(404);
+            res.end();
+            return;
+          }
+          store.delete(key);
+          res.writeHead(204);
+          res.end();
+          return;
+        }
       }
       res.writeHead(404);
       res.end();
@@ -237,6 +248,9 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
         progress: ["通过 REST API 成功写入"],
       });
       expect(store.get("50_Daily/2026-12-04.md")).toContain("通过 REST API 成功写入");
+
+      await backend.deleteNote("50_Daily/2026-12-04.md");
+      expect(store.has("50_Daily/2026-12-04.md")).toBe(false);
     } finally {
       delete process.env.TEST_OBSIDIAN_KEY;
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -354,6 +368,12 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       "oak_card_create",
       "oak_daily_append",
       "oak_vault_search",
+      "oak_note_list",
+      "oak_note_read",
+      "oak_note_write",
+      "oak_note_update",
+      "oak_note_move",
+      "oak_note_delete",
       "oak_doctor",
     ]);
 
@@ -383,5 +403,119 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     );
     expect(searchOut.hits).toHaveLength(1);
     expect(searchOut.topHitContent).toContain("PowerShell管道UTF8乱码踩坑");
+
+    // Full Vault CRUD lifecycle via native tools + CLI
+    const writeRes = JSON.parse(
+      await registeredTools.get("oak_note_write").execute({
+        configPath: cfgFile,
+        path: "00_Inbox/gateway-draft",
+        content: "---\ntags:\n  - gateway\n---\n\n# 网关改造速记\n\n初始方案 v1。\n\n## 待办\n\n- [ ] 压测对比\n",
+      })
+    );
+    expect(writeRes.relPosixPath).toBe("00_Inbox/gateway-draft.md");
+    expect(writeRes.createdNew).toBe(true);
+
+    // Duplicate create without overwrite should reject
+    await expect(
+      registeredTools.get("oak_note_write").execute({
+        configPath: cfgFile,
+        path: "00_Inbox/gateway-draft.md",
+        content: "冲突覆盖",
+      })
+    ).rejects.toThrow(/目标笔记已存在/);
+
+    // Update: replace, heading append, prepend after frontmatter
+    await registeredTools.get("oak_note_update").execute({
+      configPath: cfgFile,
+      path: "00_Inbox/gateway-draft.md",
+      mode: "replace",
+      oldString: "初始方案 v1。",
+      newString: "升级方案 v2（支持连接池复用）。",
+    });
+    await registeredTools.get("oak_note_update").execute({
+      configPath: cfgFile,
+      path: "00_Inbox/gateway-draft.md",
+      mode: "append",
+      heading: "## 待办",
+      content: "- [ ] 灰度切流 10%",
+    });
+    await registeredTools.get("oak_note_update").execute({
+      configPath: cfgFile,
+      path: "00_Inbox/gateway-draft.md",
+      mode: "prepend",
+      content: "> [!note] 核心目标：降低 P99 延迟",
+    });
+
+    // Move from 00_Inbox to 30_Projects
+    const moveRes = JSON.parse(
+      await registeredTools.get("oak_note_move").execute({
+        configPath: cfgFile,
+        fromPath: "00_Inbox/gateway-draft.md",
+        toPath: "30_Projects/gateway-plan.md",
+      })
+    );
+    expect(moveRes.toRelPosixPath).toBe("30_Projects/gateway-plan.md");
+    expect(fs.existsSync(path.join(vaultDir, "00_Inbox/gateway-draft.md"))).toBe(false);
+
+    // Read moved note & verify frontmatter intact + edits applied
+    const readRes = JSON.parse(
+      await registeredTools.get("oak_note_read").execute({
+        configPath: cfgFile,
+        path: "30_Projects/gateway-plan.md",
+      })
+    );
+    expect(readRes.writable).toBe(true);
+    expect(readRes.frontmatter.tags).toEqual(["gateway"]);
+    expect(readRes.content).toContain("> [!note] 核心目标：降低 P99 延迟");
+    expect(readRes.content).toContain("升级方案 v2（支持连接池复用）。");
+    expect(readRes.content).toContain("- [ ] 灰度切流 10%");
+
+    // Seed a protected note in 20_Permanent -> readable, NOT writable/deletable
+    fs.writeFileSync(path.join(vaultDir, "20_Permanent/核心原则.md"), "# 核心原则\n不可篡改。\n", "utf8");
+    const listRes = JSON.parse(
+      await registeredTools.get("oak_note_list").execute({
+        configPath: cfgFile,
+      })
+    );
+    const permItem = listRes.notes.find((n: any) => n.relPosixPath === "20_Permanent/核心原则.md");
+    expect(permItem?.writable).toBe(false);
+
+    await expect(
+      registeredTools.get("oak_note_delete").execute({
+        configPath: cfgFile,
+        path: "20_Permanent/核心原则.md",
+        permanent: true,
+      })
+    ).rejects.toThrow(/只读目录保护拦截/);
+
+    // Soft delete (default) -> moves to 90_Archive/Deleted/<date>/...
+    const softDel = JSON.parse(
+      await registeredTools.get("oak_note_delete").execute({
+        configPath: cfgFile,
+        path: "30_Projects/gateway-plan.md",
+      })
+    );
+    expect(softDel.mode).toBe("archive");
+    expect(fs.existsSync(path.join(vaultDir, "30_Projects/gateway-plan.md"))).toBe(false);
+    expect(fs.existsSync(softDel.archivedAbsPath)).toBe(true);
+
+    // Hard physical delete (permanent: true) on archived copy
+    const hardDel = JSON.parse(
+      await registeredTools.get("oak_note_delete").execute({
+        configPath: cfgFile,
+        path: softDel.archivedToRelPosixPath,
+        permanent: true,
+      })
+    );
+    expect(hardDel.mode).toBe("permanent");
+    expect(fs.existsSync(softDel.archivedAbsPath)).toBe(false);
+
+    // CLI note subcommands end-to-end
+    await runCli(["--config", cfgFile, "note", "write", "00_Inbox/cli-note.md", "--content", "# CLI笔记\n初始内容\n", "--json"]);
+    await runCli(["--config", cfgFile, "note", "update", "00_Inbox/cli-note.md", "--old", "初始内容", "--new", "已替换内容", "--json"]);
+    await runCli(["--config", cfgFile, "note", "move", "00_Inbox/cli-note.md", "30_Projects/cli-note.md", "--json"]);
+    expect(fs.readFileSync(path.join(vaultDir, "30_Projects/cli-note.md"), "utf8")).toContain("已替换内容");
+    await runCli(["--config", cfgFile, "note", "delete", "30_Projects/cli-note.md", "--permanent", "--json"]);
+    expect(fs.existsSync(path.join(vaultDir, "30_Projects/cli-note.md"))).toBe(false);
   });
 });

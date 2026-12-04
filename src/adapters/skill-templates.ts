@@ -236,7 +236,7 @@ ${cliWithCfg} search "关键词" --domain dev --json
 ${cliWithCfg} search "关键词" --domain work --json
 \`\`\`
 
-拿到 \`relPosixPath\` 后，如需查看某张卡片的完整代码解法，再读取 \`${config.vault.path}/<relPosixPath>\` 对应文件。`,
+拿到 \`relPosixPath\` 后，如需查看任意单篇笔记的完整正文，优先调用 \`oak_note_read\`（或运行 \`${cliWithCfg} note read "<relPosixPath>"\`）；如需列出某个子目录的笔记清单，可调用 \`oak_note_list\`（或运行 \`${cliWithCfg} note list --dir "40_AI_Drafts"\`）。`,
   };
 
   return [devNoteSkill, workSopSkill, dailyLogSkill, vaultSearchSkill];

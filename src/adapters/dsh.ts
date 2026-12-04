@@ -87,6 +87,7 @@ export class DshAdapter implements AgentAdapter {
         "  2. 沉淀日常工作经验、沟通套路或流程 SOP -> 调用 `skill` 加载 `work-sop`，通过 `oak_card_create`（`domain: \"work\"`）或 `oak card create --domain work` 落盘。",
         "  3. 记录或补充今日工作日记、待办与会议备忘 -> 调用 `skill` 加载 `daily-log`，通过 `oak_daily_append` 或 `oak daily append` 增量更新。",
         "  4. 检索过往踩坑记录或工作打法 -> 调用 `skill` 加载 `vault-search`，通过 `oak_vault_search` 或 `oak search` 查询。",
+        "  5. 通用笔记增删改查（浏览目录、按路径精读、新建/局部编辑/重命名移动可写区笔记、归档或物理删除） -> 优先调用 `oak_note_list`、`oak_note_read`、`oak_note_write`、`oak_note_update`、`oak_note_move`、`oak_note_delete`（或 `oak note <list|read|write|update|move|delete>`）；删除默认软删除归档至 `90_Archive/Deleted/`，仅在用户明确要求彻底删除时传 `permanent: true`。",
       ].join("\n");
 
       const updated = upsertManagedAgentsBlock(existing, managedBody);

@@ -58,6 +58,10 @@ export class VaultSecurityGuard {
     return !this.matchesAnyPrefix(relPosixPath, this.denyPrefixes);
   }
 
+  public isWritableRelPath(relPosixPath: string): boolean {
+    return this.isReadableRelPath(relPosixPath) && !this.matchesAnyPrefix(relPosixPath, this.readOnlyPrefixes);
+  }
+
   public inspectContent(markdown: string): ContentInspectionResult {
     const leakedSecrets: string[] = [];
     for (const pattern of SECRET_PATTERNS) {

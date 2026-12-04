@@ -17,6 +17,15 @@ import {
   type WorkCardKind,
 } from "../core/cards.js";
 import { appendDailyLog } from "../core/daily.js";
+import {
+  deleteVaultNote,
+  listVaultNotes,
+  moveVaultNote,
+  readVaultNote,
+  updateVaultNote,
+  writeVaultNote,
+  type UpdateNoteMode,
+} from "../core/notes.js";
 import { scaffoldVaultDirectories, searchVaultNotes } from "../core/vault.js";
 import { getAdapter, listAdapters } from "../adapters/index.js";
 
@@ -48,6 +57,12 @@ function printHelp(): void {
   card create     校验 5 段式人话结构、脱敏审查并写入技术卡 (dev) 或职场打法卡 (work)
   daily append    按章节增量合并更新每日工作日记（支持勾选已完成待办与述职高光标记）
   search <query>  在遵守隐私黑名单的前提下快速检索库内卡片与日记
+  note list       列出可读笔记清单（支持 --dir 按子目录过滤并显示是否可写）
+  note read       按相对路径读取单篇笔记原文与 Frontmatter 元数据
+  note write      在可写区新建或覆盖通用 Markdown 笔记（如 00_Inbox / 30_Projects）
+  note update     对可写区已有笔记做局部替换 (--old/--new)、章节追加 (--append) 或前置插入 (--prepend)
+  note move       在可写区之间重命名或移动笔记
+  note delete     删除可写区笔记（默认软删除归档至 90_Archive/Deleted/，加 --permanent 执行物理删除）
 
 常用示例:
   oak init --vault ~/ObsidianVault
@@ -468,6 +483,285 @@ async function cmdSearch(rawArgs: string[]): Promise<void> {
   }
 }
 
+async function cmdNoteList(rawArgs: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      dir: { type: "string" },
+      limit: { type: "string", default: "200" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  const result = await listVaultNotes(guard, backend, {
+    dir: values.dir ?? positionals[0],
+    limit: Number.parseInt(values.limit ?? "200", 10) || 200,
+  });
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`共匹配 ${result.totalMatched} 篇笔记（显示前 ${result.notes.length} 篇）:\n`);
+  for (const note of result.notes) {
+    process.stdout.write(`- [${note.writable ? "rw" : "ro"}] ${note.relPosixPath}\n`);
+  }
+}
+
+async function cmdNoteRead(rawArgs: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      path: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const targetPath = values.path ?? positionals[0];
+  if (!targetPath) {
+    throw new Error("请提供要读取的笔记相对路径，例如: oak note read \"40_AI_Drafts/Dev/xxx.md\"");
+  }
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+  const result = await readVaultNote(guard, backend, targetPath);
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
+}
+
+async function cmdNoteWrite(rawArgs: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      path: { type: "string" },
+      content: { type: "string" },
+      file: { type: "string" },
+      "delete-file": { type: "boolean", default: false },
+      stdin: { type: "boolean", default: false },
+      overwrite: { type: "boolean", default: false },
+      strict: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const targetPath = values.path ?? positionals[0];
+  if (!targetPath) {
+    throw new Error("请提供目标笔记相对路径，例如: oak note write \"00_Inbox/idea.md\" --content \"...\"");
+  }
+
+  const resolvedInputFile = values.file ? path.resolve(values.file) : undefined;
+  const content =
+    values.content !== undefined
+      ? values.content
+      : resolvedInputFile
+        ? fs.readFileSync(resolvedInputFile, "utf8")
+        : values.stdin
+          ? readStdinSync()
+          : undefined;
+
+  if (content === undefined) {
+    throw new Error("请通过 --content、--file 或 --stdin 提供笔记正文内容");
+  }
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  const result = await writeVaultNote(guard, backend, {
+    path: targetPath,
+    content,
+    overwrite: values.overwrite,
+    strictStyle: values.strict,
+  });
+
+  if (resolvedInputFile && values["delete-file"] && fs.existsSync(resolvedInputFile)) {
+    fs.unlinkSync(resolvedInputFile);
+  }
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`${result.createdNew ? "已新建" : "已覆盖更新"}笔记: ${result.absPath}\n`);
+}
+
+async function cmdNoteUpdate(rawArgs: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      path: { type: "string" },
+      mode: { type: "string" },
+      old: { type: "string" },
+      new: { type: "string" },
+      all: { type: "boolean", default: false },
+      append: { type: "string" },
+      prepend: { type: "string" },
+      heading: { type: "string" },
+      content: { type: "string" },
+      file: { type: "string" },
+      "delete-file": { type: "boolean", default: false },
+      stdin: { type: "boolean", default: false },
+      strict: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const targetPath = values.path ?? positionals[0];
+  if (!targetPath) {
+    throw new Error("请提供待更新的笔记相对路径，例如: oak note update \"30_Projects/plan.md\" --append \"- 新增事项\"");
+  }
+
+  const resolvedInputFile = values.file ? path.resolve(values.file) : undefined;
+  const externalBody = resolvedInputFile
+    ? fs.readFileSync(resolvedInputFile, "utf8")
+    : values.stdin
+      ? readStdinSync()
+      : values.content;
+
+  let mode: UpdateNoteMode;
+  let content: string | undefined;
+
+  if (values.mode) {
+    mode = values.mode as UpdateNoteMode;
+    content = values.append ?? values.prepend ?? externalBody;
+  } else if (values.old !== undefined) {
+    mode = "replace";
+  } else if (values.append !== undefined) {
+    mode = "append";
+    content = values.append;
+  } else if (values.prepend !== undefined) {
+    mode = "prepend";
+    content = values.prepend;
+  } else if (externalBody !== undefined) {
+    mode = values.heading ? "append" : "overwrite";
+    content = externalBody;
+  } else {
+    throw new Error("请指定更新操作：局部替换 (--old/--new)、追加 (--append)、前置插入 (--prepend) 或全文替换 (--content/--file/--stdin)");
+  }
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  const result = await updateVaultNote(guard, backend, {
+    path: targetPath,
+    mode,
+    oldString: values.old,
+    newString: values.new ?? "",
+    replaceAll: values.all,
+    content,
+    heading: values.heading,
+    strictStyle: values.strict,
+  });
+
+  if (resolvedInputFile && values["delete-file"] && fs.existsSync(resolvedInputFile)) {
+    fs.unlinkSync(resolvedInputFile);
+  }
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`已更新笔记 (${result.mode}): ${result.absPath}\n`);
+}
+
+async function cmdNoteMove(rawArgs: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      from: { type: "string" },
+      to: { type: "string" },
+      overwrite: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const fromPath = values.from ?? positionals[0];
+  const toPath = values.to ?? positionals[1];
+  if (!fromPath || !toPath) {
+    throw new Error("请提供源路径与目标路径，例如: oak note move \"00_Inbox/draft.md\" \"30_Projects/draft.md\"");
+  }
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  const result = await moveVaultNote(guard, backend, {
+    fromPath,
+    toPath,
+    overwrite: values.overwrite,
+  });
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`已移动笔记: ${result.fromRelPosixPath} -> ${result.toRelPosixPath}\n`);
+}
+
+async function cmdNoteDelete(rawArgs: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      path: { type: "string" },
+      permanent: { type: "boolean", default: false },
+      hard: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+
+  const targetPath = values.path ?? positionals[0];
+  if (!targetPath) {
+    throw new Error("请提供要删除的笔记相对路径，例如: oak note delete \"40_AI_Drafts/Dev/old.md\"");
+  }
+
+  const loaded = loadConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+
+  const result = await deleteVaultNote(loaded.config, guard, backend, {
+    path: targetPath,
+    permanent: Boolean(values.permanent || values.hard),
+  });
+
+  if (values.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+
+  if (result.mode === "permanent") {
+    process.stdout.write(`已永久物理删除笔记: ${result.deletedRelPosixPath}\n`);
+  } else {
+    process.stdout.write(`已软删除并归档笔记: ${result.deletedRelPosixPath} -> ${result.archivedToRelPosixPath}\n`);
+  }
+}
+
 function extractLeadingGlobalArgs(argv: string[]): { remaining: string[]; globalConfig?: string } {
   const remaining: string[] = [];
   let globalConfig: string | undefined;
@@ -540,6 +834,32 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
   if (first === "search") {
     await cmdSearch(injectGlobalConfig(remaining.slice(1), globalConfig));
     return;
+  }
+  if (first === "note") {
+    if (second === "list") {
+      await cmdNoteList(injectGlobalConfig(rest, globalConfig));
+      return;
+    }
+    if (second === "read") {
+      await cmdNoteRead(injectGlobalConfig(rest, globalConfig));
+      return;
+    }
+    if (second === "write" || second === "create") {
+      await cmdNoteWrite(injectGlobalConfig(rest, globalConfig));
+      return;
+    }
+    if (second === "update" || second === "edit") {
+      await cmdNoteUpdate(injectGlobalConfig(rest, globalConfig));
+      return;
+    }
+    if (second === "move" || second === "rename") {
+      await cmdNoteMove(injectGlobalConfig(rest, globalConfig));
+      return;
+    }
+    if (second === "delete" || second === "rm") {
+      await cmdNoteDelete(injectGlobalConfig(rest, globalConfig));
+      return;
+    }
   }
 
   throw new Error(`未知命令: "${argv.join(" ")}"。请运行 oak --help 查看可用命令。`);

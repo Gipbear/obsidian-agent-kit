@@ -11,6 +11,15 @@ import {
   type WorkCardKind,
 } from "../core/cards.js";
 import { appendDailyLog } from "../core/daily.js";
+import {
+  deleteVaultNote,
+  listVaultNotes,
+  moveVaultNote,
+  readVaultNote,
+  updateVaultNote,
+  writeVaultNote,
+  type UpdateNoteMode,
+} from "../core/notes.js";
 import { searchVaultNotes } from "../core/vault.js";
 import { buildCanonicalSkills } from "./skill-templates.js";
 
@@ -230,6 +239,212 @@ export function apply(ctx: any): void {
       }
 
       return JSON.stringify({ vaultPath: loaded.resolvedVaultPath, hits, topHitContent }, null, 2);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_note_list",
+    description:
+      "列出本机 Obsidian 知识库中的可读笔记清单（自动跳过隐私黑名单目录，支持按子目录过滤，并返回每篇笔记是否允许写入修改）。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        dir: { type: "string", description: "可选：限定子目录前缀（例如 '40_AI_Drafts/Dev' 或 '30_Projects'）" },
+        limit: { type: "number", description: "可选：返回数量上限（默认 200）" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+      const limit = typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit) ? rawArgs.limit : 200;
+      const res = await listVaultNotes(guard, backend, {
+        dir: asOptionalString(rawArgs.dir),
+        limit,
+      });
+      return JSON.stringify({ vaultPath: loaded.resolvedVaultPath, ...res }, null, 2);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_note_read",
+    description:
+      "按相对路径精确读取本机 Obsidian 中单篇笔记的完整 Markdown 原文、Frontmatter 元数据与读写权限状态（遵守隐私黑名单）。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["path"],
+      properties: {
+        path: { type: "string", description: "相对于 Vault 根目录的路径（如 '20_Permanent/xxx.md' 或 '40_AI_Drafts/Dev/xxx.md'）" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const notePath = asOptionalString(rawArgs.path);
+      if (!notePath) {
+        throw new Error("oak_note_read 必须提供非空的 path");
+      }
+      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+      const res = await readVaultNote(guard, backend, notePath);
+      return JSON.stringify(res, null, 2);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_note_write",
+    description:
+      "在本机 Obsidian 可写区（如 00_Inbox、30_Projects、40_AI_Drafts 等）新建或覆盖通用 Markdown 笔记，内置密钥防泄露与只读区保护。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["path", "content"],
+      properties: {
+        path: { type: "string", description: "相对于 Vault 根目录的笔记路径（如 '30_Projects/网关改造方案.md'）" },
+        content: { type: "string", description: "完整的 Markdown 笔记内容" },
+        overwrite: { type: "boolean", description: "若目标笔记已存在是否允许全文覆盖（默认 false）" },
+        strict: { type: "boolean", description: "是否启用严格官腔黑名单拦截（默认 false）" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const notePath = asOptionalString(rawArgs.path);
+      const content = typeof rawArgs.content === "string" ? rawArgs.content : undefined;
+      if (!notePath || content === undefined) {
+        throw new Error("oak_note_write 必须提供 path 与 content");
+      }
+      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+      const res = await writeVaultNote(guard, backend, {
+        path: notePath,
+        content,
+        overwrite: Boolean(rawArgs.overwrite),
+        strictStyle: Boolean(rawArgs.strict),
+      });
+      return JSON.stringify(res, null, 2);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_note_update",
+    description:
+      "按相对路径编辑本机 Obsidian 可写区中的已有笔记：支持精确局部替换 (replace)、指定标题或末尾追加 (append)、Frontmatter 后前置插入 (prepend) 与全文改写 (overwrite)。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["path", "mode"],
+      properties: {
+        path: { type: "string", description: "相对于 Vault 根目录的笔记路径" },
+        mode: {
+          type: "string",
+          enum: ["replace", "append", "prepend", "overwrite"],
+          description: "更新模式：replace（精确替换片段）、append（追加）、prepend（正文顶部插入）、overwrite（重写全文）",
+        },
+        oldString: { type: "string", description: "mode='replace' 时必填：待替换的原文片段" },
+        newString: { type: "string", description: "mode='replace' 时使用：替换后的新文本（传空字符串表示删除该片段）" },
+        replaceAll: { type: "boolean", description: "mode='replace' 时可选：是否替换全部匹配项（默认 false）" },
+        content: { type: "string", description: "mode 为 append / prepend / overwrite 时必填的新增或完整 Markdown 文本" },
+        heading: { type: "string", description: "mode='append' 时可选：追加到指定章节标题末尾（如 '## 进展'，不存在时自动新建该章节）" },
+        strict: { type: "boolean", description: "是否启用严格官腔黑名单拦截（默认 false）" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const notePath = asOptionalString(rawArgs.path);
+      const mode = asOptionalString(rawArgs.mode) as UpdateNoteMode | undefined;
+      if (!notePath || !mode) {
+        throw new Error("oak_note_update 必须提供 path 与 mode");
+      }
+      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+      const res = await updateVaultNote(guard, backend, {
+        path: notePath,
+        mode,
+        oldString: typeof rawArgs.oldString === "string" ? rawArgs.oldString : undefined,
+        newString: typeof rawArgs.newString === "string" ? rawArgs.newString : undefined,
+        replaceAll: Boolean(rawArgs.replaceAll),
+        content: typeof rawArgs.content === "string" ? rawArgs.content : undefined,
+        heading: asOptionalString(rawArgs.heading),
+        strictStyle: Boolean(rawArgs.strict),
+      });
+      return JSON.stringify(res, null, 2);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_note_move",
+    description:
+      "在本机 Obsidian 可写区之间重命名或移动笔记（如将 00_Inbox 速记整理移入 30_Projects 或 90_Archive；只读区与隐私区受保护禁止移出或覆盖）。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["fromPath", "toPath"],
+      properties: {
+        fromPath: { type: "string", description: "原笔记相对路径" },
+        toPath: { type: "string", description: "目标笔记相对路径" },
+        overwrite: { type: "boolean", description: "目标路径已存在时是否允许覆盖（默认 false）" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const fromPath = asOptionalString(rawArgs.fromPath);
+      const toPath = asOptionalString(rawArgs.toPath);
+      if (!fromPath || !toPath) {
+        throw new Error("oak_note_move 必须同时提供 fromPath 与 toPath");
+      }
+      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+      const res = await moveVaultNote(guard, backend, {
+        fromPath,
+        toPath,
+        overwrite: Boolean(rawArgs.overwrite),
+      });
+      return JSON.stringify(res, null, 2);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_note_delete",
+    description:
+      "删除本机 Obsidian 可写区中的笔记：默认执行软删除并移入 90_Archive/Deleted/<日期>/ 保留可恢复副本；当用户明确要求彻底物理删除时可传 permanent: true（只读区与隐私区始终禁止删除）。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["path"],
+      properties: {
+        path: { type: "string", description: "待删除笔记的相对路径" },
+        permanent: {
+          type: "boolean",
+          description: "是否彻底物理删除而不留归档副本（默认 false，推荐仅在用户明确要求物理删除时设为 true）",
+        },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const notePath = asOptionalString(rawArgs.path);
+      if (!notePath) {
+        throw new Error("oak_note_delete 必须提供 path");
+      }
+      const loaded = loadConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+      const res = await deleteVaultNote(loaded.config, guard, backend, {
+        path: notePath,
+        permanent: Boolean(rawArgs.permanent),
+      });
+      return JSON.stringify(res, null, 2);
     },
   });
 
