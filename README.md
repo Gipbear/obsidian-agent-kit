@@ -1,53 +1,87 @@
-# Obsidian 核心能力、AI 深度融合与插件生态全景调研报告
+# obsidian-agent-kit (`oak`)
 
-> **调研时间基准**：2026 年 12 月（对应 Obsidian `v1.15.x` 周期）  
-> **调研团队分工**：由 4 个专项调研组并行完成——核心功能与架构演进组、AI 原生工作流架构组、非 AI 效率插件评测组、AI 专属插件与 MCP 工具链横评组。
+配置驱动的 **Obsidian 确定性操作内核 + 多 Agent 技能编译套件**。
 
----
+不再让大模型靠纯提示词去盲猜路径、乱编章节或暴力覆盖日记：由 `obsidian-agent-kit` 集中管理本地 Obsidian 配置项、读写安全边界、三级操作通道（`Local REST API` / 官方 `Obsidian CLI` / 内置安全文件引擎），并将确定性技能一键同步至 AI 编程宿主。
 
-## 核心结论速览（Executive Summary）
-
-1. **为什么选择 Obsidian？——“File over App（文件高于应用）”在 AI 时代的巨大红利**  
-   不同于将数据锁在私有云端 JSON 与限流 API 里的富文本笔记，Obsidian 的知识库（Vault）本质上就是**操作系统的普通本地文件夹**，不仅笔记是纯文本 `.md`，连无限白板（`.canvas`）与 2025 年推出的原生数据库 **Obsidian Bases（`.base`）** 也全部采用纯文本开放标准，且自 **2025 年 2 月起个人与商业办公场景完全免费**。
-2. **先用足 2025–2026 原生新内核，少装过时老插件**  
-   随着原生 `Properties`、`Obsidian Bases`（内置表格、卡片、列表及 `v1.14` 看板视图）、内置浏览器 `Web Viewer`、官方 `Obsidian Web Clipper` 以及终端 `Obsidian CLI`（`v1.12`）的成熟，曾经必装的 `Obsidian Projects`、`DB Folder`、`Settings Search`、`Extract URL` 等插件已被官方吸收或归档退役。
-3. **Obsidian × AI 的范式跃迁：从“侧边栏聊天框”进化为“Vault as Codebase”**  
-   2025–2026 年最高效的玩法不再是复制粘贴问 ChatGPT，而是把 Vault 当作代码库：通过根目录 `AGENTS.md` + 官方 [`obsidianmd/obsidian-skills`](https://github.com/obsidianmd/obsidian-skills)，让 **Cursor / Claude Code / Claudian** 在受控权限下读取 `[[WikiLinks]]` 双链图谱，完成跨百篇笔记综述、存量元数据治理、苏格拉底式追问与个人文风创作。
-4. **两条不可逾越的安全铁律**  
-   - **防 AI 垃圾污染（Anti-Slop）**：严禁把大量未经消化的 AI 生成长文直接混入永久笔记主区（否则会摧毁全局搜索权重与关系图谱），坚持“AI 写入隔离沙盒（`40_AI_Drafts/`）+ 强制 `ai_assisted: true` 属性 + 运行前 `git commit`”。
-   - **防隐私裸奔**：`.cursorignore` 等忽略规则只是上下文过滤器而非系统级沙盒，财务密码、核心密钥与私密心理日记必须物理隔离在独立加密库中，或全链路走本地 `Ollama` + 本地 Embedding。
+- **一期已完整实现**：**DeepSeek Harness (`dsh`)** 适配器（专为 `DeepSeek-V4.1-Flash` 调优文风与指令约束）
+- **二期预留扩展接口**：`OpenCode`、`Cursor`（共享同一套配置与核心引擎，位于 `src/adapters/`）
 
 ---
 
-## 仓库目录结构与专题报告导航
+## 目录结构
 
-| 路径 | 内容说明 |
-| :--- | :--- |
-| [`obsidian-agent-kit/`](./obsidian-agent-kit/) | **核心工程工作区（TypeScript + Node.js）**：配置驱动的 Obsidian 确定性操作内核（CLI `oak`）与多 Agent 技能编译套件（一期完整支持 `dsh`，预留 `opencode` / `cursor` 扩展接口） |
-| [`docs/01-obsidian-core-features.md`](./docs/01-obsidian-core-features.md) | **专题一：Obsidian 核心功能体系与最新演进**（底层哲学、双链与图谱、Properties 与 Bases 数据库边界、Canvas、PDF 坐标级深层引用、CLI/Headless、多端同步方案对比与原生痛点） |
-| [`docs/02-ai-integration-workflows.md`](./docs/02-ai-integration-workflows.md) | **专题二：Obsidian 结合 AI 最大化效能实战指南**（四大主流架构对比、输入→连接→内化→产出全生命周期工作流、Karpathy LLM Wiki 实践、防污染与四层隐私防御体系） |
-| [`docs/03-essential-plugins-guide.md`](./docs/03-essential-plugins-guide.md) | **专题三：非 AI 必装基础效率插件全景指南**（老插件退役避坑盘点、Bases vs Dataview vs Tasks 深度边界辨析、6 大场景精选插件与新手三阶段渐进装机路线图） |
-| [`docs/04-ai-plugins-and-mcp-comparison.md`](./docs/04-ai-plugins-and-mcp-comparison.md) | **专题四：AI 专属插件与 MCP 连接工具深度横评**（Claudian、Copilot v4、Smart Connections、YOLO / Smart Composer、Khoj、Web Clipper Interpreter、Local REST API MCP 多维对比与三类人群配装方案） |
-| [`starter-vault/`](./starter-vault/) | **开箱即用 AI 工作操作系统脚手架**：内含 `dsh-setup/`（**DeepSeek Harness 三大全局人话 Skill：`dev-note` 技术卡、`work-sop` 职场打法卡、`daily-log` 增量工作日记**）、`templates/` 对应纯模板、`WorkOS.base` 四合一原生数据库视图（含述职高光台账）及防冲突 `.gitignore` |
-
----
-
-## 快速上手：使用 `obsidian-agent-kit` 工作区（推荐）
-
-进入 [`obsidian-agent-kit/`](./obsidian-agent-kit/) 工程目录，即可通过统一配置与 CLI `oak` 一键初始化本地 Obsidian 目录并编译安装 `dsh` 全局技能：
-
-```bash
-cd obsidian-agent-kit
-npm install && npm run build
-
-# 1. 生成统一配置文件 (~/.config/obsidian-agent-kit/config.yaml) 并初始化知识库目录与 WorkOS.base
-./bin/oak.js init --vault ~/ObsidianVault
-
-# 2. 编译并同步 4 个确定性技能至 ~/.dsh/skills/ 及幂等更新 ~/.dsh/AGENTS.md
-./bin/oak.js sync --agent dsh
-
-# 3. 诊断连接通道与安全边界
-./bin/oak.js doctor
+```text
+obsidian-agent-kit/
+├── bin/oak.js                     # CLI 可执行入口
+├── obsidian.config.example.yaml   # Obsidian 完整配置项示例与注释说明
+├── src/
+│   ├── config/                    # Zod 配置 Schema、~ 路径展开与多级配置加载器
+│   ├── security/                  # 只读保护区、隐私禁区黑名单、路径越界与密钥泄露硬拦截
+│   ├── backends/                  # Local REST API / 官方 Obsidian CLI / 原子文件引擎自动降级
+│   ├── core/                      # 5段式人话卡片校验器 + 双链自动发现 + 工作日记增量合并引擎
+│   ├── adapters/                  # 多 Agent 技能编译接口（一期实现 dsh，预留 opencode / cursor）
+│   └── cli/                       # oak 命令行入口
+├── tests/                         # 自动化单元与集成测试套件 (Vitest)
+├── starter-vault/                 # 开箱即用 Obsidian AI 工作库模板（WorkOS.base、模板、AGENTS.md）
+└── docs/                          # Obsidian × AI 深度调研全景报告与插件选型指南
 ```
 
-详细配置项说明见 [`obsidian-agent-kit/obsidian.config.example.yaml`](./obsidian-agent-kit/obsidian.config.example.yaml) 与 [`obsidian-agent-kit/README.md`](./obsidian-agent-kit/README.md)。
+---
+
+## 本地快速开始（3 步打通 `dsh` + `Obsidian`）
+
+### 1. 安装依赖并编译
+
+```bash
+npm install
+npm run build
+# 可选：全局注册 oak 命令（不执行也完全可用，sync 会自动写入当前仓库 bin/oak.js 的绝对路径）
+npm link
+```
+
+### 2. 初始化你的本地 Obsidian 配置与视图
+
+```bash
+node ./bin/oak.js init --vault ~/ObsidianVault
+```
+
+该命令会：
+1. 生成全局配置文件 `~/.config/obsidian-agent-kit/config.yaml`（可按需修改目录映射、禁区黑名单与 REST API 端口）；
+2. 在你的 Obsidian 库内补齐标准分区目录（`00_Inbox`、`10_Sources`、`20_Permanent`、`40_AI_Drafts/Dev`、`40_AI_Drafts/Work`、`50_Daily` 等）；
+3. 自动生成原生数据库视图 `WorkOS.base`（内置全库经验速查表、分类看板、工作日记时间线与**年度述职高光台账**）。
+
+### 3. 一键编译并同步技能到 DeepSeek Harness (`dsh`)
+
+```bash
+node ./bin/oak.js sync --agent dsh
+node ./bin/oak.js doctor
+```
+
+执行后会自动完成：
+- 向 `~/.dsh/skills/` 安装 4 个符合 `dsh` 规范的热更新技能：`dev-note`（开发技术卡）、`work-sop`（职场实战打法卡）、`daily-log`（增量工作日记）、`vault-search`（知识库检索）；
+- 以幂等标记块（`<!-- OAK-MANAGED:START/END -->`）更新 `~/.dsh/AGENTS.md` 全局路由规则，**绝不破坏你原有的个人全局规则**；
+- 输出适配你本地目录的 `dsh --profile cli --add-dir ...` 启动命令，复制进 `~/.bashrc` 或 `~/.zshrc` 即可在任意代码仓库无感写入 Obsidian。
+
+---
+
+## 核心 CLI 命令速查
+
+| 命令 | 作用说明 |
+| :--- | :--- |
+| `oak init --vault <path>` | 初始化全局或项目级 `config.yaml`，创建知识库目录与 `WorkOS.base` |
+| `oak doctor [--json]` | 检查配置文件、Obsidian 连接通道（REST / CLI / 文件系统）、安全边界与 Agent 同步状态 |
+| `oak sync --agent dsh` | 将配置与确定性操作命令编译同步至 `~/.dsh/skills/*` 与 `~/.dsh/AGENTS.md` |
+| `oak adapters` | 查看当前已支持（`dsh`）与二期预留（`opencode`、`cursor`）的适配器状态 |
+| `oak card create --domain dev\|work --stdin` | 校验 5 段式标题、拦截官腔黑话与泄露密钥、自动发现库内 `[[双链]]` 并写入卡片 |
+| `oak daily append ...` | 按 4 大固定板块增量追加今日工作日记，支持 `--done` 自动勾选待办与 `--highlight` 述职标记 |
+| `oak search "<关键词>" [--domain dev\|work]` | 在跳过 `Private`/`Finance` 等禁区的前提下检索库内卡片与日记 |
+
+---
+
+## 开发与测试
+
+```bash
+npm run typecheck
+npm test
+```
