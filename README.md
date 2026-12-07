@@ -89,6 +89,9 @@ node ./bin/oak.js doctor
 | `oak adapters` | 查看当前已支持（`dsh`）与二期预留（`opencode`、`cursor`）的适配器状态 |
 | `oak card create --domain dev\|work --stdin` | 校验 6 个固定标题、拦截官腔黑话与泄露密钥、自动发现库内 `[[双链]]` 并写入卡片 |
 | `oak daily append ...` | 按固定板块增量追加今日工作日记，支持 `--done` 自动勾选待办与 `--highlight` 述职标记 |
+| `oak question <list\|add\|reply\|resolve\|remove>` | 管理待决策问题台账（`00_Inbox/Pending_Questions.md`） |
+| `oak feedback <list\|add\|apply\|remove>` | 管理文章审阅修改建议队列（`00_Inbox/Doc_Feedback.md`） |
+| `oak spec <list\|add\|remove>` | 管理长期生效的《文档编写规范与用户偏好》（`00_Inbox/Writing_Spec.md`） |
 | `oak search "<关键词>" [--domain dev\|work]` | 在跳过 `Private`/`Finance` 等禁区的前提下检索库内卡片与日记 |
 
 ---

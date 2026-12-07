@@ -28,6 +28,24 @@ import {
   type UpdateNoteMode,
 } from "../core/notes.js";
 import {
+  addDocFeedback,
+  addQuestion,
+  addWritingConvention,
+  listDocFeedback,
+  listQuestions,
+  listWritingConventions,
+  removeDocFeedback,
+  removeQuestion,
+  removeWritingConvention,
+  updateDocFeedback,
+  updateQuestion,
+  type FeedbackScope,
+  type FeedbackStatus,
+  type QuestionSource,
+  type QuestionStatus,
+  type WritingConventionCategory,
+} from "../core/collaboration.js";
+import {
   loadOrBootstrapConfig,
   scaffoldVaultDirectories,
   searchVaultNotes,
@@ -68,6 +86,9 @@ function printHelp(): void {
   note update     对可写区已有笔记做局部替换 (--old/--new)、章节追加 (--append) 或前置插入 (--prepend)
   note move       在可写区之间重命名或移动笔记
   note delete     删除可写区笔记（默认软删除归档至 90_Archive/Deleted/，加 --permanent 执行物理删除）
+  question <op>   管理待决策问题台账（list | add | reply | resolve | reopen | remove）
+  feedback <op>   管理文章审阅修改建议队列（list | add | apply | remove）
+  spec <op>       管理长期《文档编写规范与用户偏好》（list | add | remove）
 
 常用示例:
   oak init --vault ~/ObsidianVault
@@ -922,7 +943,186 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
     }
   }
 
+  if (first === "question") {
+    await cmdQuestion(second, injectGlobalConfig(rest, globalConfig));
+    return;
+  }
+  if (first === "feedback") {
+    await cmdFeedback(second, injectGlobalConfig(rest, globalConfig));
+    return;
+  }
+  if (first === "spec") {
+    await cmdSpec(second, injectGlobalConfig(rest, globalConfig));
+    return;
+  }
+
   throw new Error(`未知命令: "${argv.join(" ")}"。请运行 oak --help 查看可用命令。`);
+}
+
+async function cmdQuestion(sub: string | undefined, rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      status: { type: "string" },
+      id: { type: "string" },
+      question: { type: "string" },
+      context: { type: "string" },
+      related: { type: "string" },
+      reply: { type: "string" },
+      source: { type: "string" },
+      keep: { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+  const loaded = loadOrBootstrapConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+  const op = sub ?? "list";
+
+  if (op === "list") {
+    const items = await listQuestions(
+      loaded.config,
+      guard,
+      backend,
+      values.status ? { status: values.status as QuestionStatus | "unhandled_resolved" } : undefined
+    );
+    process.stdout.write(`${JSON.stringify(items, null, 2)}\n`);
+    return;
+  }
+  if (op === "add") {
+    if (!values.question) throw new Error("oak question add 需传入 --question");
+    const res = await addQuestion(loaded.config, guard, backend, {
+      question: values.question,
+      context: values.context,
+      relatedPath: values.related,
+      source: (values.source as QuestionSource | undefined) ?? "user",
+    });
+    process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
+    return;
+  }
+  if (!values.id) throw new Error(`oak question ${op} 需传入 --id`);
+  if (op === "reply" || op === "resolve") {
+    const res = await updateQuestion(loaded.config, guard, backend, {
+      id: values.id,
+      ...(values.reply !== undefined ? { reply: values.reply } : {}),
+      status: values.keep ? undefined : "resolved",
+    });
+    process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
+    return;
+  }
+  if (op === "reopen") {
+    const res = await updateQuestion(loaded.config, guard, backend, { id: values.id, status: "open" });
+    process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
+    return;
+  }
+  if (op === "remove") {
+    const remaining = await removeQuestion(loaded.config, guard, backend, values.id);
+    process.stdout.write(`${JSON.stringify({ ok: true, remainingCount: remaining.length }, null, 2)}\n`);
+    return;
+  }
+  throw new Error(`未知 question 子命令: ${op}`);
+}
+
+async function cmdFeedback(sub: string | undefined, rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      status: { type: "string" },
+      path: { type: "string" },
+      scope: { type: "string" },
+      comment: { type: "string" },
+      promote: { type: "boolean", default: false },
+      id: { type: "string" },
+      resolution: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+  const loaded = loadOrBootstrapConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+  const op = sub ?? "list";
+
+  if (op === "list") {
+    const items = await listDocFeedback(loaded.config, guard, backend, {
+      status: values.status as FeedbackStatus | undefined,
+      targetPath: values.path,
+    });
+    process.stdout.write(`${JSON.stringify(items, null, 2)}\n`);
+    return;
+  }
+  if (op === "add") {
+    if (!values.path || !values.comment) throw new Error("oak feedback add 需传入 --path 与 --comment");
+    const res = await addDocFeedback(loaded.config, guard, backend, {
+      targetPath: values.path,
+      scope: (values.scope as FeedbackScope | undefined) ?? "general",
+      comment: values.comment,
+      promoteToSpec: values.promote,
+    });
+    process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
+    return;
+  }
+  if (!values.id) throw new Error(`oak feedback ${op} 需传入 --id`);
+  if (op === "apply") {
+    const res = await updateDocFeedback(loaded.config, guard, backend, {
+      id: values.id,
+      status: "applied",
+      resolution: values.resolution,
+    });
+    process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
+    return;
+  }
+  if (op === "remove") {
+    const remaining = await removeDocFeedback(loaded.config, guard, backend, values.id);
+    process.stdout.write(`${JSON.stringify({ ok: true, remainingCount: remaining.length }, null, 2)}\n`);
+    return;
+  }
+  throw new Error(`未知 feedback 子命令: ${op}`);
+}
+
+async function cmdSpec(sub: string | undefined, rawArgs: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args: rawArgs,
+    options: {
+      config: { type: "string" },
+      category: { type: "string", default: "tone" },
+      rule: { type: "string" },
+      source: { type: "string" },
+      id: { type: "string" },
+      json: { type: "boolean", default: false },
+    },
+    allowPositionals: true,
+  });
+  const loaded = loadOrBootstrapConfig(values.config);
+  const guard = new VaultSecurityGuard(loaded.config);
+  const { backend } = await resolveBackend(loaded.config, guard);
+  const op = sub ?? "list";
+
+  if (op === "list") {
+    const items = await listWritingConventions(loaded.config, guard, backend);
+    process.stdout.write(`${JSON.stringify(items, null, 2)}\n`);
+    return;
+  }
+  if (op === "add") {
+    if (!values.rule) throw new Error("oak spec add 需传入 --rule");
+    const res = await addWritingConvention(loaded.config, guard, backend, {
+      category: (values.category as WritingConventionCategory) ?? "tone",
+      rule: values.rule,
+      source: values.source ?? "cli",
+    });
+    process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
+    return;
+  }
+  if (op === "remove") {
+    if (!values.id) throw new Error("oak spec remove 需传入 --id");
+    const remaining = await removeWritingConvention(loaded.config, guard, backend, values.id);
+    process.stdout.write(`${JSON.stringify({ ok: true, remainingCount: remaining.length }, null, 2)}\n`);
+    return;
+  }
+  throw new Error(`未知 spec 子命令: ${op}`);
 }
 
 const invokedDirectly =

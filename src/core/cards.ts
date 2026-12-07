@@ -8,6 +8,7 @@ import {
   parseMarkdownNote,
   serializeMarkdownNote,
 } from "./markdown.js";
+import { COLLABORATION_LEDGER_BASENAMES } from "./collaboration.js";
 
 export type CardDomain = "dev" | "work";
 export type DevCardKind = "troubleshooting" | "pattern" | "mechanism";
@@ -79,6 +80,14 @@ export async function discoverExistingWikiLinks(
   const candidates: Array<{ linkTarget: string; matchTerms: string[] }> = [];
 
   for (const relFile of files) {
+    const fileName = path.posix.basename(relFile.replace(/\\/g, "/"));
+    if (
+      COLLABORATION_LEDGER_BASENAMES.has(fileName) ||
+      relFile.startsWith("99_Templates/") ||
+      relFile.includes("/templates-legacy/")
+    ) {
+      continue;
+    }
     const baseName = path.basename(relFile, ".md");
     const strippedName = baseName.replace(/^\d{4}-\d{2}-\d{2}-/, "");
     if (baseName === excludeTitle || strippedName === excludeTitle) {

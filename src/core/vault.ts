@@ -13,6 +13,7 @@ import {
 import type { ObsidianBackend } from "../backends/index.js";
 import { VaultSecurityGuard } from "../security/guard.js";
 import { parseMarkdownNote } from "./markdown.js";
+import { buildDefaultWritingSpecMarkdown, getLedgerRelPaths } from "./collaboration.js";
 
 export interface VaultSearchHit {
   relPosixPath: string;
@@ -478,6 +479,15 @@ export function scaffoldVaultDirectories(
       fs.writeFileSync(absTarget, item.content, "utf8");
       writtenFiles.push(item.relPath.replace(/\\/g, "/"));
     }
+  }
+
+  // 用户长期积累的《文档编写规范》只在缺失时初始化，避免 force 重置冲掉已有规范
+  const { writingSpecRelPath } = getLedgerRelPaths(config);
+  const absWritingSpec = path.resolve(guard.vaultRoot, writingSpecRelPath);
+  if (!fs.existsSync(absWritingSpec)) {
+    fs.mkdirSync(path.dirname(absWritingSpec), { recursive: true });
+    fs.writeFileSync(absWritingSpec, buildDefaultWritingSpecMarkdown(), "utf8");
+    writtenFiles.push(writingSpecRelPath);
   }
 
   if (options?.refreshTemplates) {

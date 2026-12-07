@@ -290,12 +290,12 @@ ${oakCmd} init --vault "~/Documents/Obsidian Vault"
   const nightlyReviewSkill: CanonicalSkillSpec = {
     name: "nightly-review",
     description:
-      "每日凌晨跨工作区汇总昨日 DSH 会话进展，收尾更新昨日工作日记，并自动生成带昨日速览与遗留待办接力的今日晨间日记（支持一键配置 DSH 定时任务）。",
+      "每日凌晨跨工作区汇总昨日 DSH 会话进展，处理文章批注与已回复决策，提炼知识卡片、待拍板问题与长期编写规范，并生成今日晨间日记。",
     whenToUse:
-      "用户希望设置/调整每日凌晨自动总结会话的定时任务，或触发[OAK-NIGHTLY-REVIEW]跨会话复盘昨天干了什么、遗留今天要做什么时调用。",
+      "用户希望设置/调整每日凌晨自动总结会话的定时任务，或触发[OAK-NIGHTLY-REVIEW]跨会话复盘、沉淀卡片、汇总待拍板问题与今日待办时调用。",
     userInvocable: true,
     disableModelInvocation: false,
-    bodyMarkdown: `# 每日凌晨跨会话自动复盘与晨间待办接力技能
+    bodyMarkdown: `# 每日凌晨跨会话自动复盘、知识沉淀与晨间工作台接力技能
 
 本技能支持 **「配置凌晨定时任务」** 与 **「执行跨会话复盘落盘」** 两种模式。
 
@@ -310,7 +310,7 @@ ${oakCmd} init --vault "~/Documents/Obsidian Vault"
 - \`rrule\`: \`"DTSTART;TZID=Asia/Shanghai:20261205T033000\\nRRULE:FREQ=DAILY"\`（若用户指定了其他时间如 02:00 / 04:00，按用户指定钟点调整 \`T033000\`）
 - \`prompt\`:
   \`\`\`text
-  [OAK-NIGHTLY-REVIEW] 请加载 skill "nightly-review" 执行每日凌晨复盘：调用 oak_sessions_digest 汇总昨日全部会话，收尾更新昨日工作日记，并为今天预生成包含昨日完成速览与遗留接力待办的晨间日记草稿（严守终态直述原则，不带过程试错包袱）。
+  [OAK-NIGHTLY-REVIEW] 请加载 skill "nightly-review" 执行每日凌晨复盘：读取长期编写规范、处理用户已回复的决策与待改文章批注，调用 oak_sessions_digest 汇总昨日全部会话，沉淀知识卡片、待用户拍板的问题及新发现的写作习惯，收尾昨日工作日记并预生成今日晨间日记（严守终态直述原则）。
   \`\`\`
 
 > 说明：若夜间电脑休眠或 DSH 关闭，早上打开 DSH 桌面端时宿主会自动补跑最近错过的一次任务。
@@ -319,26 +319,63 @@ ${oakCmd} init --vault "~/Documents/Obsidian Vault"
 
 ## 模式 B：执行复盘（凌晨定时触发或用户手动执行 \`/nightly-review\`）
 
+### 第 0 步：先对齐规范并消化用户在工作台留下的反馈
+1. 调用 \`oak_conventions\`（\`action: "list"\`）读取用户长期《文档编写规范》，后续所有日记与卡片**必须逐条遵守**。
+2. 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）：若存在用户提交的待处理文章修改建议，逐条读取目标笔记（\`oak_note_read\`），按建议修改后落盘（可写目录直接 \`oak_note_write\`/\`oak_note_update\`；只读保护目录另存到 \`40_AI_Drafts/\`），若 \`promoteToSpec === true\` 则提炼一条通用规则写入 \`oak_conventions\`（\`action: "add"\`），最后调用 \`oak_feedback\`（\`action: "mark_applied"\`）标记完成。
+3. 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）：若用户已在工作台回复拍板了问题，将拍板结论同步到关联文档或今日待办/备忘中，并调用 \`oak_questions\`（\`action: "mark_handled"\`）标记已落地。
+
 ### 第 1 步：拉取跨工作区会话摘要
 调用 \`oak_sessions_digest\`（凌晨运行时不传 \`date\` 默认自动汇总昨天 \`04:00\` 至今天 \`04:00\` 窗口内的本机 + 远程 \`dsh-remote\` 全部活跃会话；若用户在白天手动说“复盘今天”，则传当天 \`date\`）。
-- 若 \`activeSessionsCount === 0\`（昨天没有任何实质对话，例如周末休息）：**不要硬编空日记刷屏**，直接简短回复“昨日无活跃研发会话，跳过自动日记写入”即可结束。
+- 若 \`activeSessionsCount === 0\`（昨天无任何实质对话）：在完成第 0 步的批注/决策消化后直接简短回复“昨日无活跃研发会话，跳过自动日记写入”即可结束。
 
-### 第 2 步：收尾更新【昨天】的工作日记（\`date = digest.targetDate\`）
+### 第 2 步：沉淀知识卡片、用户写作习惯与待决策问题
+1. **沉淀知识卡片**：若昨日会话真正定位解决了有复用价值的 Bug、技术机制或工作打法，先 \`oak_vault_search\` 查重，再调用 \`oak_card_create\` 按 6 节固定模板与《文档编写规范》落盘。
+2. **沉淀写作规范**：若用户在昨日会话中对文档语气、排版、结构或措辞提出了纠正或多次强调某习惯，调用 \`oak_conventions\`（\`action: "add"\`）沉淀进长期规范，避免日后重犯。
+3. **汇总待用户决策的问题**：若昨日会话遗留了需要用户早上拍板的方案分叉、阈值取舍或待确认口径，调用 \`oak_questions\`（\`action: "add"\`）写入待决策台账（写清 \`question\`、简短 \`context\` 和 \`relatedPath\`），让用户早上打开工作台第一眼就能直接回复。
+
+### 第 3 步：收尾更新【昨天】的工作日记（\`date = digest.targetDate\`）
 调用 \`oak_daily_append\`（传入 \`date: digest.targetDate\`）：
 - \`focus\`: 25 字以内概括昨日核心主线；
 - \`progress\`: **只写昨日最终跑通、敲定或交付的实打实结果**（按 \`[项目/模块] 结果事实\` 提炼）；
 - \`doneMatches\`: 若昨日会话完成了早间日记里列出的待办，传入匹配词自动将 \`[ ]\` 勾选为 \`[x]\`；
-- \`insights\`: 若昨日会话经历过有参考价值的排障定位或**方案转向**（例如“原本考虑方案 A，讨论后改用方案 B 落地”），**仅在此板块用一句话客观简记取舍原因**，绝不在推进项或正式文档里反复啰嗦；
+- \`insights\`: 若昨日会话经历过有参考价值的排障定位或**方案转向**，**仅在此板块用一句话客观简记取舍原因**，绝不在推进项或正式文档里反复啰嗦；
 - \`highlight\`: 若昨日有显著性能优化量化成果或里程碑突破，设为 \`true\`。
 
-### 第 3 步：预生成【今天】的晨间工作台日记（\`date = digest.todayDate\`）
-调用 \`oak_daily_append\`（传入 \`date: digest.todayDate\`），方便用户早上打开 Obsidian 点击「今日日记」直接查看、手改并顺手补充今天的新安排：
+### 第 4 步：预生成【今天】的晨间工作台日记（\`date = digest.todayDate\`）
+调用 \`oak_daily_append\`（传入 \`date: digest.todayDate\`），方便用户早上打开工作台或 Obsidian 直接查看、手改：
 - \`yesterdayDate\`: \`digest.targetDate\`
-- \`yesterdaySummary\`: 3~5 条极简人话，浓缩昨天干成了什么（会自动渲染为顶部 \`> [!summary] 昨日完成速览\` 折叠块并双链到昨日日记）；
-- \`todos\`: 汇总昨天各会话未闭环的遗留项（\`[昨日遗留] ...\`）以及顺理成章今天接着要验证/推进的下一步（\`[今日顺延] ...\`），控制在精炼可执行的颗粒度，留出空间给用户早上手改。
+- \`yesterdaySummary\`: 3~5 条极简总结，浓缩昨天干成了什么（自动渲染为顶部 \`> [!summary] 昨日完成速览\` 折叠块并双链到昨日日记）；
+- \`todos\`: 汇总昨天各会话未闭环的遗留项（\`[昨日遗留] ...\`）以及顺理成章今天接着要验证/推进的下一步（\`[今日顺延] ...\`），保持精炼可执行。
 
-### 第 4 步：写作红线（必守）
+### 第 5 步：写作红线（必守）
 - **严禁防御性描述与试错流水账**：同日会话里一开始没想好、中途换掉的初版草稿或当场修掉的小错，不要当作大事总结，更禁止出现「相比之前的方案」「在此前基础上改进」「为防止再次出现…」等防御性废话。`,
+  };
+
+  const docReviewSkill: CanonicalSkillSpec = {
+    name: "doc-review",
+    description:
+      "处理用户在工作台提交的文章修改建议（格式/语气/内容）、已回复的待决策问题，并将通用偏好提炼进长期《文档编写规范》。",
+    whenToUse:
+      "用户在工作台点击“让 DSH 改稿 / 落地已回复决策”，或在对话中要求按批注修改某篇 Obsidian 笔记、沉淀写作习惯时调用。",
+    userInvocable: true,
+    disableModelInvocation: false,
+    bodyMarkdown: `# 文章审阅改稿、问题决策落地与写作规范沉淀技能
+
+当收到 \`[OAK-DISPATCH]\` 任务或用户要求处理文章批注/决策时，按以下步骤确定性执行：
+
+1. **先读长期规范**：调用 \`oak_conventions\`（\`action: "list"\`）获取全部生效的《文档编写规范》。
+2. **处理待改文章批注**（若存在待处理项或指定了 \`feedbackId\`）：
+   - 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）查看批注详情；
+   - 调用 \`oak_note_read\` 精读 \`targetPath\` 原文；
+   - 严格按照用户的 \`comment\`（修改建议）与长期《文档编写规范》改写全文：
+     - 若目标位于可写目录（如 \`40_AI_Drafts/\`、\`30_Projects/\`、\`50_Daily/\`、\`00_Inbox/\`），调用 \`oak_note_write\`（\`overwrite: true\`）或 \`oak_note_update\` 直接更新原文件；若为知识卡片，确保保留 6 个固定二级标题；
+     - 若目标位于只读保护目录（如 \`10_Sources/\`、\`20_Permanent/\`），不要强行覆盖，将修订稿写入 \`40_AI_Drafts/\` 并在 \`resolution\` 中注明新路径；
+   - 若该条批注标记了 \`promoteToSpec: true\`（或明显属于跨文档通用的语气/格式/内容偏好），将其提炼为一句简洁、可执行的通用规则，调用 \`oak_conventions\`（\`action: "add"\`）写入对应分类（\`tone\` / \`format\` / \`content\` / \`ban\`）；
+   - 调用 \`oak_feedback\`（\`action: "mark_applied"\`）标记该条建议已处理，并附上简短 \`resolution\` 说明改了什么。
+3. **落地已回复的待决策问题**（若存在 \`unhandled_resolved\` 问题）：
+   - 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）；
+   - 根据用户的 \`reply\` 拍板结论：若关联了具体文档（\`relatedPath\`），更新对应文档中的待定项或方案结论；同时调用 \`oak_daily_append\` 将关键决策记入今日日记「决策与备忘」（如产生具体执行动作则记入「今日待办」）；
+   - 调用 \`oak_questions\`（\`action: "mark_handled"\`）标记该决策已闭环落地。`,
   };
 
   return [
@@ -347,6 +384,7 @@ ${oakCmd} init --vault "~/Documents/Obsidian Vault"
     workSopSkill,
     dailyLogSkill,
     nightlyReviewSkill,
+    docReviewSkill,
     vaultSearchSkill,
   ];
 }

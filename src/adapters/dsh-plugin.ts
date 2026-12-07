@@ -25,6 +25,32 @@ import {
   writeVaultNote,
   type UpdateNoteMode,
 } from "../core/notes.js";
+import {
+  addDocFeedback,
+  addQuestion,
+  addWritingConvention,
+  DEFAULT_WRITING_CONVENTIONS,
+  getLedgerRelPaths,
+  listDocFeedback,
+  listQuestions,
+  listWritingConventions,
+  parseQuestionsMarkdown,
+  parseWritingSpecMarkdown,
+  removeDocFeedback,
+  removeQuestion,
+  removeWritingConvention,
+  renderPromptConventionsBlock,
+  updateDocFeedback,
+  updateQuestion,
+  updateWritingConvention,
+  type FeedbackScope,
+  type FeedbackStatus,
+  type OakQuestionItem,
+  type OakWritingConvention,
+  type QuestionSource,
+  type QuestionStatus,
+  type WritingConventionCategory,
+} from "../core/collaboration.js";
 import { buildCrossWorkspaceSessionsDigest } from "../core/session-digest.js";
 import {
   configureObsidianVaultSettings,
@@ -36,6 +62,8 @@ import { buildCanonicalSkills } from "./skill-templates.js";
 import {
   createOakFetchHandler,
   createOakHttpHandler,
+  NIGHTLY_SCHEDULE_MARKER,
+  NIGHTLY_SCHEDULE_PROMPT,
   OAK_API_PATH,
 } from "./dsh-api.js";
 
@@ -647,6 +675,326 @@ export function apply(ctx: any): void {
       );
     },
   });
+
+  ctx.tools.register({
+    name: "oak_questions",
+    description:
+      "管理「待用户决策问题台账」（00_Inbox/Pending_Questions.md）：记录复盘或日常任务中需用户拍板的问题、读取用户在工作台的回复、标记问题已解决或已闭环落地。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "add", "reply", "resolve", "reopen", "mark_handled", "remove"],
+          description:
+            "操作类型：list（查询列表）| add（新增待决策问题）| reply（写入回复，默认同时标为已解决）| resolve（标为已解决）| reopen（重新打开）| mark_handled（AI 已消费落地用户回复）| remove（删除）",
+        },
+        status: {
+          type: "string",
+          enum: ["open", "resolved", "unhandled_resolved"],
+          description: "list 过滤状态：open（待回答）| resolved（已回答）| unhandled_resolved（用户已回答但 AI 尚未落地）",
+        },
+        id: { type: "string", description: "问题 ID（如 Q-20261207-01；reply/resolve/reopen/mark_handled/remove 必填）" },
+        question: { type: "string", description: "问题标题（add 时必填）" },
+        context: { type: "string", description: "可选：问题背景、候选方案对比或判断依据" },
+        relatedPath: { type: "string", description: "可选：关联的知识库笔记相对路径（如 30_Projects/xxx.md）" },
+        reply: { type: "string", description: "用户的拍板结论或回复内容" },
+        resolve: { type: "boolean", description: "reply 时是否同时标为已解决（默认 true）" },
+        source: { type: "string", enum: ["ai", "user"], description: "提问来源（默认 ai）" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const action = asOptionalString(rawArgs.action) ?? "list";
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+
+      if (action === "list") {
+        const status = asOptionalString(rawArgs.status) as QuestionStatus | "unhandled_resolved" | undefined;
+        const items = await listQuestions(loaded.config, guard, backend, status ? { status } : undefined);
+        return JSON.stringify({ count: items.length, items }, null, 2);
+      }
+      if (action === "add") {
+        const question = asOptionalString(rawArgs.question);
+        if (!question) throw new Error("oak_questions add 需要提供 question");
+        const created = await addQuestion(loaded.config, guard, backend, {
+          question,
+          context: asOptionalString(rawArgs.context),
+          relatedPath: asOptionalString(rawArgs.relatedPath),
+          source: (asOptionalString(rawArgs.source) as QuestionSource | undefined) ?? "ai",
+        });
+        return JSON.stringify({ ok: true, deduplicated: created.deduplicated, item: created.item }, null, 2);
+      }
+
+      const id = asOptionalString(rawArgs.id);
+      if (!id) throw new Error(`oak_questions ${action} 需要提供 id`);
+
+      if (action === "reply") {
+        const reply = typeof rawArgs.reply === "string" ? rawArgs.reply : "";
+        const shouldResolve = rawArgs.resolve !== false;
+        const updated = await updateQuestion(loaded.config, guard, backend, {
+          id,
+          reply,
+          status: shouldResolve ? "resolved" : undefined,
+        });
+        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+      }
+      if (action === "resolve") {
+        const updated = await updateQuestion(loaded.config, guard, backend, {
+          id,
+          ...(typeof rawArgs.reply === "string" ? { reply: rawArgs.reply } : {}),
+          status: "resolved",
+        });
+        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+      }
+      if (action === "reopen") {
+        const updated = await updateQuestion(loaded.config, guard, backend, { id, status: "open" });
+        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+      }
+      if (action === "mark_handled") {
+        const updated = await updateQuestion(loaded.config, guard, backend, { id, followupHandled: true });
+        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+      }
+      if (action === "remove") {
+        const remaining = await removeQuestion(loaded.config, guard, backend, id);
+        return JSON.stringify({ ok: true, remainingCount: remaining.length }, null, 2);
+      }
+
+      throw new Error(`未知 oak_questions action: ${action}`);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_feedback",
+    description:
+      "管理「文章审阅与修改建议队列」（00_Inbox/Doc_Feedback.md）：读取用户针对具体笔记提出的格式、语气、内容批注，并在完成改稿后标记为已处理。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "add", "mark_applied", "reopen", "remove"],
+          description: "list（查询批注）| add（新增修改建议）| mark_applied（改稿完成后标为已处理）| reopen | remove",
+        },
+        status: { type: "string", enum: ["pending", "applied"], description: "list 时按状态过滤" },
+        targetPath: { type: "string", description: "目标笔记相对路径（add 必填；list 可用于过滤单篇笔记）" },
+        scope: {
+          type: "string",
+          enum: ["general", "tone", "format", "content"],
+          description: "建议维度：general（综合）| tone（语气文风）| format（格式排版）| content（内容增删纠错）",
+        },
+        comment: { type: "string", description: "具体修改建议（add 必填）" },
+        promoteToSpec: {
+          type: "boolean",
+          description: "是否需要将该条修改建议同时提炼进长期《文档编写规范》（默认 false）",
+        },
+        id: { type: "string", description: "建议 ID（如 F-20261207-01；mark_applied/reopen/remove 必填）" },
+        resolution: { type: "string", description: "可选：mark_applied 时简述如何修改了目标文档" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const action = asOptionalString(rawArgs.action) ?? "list";
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+
+      if (action === "list") {
+        const status = asOptionalString(rawArgs.status) as FeedbackStatus | undefined;
+        const targetPath = asOptionalString(rawArgs.targetPath);
+        const items = await listDocFeedback(loaded.config, guard, backend, { status, targetPath });
+        return JSON.stringify({ count: items.length, items }, null, 2);
+      }
+      if (action === "add") {
+        const targetPath = asOptionalString(rawArgs.targetPath);
+        const comment = asOptionalString(rawArgs.comment);
+        if (!targetPath || !comment) throw new Error("oak_feedback add 需要提供 targetPath 与 comment");
+        const created = await addDocFeedback(loaded.config, guard, backend, {
+          targetPath,
+          scope: (asOptionalString(rawArgs.scope) as FeedbackScope | undefined) ?? "general",
+          comment,
+          promoteToSpec: Boolean(rawArgs.promoteToSpec),
+        });
+        return JSON.stringify({ ok: true, item: created.item }, null, 2);
+      }
+
+      const id = asOptionalString(rawArgs.id);
+      if (!id) throw new Error(`oak_feedback ${action} 需要提供 id`);
+
+      if (action === "mark_applied") {
+        const updated = await updateDocFeedback(loaded.config, guard, backend, {
+          id,
+          status: "applied",
+          resolution: asOptionalString(rawArgs.resolution),
+        });
+        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+      }
+      if (action === "reopen") {
+        const updated = await updateDocFeedback(loaded.config, guard, backend, { id, status: "pending" });
+        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+      }
+      if (action === "remove") {
+        const remaining = await removeDocFeedback(loaded.config, guard, backend, id);
+        return JSON.stringify({ ok: true, remainingCount: remaining.length }, null, 2);
+      }
+
+      throw new Error(`未知 oak_feedback action: ${action}`);
+    },
+  });
+
+  ctx.tools.register({
+    name: "oak_conventions",
+    description:
+      "读取或沉淀长期《文档编写规范与用户偏好》（00_Inbox/Writing_Spec.md）。当用户纠正语气、格式或多次强调某习惯时调用 add 永久沉淀，所有会话实时生效。",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["action"],
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "add", "update", "remove"],
+          description: "list（读取全部生效规范）| add（沉淀新规范，自动去重）| update（修改已有条目）| remove（删除条目）",
+        },
+        category: {
+          type: "string",
+          enum: ["tone", "format", "content", "ban"],
+          description: "规范分类：tone（语气与表达）| format（格式与排版）| content（内容与事实要求）| ban（明确禁止）",
+        },
+        rule: { type: "string", description: "精炼可执行的一句话规范内容（add 必填）" },
+        source: { type: "string", description: "可选：来源标记（如 manual / session:2026-12-07 / feedback:F-...）" },
+        id: { type: "string", description: "规范条目 ID（如 S-20261207-01；update/remove 必填）" },
+        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
+      },
+    },
+    output: { schema: { type: "string" }, render: renderTextOutput },
+    async execute(rawArgs: Record<string, unknown> = {}) {
+      const action = asOptionalString(rawArgs.action) ?? "list";
+      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const guard = new VaultSecurityGuard(loaded.config);
+      const { backend } = await resolveBackend(loaded.config, guard);
+
+      if (action === "list") {
+        const items = await listWritingConventions(loaded.config, guard, backend);
+        return JSON.stringify({ count: items.length, items }, null, 2);
+      }
+      if (action === "add") {
+        const rule = asOptionalString(rawArgs.rule);
+        if (!rule) throw new Error("oak_conventions add 需要提供 rule");
+        const category =
+          (asOptionalString(rawArgs.category) as WritingConventionCategory | undefined) ?? "tone";
+        const created = await addWritingConvention(loaded.config, guard, backend, {
+          category,
+          rule,
+          source: asOptionalString(rawArgs.source) ?? "agent",
+        });
+        return JSON.stringify({ ok: true, deduplicated: created.deduplicated, item: created.item }, null, 2);
+      }
+
+      const id = asOptionalString(rawArgs.id);
+      if (!id) throw new Error(`oak_conventions ${action} 需要提供 id`);
+
+      if (action === "update") {
+        const updated = await updateWritingConvention(loaded.config, guard, backend, {
+          id,
+          category: asOptionalString(rawArgs.category) as WritingConventionCategory | undefined,
+          rule: asOptionalString(rawArgs.rule),
+        });
+        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+      }
+      if (action === "remove") {
+        const remaining = await removeWritingConvention(loaded.config, guard, backend, id);
+        return JSON.stringify({ ok: true, remainingCount: remaining.length }, null, 2);
+      }
+
+      throw new Error(`未知 oak_conventions action: ${action}`);
+    },
+  });
+
+  // 实时将长期《文档编写规范》与待落地的用户决策注入 DSH 系统提示词（带 mtime 缓存，改完面板下一句立即生效）
+  if (typeof ctx.inject === "function") {
+    let cachedKey = "";
+    let cachedText = "";
+
+    const buildLiveSystemSection = (): string => {
+      try {
+        const loaded = loadOrBootstrapConfig();
+        const { questionsRelPath, writingSpecRelPath } = getLedgerRelPaths(loaded.config);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const specAbs = guard.resolveVaultPath(writingSpecRelPath).absPath;
+        const qAbs = guard.resolveVaultPath(questionsRelPath).absPath;
+
+        const specMtime = fs.existsSync(specAbs) ? fs.statSync(specAbs).mtimeMs : -1;
+        const qMtime = fs.existsSync(qAbs) ? fs.statSync(qAbs).mtimeMs : -1;
+        const key = `${loaded.resolvedVaultPath}|${specMtime}|${qMtime}`;
+        if (key === cachedKey && cachedText) {
+          return cachedText;
+        }
+
+        const conventions: OakWritingConvention[] =
+          specMtime >= 0
+            ? parseWritingSpecMarkdown(fs.readFileSync(specAbs, "utf8"))
+            : DEFAULT_WRITING_CONVENTIONS.map((c) => ({ ...c, source: "builtin", createdAt: "" }));
+
+        const unhandledQuestions: OakQuestionItem[] =
+          qMtime >= 0
+            ? parseQuestionsMarkdown(fs.readFileSync(qAbs, "utf8")).filter(
+                (q) => q.status === "resolved" && !q.followupHandled && q.reply.trim().length > 0
+              )
+            : [];
+
+        cachedKey = key;
+        cachedText = renderPromptConventionsBlock(conventions, unhandledQuestions);
+        return cachedText;
+      } catch {
+        return "";
+      }
+    };
+
+    ctx.inject(["systemPrompt"], (spCtx: any) => {
+      if (!spCtx?.systemPrompt || typeof spCtx.systemPrompt.section !== "function") return;
+      spCtx.effect(
+        () =>
+          spCtx.systemPrompt.section({
+            name: "obsidian-agent-kit:writing-conventions",
+            order: 850,
+            interpolate: false,
+            text: buildLiveSystemSection,
+          }),
+        "obsidian-agent-kit: live writing conventions section"
+      );
+    });
+
+    // 若用户此前已创建过 [OAK-NIGHTLY-REVIEW] 定时任务，无损升级其 prompt（保留原触发时间与启停状态）
+    ctx.inject(["schedule"], (schedCtx: any) => {
+      const svc = schedCtx?.schedule;
+      if (!svc || typeof svc.catalog !== "function" || typeof svc.edit !== "function") return;
+      void (async () => {
+        try {
+          const entries: Array<Record<string, any>> = await svc.catalog();
+          const existing = entries.find(
+            (e) => typeof e.prompt === "string" && e.prompt.includes(NIGHTLY_SCHEDULE_MARKER)
+          );
+          if (existing?.id && existing.prompt !== NIGHTLY_SCHEDULE_PROMPT) {
+            await svc.edit({
+              id: existing.id,
+              action: "update",
+              patch: { prompt: NIGHTLY_SCHEDULE_PROMPT },
+            });
+          }
+        } catch {
+          // ignore non-fatal upgrade error
+        }
+      })();
+    });
+  }
 
   // 注册可视化面板 HTTP / IPC 传输路由（同时支持 DSH Desktop connection.fetch 与 DSH Web webServer）
   if (typeof ctx.inject === "function") {

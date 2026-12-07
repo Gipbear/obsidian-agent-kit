@@ -2,10 +2,31 @@ import { useCallback, useEffect, useState } from "react";
 import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
 import type { OakPanelSnapshot } from "../adapters/dsh-api.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
+import type {
+  FeedbackScope,
+  OakDocFeedbackItem,
+  OakQuestionItem,
+  OakWritingConvention,
+  WritingConventionCategory,
+} from "../core/collaboration.js";
 import { oakClientApi } from "./api.js";
 
 export type OakSurfaceMode = "page" | "sidebar" | "embedded";
-export type OakTabKey = "today" | "nightly" | "config";
+export type OakTabKey = "today" | "review" | "nightly" | "config";
+
+const SCOPE_LABELS: Record<FeedbackScope, string> = {
+  general: "综合建议",
+  tone: "语气文风",
+  format: "格式排版",
+  content: "内容增补/纠错",
+};
+
+const SPEC_CATEGORY_LABELS: Record<WritingConventionCategory, string> = {
+  tone: "语气与表达",
+  format: "格式与排版",
+  content: "内容与事实",
+  ban: "明确禁止",
+};
 
 export function ObsidianGemIcon({ size = 18 }: { size?: number }): ReactNode {
   return (
@@ -184,6 +205,40 @@ export function ObsidianPanel({
   const [cfgDraft, setCfgDraft] = useState<ObsidianKitConfig | null>(null);
   const [customVaultPath, setCustomVaultPath] = useState<string>("");
 
+  // Pending Questions workbench state
+  const [showAllQuestions, setShowAllQuestions] = useState<boolean>(false);
+  const [showNewQuestionForm, setShowNewQuestionForm] = useState<boolean>(false);
+  const [newQTitle, setNewQTitle] = useState<string>("");
+  const [newQContext, setNewQContext] = useState<string>("");
+  const [newQRelated, setNewQRelated] = useState<string>("");
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+
+  // Review & Writing Spec tab state
+  const [noteFilter, setNoteFilter] = useState<string>("");
+  const [selectedNotePath, setSelectedNotePath] = useState<string>("");
+  const [notePreview, setNotePreview] = useState<{
+    relPosixPath: string;
+    title: string;
+    content: string;
+    writable: boolean;
+    obsidianUri: string;
+  } | null>(null);
+  const [noteLoading, setNoteLoading] = useState<boolean>(false);
+  const [editingNoteRaw, setEditingNoteRaw] = useState<boolean>(false);
+  const [noteRawDraft, setNoteRawDraft] = useState<string>("");
+
+  const [fbScope, setFbScope] = useState<FeedbackScope>("general");
+  const [fbComment, setFbComment] = useState<string>("");
+  const [fbPromoteSpec, setFbPromoteSpec] = useState<boolean>(false);
+  const [fbCustomRule, setFbCustomRule] = useState<string>("");
+  const [showAllFeedback, setShowAllFeedback] = useState<boolean>(false);
+
+  const [newSpecCategory, setNewSpecCategory] = useState<WritingConventionCategory>("tone");
+  const [newSpecRule, setNewSpecRule] = useState<string>("");
+  const [editingSpecId, setEditingSpecId] = useState<string>("");
+  const [editingSpecRule, setEditingSpecRule] = useState<string>("");
+  const [editingSpecCat, setEditingSpecCat] = useState<WritingConventionCategory>("tone");
+
   const applyIncomingSnapshot = useCallback((snap: OakPanelSnapshot) => {
     setSnapshot(snap);
     setSelectedDate(snap.daily.date);
@@ -193,6 +248,10 @@ export function ObsidianPanel({
     setSchedTz(snap.nightlySchedule.timeZone || "Asia/Shanghai");
     setCfgDraft(JSON.parse(JSON.stringify(snap.config)) as ObsidianKitConfig);
     setCustomVaultPath(snap.config.vault.path);
+    setSelectedNotePath((prev) => {
+      if (prev) return prev;
+      return snap.collaboration.reviewableNotes[0]?.relPosixPath ?? "";
+    });
   }, []);
 
   const refresh = useCallback(
@@ -464,6 +523,368 @@ export function ObsidianPanel({
     }
   };
 
+  const loadReviewNote = useCallback(async (relPosixPath: string) => {
+    const clean = relPosixPath.trim();
+    if (!clean) {
+      setNotePreview(null);
+      return;
+    }
+    setNoteLoading(true);
+    try {
+      const res = await oakClientApi.readNote(clean);
+      setNotePreview({
+        relPosixPath: res.relPosixPath,
+        title: res.title,
+        content: res.content,
+        writable: res.writable,
+        obsidianUri: res.obsidianUri,
+      });
+      setNoteRawDraft(res.content);
+      setEditingNoteRaw(false);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setNoteLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === "review" && selectedNotePath) {
+      if (!notePreview || notePreview.relPosixPath !== selectedNotePath) {
+        void loadReviewNote(selectedNotePath);
+      }
+    }
+  }, [tab, selectedNotePath, notePreview, loadReviewNote]);
+
+  const jumpToReviewNote = (relPosixPath: string) => {
+    setSelectedNotePath(relPosixPath);
+    setTab("review");
+    void loadReviewNote(relPosixPath);
+  };
+
+  const syncQuestionsState = (questions: OakQuestionItem[]) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            collaboration: { ...prev.collaboration, questions },
+          }
+        : prev
+    );
+  };
+
+  const syncFeedbackState = (feedback: OakDocFeedbackItem[], conventions?: OakWritingConvention[]) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            collaboration: {
+              ...prev.collaboration,
+              feedback,
+              ...(conventions ? { conventions } : {}),
+            },
+          }
+        : prev
+    );
+  };
+
+  const syncConventionsState = (conventions: OakWritingConvention[]) => {
+    setSnapshot((prev) =>
+      prev
+        ? {
+            ...prev,
+            collaboration: { ...prev.collaboration, conventions },
+          }
+        : prev
+    );
+  };
+
+  const handleAddQuestion = async () => {
+    const q = newQTitle.trim();
+    if (!q) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.addQuestion({
+        question: q,
+        context: newQContext.trim() || undefined,
+        relatedPath: newQRelated.trim() || undefined,
+        source: "user",
+      });
+      syncQuestionsState(res.questions);
+      setNewQTitle("");
+      setNewQContext("");
+      setNewQRelated("");
+      setShowNewQuestionForm(false);
+      setBanner({ kind: "ok", text: `已添加问题 [${res.item.id}]` });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReplyQuestion = async (item: OakQuestionItem, markResolved: boolean) => {
+    const replyText = (replyDrafts[item.id] ?? item.reply).trim();
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.updateQuestion({
+        id: item.id,
+        reply: replyText,
+        ...(markResolved ? { status: "resolved" } : {}),
+      });
+      syncQuestionsState(res.questions);
+      setBanner({
+        kind: "ok",
+        text: markResolved
+          ? `已保存回复并将 [${item.id}] 标为已解决`
+          : `已保存 [${item.id}] 的回复草稿`,
+      });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleQuestionStatus = async (item: OakQuestionItem) => {
+    const nextStatus = item.status === "resolved" ? "open" : "resolved";
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.updateQuestion({
+        id: item.id,
+        status: nextStatus,
+      });
+      syncQuestionsState(res.questions);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveQuestion = async (id: string) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.removeQuestion(id);
+      syncQuestionsState(res.questions);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveRawNote = async () => {
+    if (!notePreview) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.saveNoteContent({
+        relPosixPath: notePreview.relPosixPath,
+        content: noteRawDraft,
+      });
+      applyIncomingSnapshot(res.snapshot);
+      setNotePreview((prev) => (prev ? { ...prev, content: noteRawDraft } : prev));
+      setEditingNoteRaw(false);
+      setBanner({ kind: "ok", text: `已保存修改至 ${notePreview.relPosixPath}` });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitFeedback = async (runNow: boolean) => {
+    const target = selectedNotePath.trim();
+    const comment = fbComment.trim();
+    if (!target || !comment) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.addFeedback({
+        targetPath: target,
+        scope: fbScope,
+        comment,
+        promoteToSpec: fbPromoteSpec,
+        customRule: fbPromoteSpec && fbCustomRule.trim() ? fbCustomRule.trim() : undefined,
+        runNow,
+      });
+      syncFeedbackState(res.feedback, res.conventions);
+      setFbComment("");
+      setFbCustomRule("");
+      if (runNow) {
+        setBanner({
+          kind: res.dispatched?.scheduled ? "ok" : "err",
+          text: res.dispatched?.scheduled
+            ? `已拉起 DSH 后台会话按建议修改《${res.item.targetTitle || target}》，可在左侧会话栏查看进度`
+            : res.dispatched?.error || "批注已保存，将在下次复盘中处理",
+        });
+      } else {
+        setBanner({
+          kind: "ok",
+          text: `修改建议 [${res.item.id}] 已加入待改队列${fbPromoteSpec ? "（含沉淀规范标记）" : ""}`,
+        });
+      }
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDispatchCollaboration = async (
+    mode: "all" | "feedback" | "questions",
+    feedbackId?: string
+  ) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.dispatchCollaboration({ mode, feedbackId });
+      setBanner({
+        kind: "ok",
+        text: "已拉起独立 DSH 后台会话执行改稿与决策落地，完成后点击右上角「刷新」即可查看更新结果。",
+      });
+      void res;
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleFeedbackStatus = async (item: OakDocFeedbackItem) => {
+    const nextStatus = item.status === "applied" ? "pending" : "applied";
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.updateFeedback({ id: item.id, status: nextStatus });
+      syncFeedbackState(res.feedback);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePromoteFeedbackToSpecNow = async (item: OakDocFeedbackItem) => {
+    const cat: WritingConventionCategory =
+      item.scope === "tone" || item.scope === "format" || item.scope === "content"
+        ? item.scope
+        : "tone";
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.addConvention({
+        category: cat,
+        rule: item.comment,
+        source: `feedback:${item.id}`,
+      });
+      syncConventionsState(res.conventions);
+      setBanner({
+        kind: "ok",
+        text: res.deduplicated
+          ? "《编写规范》中已存在相同规则，无需重复添加"
+          : `已将建议沉淀进长期《编写规范》[${res.item.id}]，所有会话立即生效`,
+      });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveFeedback = async (id: string) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.removeFeedback(id);
+      syncFeedbackState(res.feedback);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddConvention = async () => {
+    const rule = newSpecRule.trim();
+    if (!rule) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.addConvention({
+        category: newSpecCategory,
+        rule,
+        source: "manual",
+      });
+      syncConventionsState(res.conventions);
+      setNewSpecRule("");
+      setBanner({
+        kind: "ok",
+        text: res.deduplicated
+          ? "该条规范已存在"
+          : `已写入《编写规范》[${res.item.id}]，下一轮对话立即生效`,
+      });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveEditConvention = async (id: string) => {
+    const rule = editingSpecRule.trim();
+    if (!rule) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.updateConvention({
+        id,
+        category: editingSpecCat,
+        rule,
+      });
+      syncConventionsState(res.conventions);
+      setEditingSpecId("");
+      setBanner({ kind: "ok", text: `已更新规范 [${id}]` });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveConvention = async (id: string) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.removeConvention(id);
+      syncConventionsState(res.conventions);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openQuestionsCount = snapshot
+    ? snapshot.collaboration.questions.filter((q) => q.status === "open").length
+    : 0;
+  const unhandledResolvedCount = snapshot
+    ? snapshot.collaboration.questions.filter(
+        (q) => q.status === "resolved" && !q.followupHandled && q.reply.trim().length > 0
+      ).length
+    : 0;
+  const pendingFeedbackCount = snapshot
+    ? snapshot.collaboration.feedback.filter((f) => f.status === "pending").length
+    : 0;
+  const uncheckedTodosCount = snapshot
+    ? snapshot.daily.todos.filter((t) => !t.checked).length
+    : 0;
+
   const rootClass =
     mode === "sidebar"
       ? "oak-ui-root oak-ui-root-sidebar"
@@ -535,9 +956,19 @@ export function ObsidianPanel({
             onClick={() => setTab("today")}
           >
             今日工作台
-            {snapshot && snapshot.daily.todos.filter((t) => !t.checked).length > 0
-              ? ` (${snapshot.daily.todos.filter((t) => !t.checked).length})`
+            {openQuestionsCount + uncheckedTodosCount > 0
+              ? ` (${openQuestionsCount + uncheckedTodosCount})`
               : ""}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "review"}
+            className={`oak-ui-tab ${tab === "review" ? "oak-ui-tab-active" : ""}`}
+            onClick={() => setTab("review")}
+          >
+            审阅与规范
+            {pendingFeedbackCount > 0 ? ` (${pendingFeedbackCount})` : ""}
           </button>
           <button
             type="button"
@@ -584,23 +1015,237 @@ export function ObsidianPanel({
           <>
             <div className="oak-ui-stats-grid">
               <div className="oak-ui-stat-box">
+                <span className="oak-ui-stat-num">{openQuestionsCount}</span>
+                <span className="oak-ui-stat-label">待我决策问题</span>
+              </div>
+              <div className="oak-ui-stat-box">
                 <span className="oak-ui-stat-num">
-                  {snapshot.daily.todos.filter((t) => !t.checked).length} / {snapshot.daily.todos.length}
+                  {uncheckedTodosCount} / {snapshot.daily.todos.length}
                 </span>
                 <span className="oak-ui-stat-label">未完成今日待办</span>
               </div>
               <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">{snapshot.vaultStats.byDir.devNotes}</span>
-                <span className="oak-ui-stat-label">开发技术卡片</span>
+                <span className="oak-ui-stat-num">{pendingFeedbackCount}</span>
+                <span className="oak-ui-stat-label">待改文章批注</span>
               </div>
               <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">{snapshot.vaultStats.byDir.workSops}</span>
-                <span className="oak-ui-stat-label">职场 SOP 卡片</span>
+                <span className="oak-ui-stat-num">{snapshot.collaboration.conventions.length}</span>
+                <span className="oak-ui-stat-label">生效编写规范</span>
               </div>
-              <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">{snapshot.vaultStats.byDir.dailyLogs}</span>
-                <span className="oak-ui-stat-label">累计工作日记</span>
+            </div>
+
+            {/* 1. Pending Questions & Decisions Card */}
+            <div className="oak-ui-card">
+              <div className="oak-ui-card-head">
+                <div className="oak-ui-card-title">
+                  <span>待我决策的问题</span>
+                  <span
+                    className={`oak-ui-badge ${openQuestionsCount > 0 ? "oak-ui-badge-warn" : "oak-ui-badge-ok"}`}
+                  >
+                    待回答 {openQuestionsCount}
+                  </span>
+                  {unhandledResolvedCount > 0 ? (
+                    <span className="oak-ui-badge">已回复待落地 {unhandledResolvedCount}</span>
+                  ) : null}
+                </div>
+                <div className="oak-ui-row">
+                  {unhandledResolvedCount > 0 ? (
+                    <button
+                      type="button"
+                      className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleDispatchCollaboration("questions")}
+                      title="启动独立 DSH 会话，将你刚拍板的结论同步更新到关联文档和今日日记"
+                    >
+                      让 DSH 落地已回复决策 ({unhandledResolvedCount})
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    onClick={() => setShowAllQuestions((v) => !v)}
+                  >
+                    {showAllQuestions
+                      ? `只看待回答 (${openQuestionsCount})`
+                      : `查看全部 (${snapshot.collaboration.questions.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    onClick={() => setShowNewQuestionForm((v) => !v)}
+                  >
+                    {showNewQuestionForm ? "收起" : "+ 新增问题"}
+                  </button>
+                  <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.questions}>
+                    台账文件
+                  </a>
+                </div>
               </div>
+
+              {showNewQuestionForm ? (
+                <div className="oak-ui-q-card">
+                  <div className="oak-ui-label">新增待决策或待核实问题</div>
+                  <input
+                    type="text"
+                    className="oak-ui-input"
+                    placeholder="问题内容（必填，例如：订单导出是同步做还是拆异步任务？）"
+                    value={newQTitle}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) => setNewQTitle(e.target.value)}
+                  />
+                  <div className="oak-ui-field-grid">
+                    <input
+                      type="text"
+                      className="oak-ui-input"
+                      placeholder="可选：背景或候选方案对比"
+                      value={newQContext}
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => setNewQContext(e.target.value)}
+                    />
+                    <input
+                      type="text"
+                      className="oak-ui-input oak-ui-mono"
+                      placeholder="可选：关联文档相对路径（如 30_Projects/xxx.md）"
+                      value={newQRelated}
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => setNewQRelated(e.target.value)}
+                    />
+                  </div>
+                  <div className="oak-ui-row">
+                    <button
+                      type="button"
+                      className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                      disabled={busy || !newQTitle.trim()}
+                      onClick={() => void handleAddQuestion()}
+                    >
+                      保存问题
+                    </button>
+                    <button
+                      type="button"
+                      className="oak-ui-btn oak-ui-btn-sm"
+                      onClick={() => setShowNewQuestionForm(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {(() => {
+                const visibleQuestions = showAllQuestions
+                  ? snapshot.collaboration.questions
+                  : snapshot.collaboration.questions.filter((q) => q.status === "open");
+                if (visibleQuestions.length === 0) {
+                  return (
+                    <div className="oak-ui-card-desc">
+                      {snapshot.collaboration.questions.length === 0
+                        ? "当前没有待你拍板的问题。凌晨复盘或日常任务遇到需要你定夺的分叉时会自动汇总到这里。"
+                        : "当前待回答问题已全部清零！可点击右上角「查看全部」回顾历史决策。"}
+                    </div>
+                  );
+                }
+                return (
+                  <div className="oak-ui-note-list">
+                    {visibleQuestions.map((q) => {
+                      const draftVal = replyDrafts[q.id] !== undefined ? replyDrafts[q.id]! : q.reply;
+                      return (
+                        <div key={q.id} className="oak-ui-q-card">
+                          <div className="oak-ui-card-head">
+                            <div className="oak-ui-row" style={{ flex: 1 }}>
+                              <span className="oak-ui-badge oak-ui-mono">{q.id}</span>
+                              <strong style={{ fontSize: 13 }}>{q.question}</strong>
+                            </div>
+                            <div className="oak-ui-row">
+                              <span className="oak-ui-badge">
+                                {q.source === "ai" ? "AI 待确认" : "自建问题"}
+                              </span>
+                              <span
+                                className={`oak-ui-badge ${q.status === "resolved" ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
+                              >
+                                {q.status === "resolved"
+                                  ? q.followupHandled
+                                    ? "已解决"
+                                    : "已回复·待落地"
+                                  : "待回答"}
+                              </span>
+                              <button
+                                type="button"
+                                className="oak-ui-chip-del"
+                                disabled={busy}
+                                title="删除该问题"
+                                onClick={() => void handleRemoveQuestion(q.id)}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </div>
+
+                          {q.context ? (
+                            <div className="oak-ui-card-desc">背景：{q.context}</div>
+                          ) : null}
+
+                          {q.relatedPath ? (
+                            <div className="oak-ui-row">
+                              <span className="oak-ui-label">关联文档：</span>
+                              <span className="oak-ui-mono" style={{ fontSize: 11.5 }}>
+                                {q.relatedPath}
+                              </span>
+                              <button
+                                type="button"
+                                className="oak-ui-btn oak-ui-btn-sm"
+                                onClick={() => jumpToReviewNote(q.relatedPath!)}
+                              >
+                                在面板审阅该文
+                              </button>
+                            </div>
+                          ) : null}
+
+                          <div className="oak-ui-row">
+                            <input
+                              type="text"
+                              className="oak-ui-input"
+                              style={{ flex: 1, minWidth: 180 }}
+                              placeholder="直接输入你的决策或回复（按 Enter 保存并标为已解决）"
+                              value={draftVal}
+                              disabled={busy}
+                              onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                                setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))
+                              }
+                              onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                                if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
+                                  e.preventDefault();
+                                  void handleReplyQuestion(q, true);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                              disabled={busy || !draftVal.trim()}
+                              onClick={() => void handleReplyQuestion(q, true)}
+                            >
+                              回复并解决
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => void handleReplyQuestion(q, false)}
+                            >
+                              仅存回复
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => void handleToggleQuestionStatus(q)}
+                            >
+                              {q.status === "resolved" ? "重新打开" : "直接标为解决"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="oak-ui-card">
@@ -765,15 +1410,24 @@ export function ObsidianPanel({
                             {note.status}
                           </span>
                         ) : null}
+                        <button
+                          type="button"
+                          className="oak-ui-btn oak-ui-btn-sm"
+                          disabled={busy}
+                          onClick={() => jumpToReviewNote(note.relPosixPath)}
+                          title="在面板内预览全文并提格式、语气或内容修改建议"
+                        >
+                          审阅批注
+                        </button>
                         {note.status === "draft" ? (
                           <button
                             type="button"
                             className="oak-ui-btn oak-ui-btn-sm"
                             disabled={busy}
                             onClick={() => void handlePromoteDraft(note.relPosixPath)}
-                            title="将 status 改为 verified 并移入正式目录"
+                            title="将 status 改为 verified"
                           >
-                            转正归档
+                            标为已核实
                           </button>
                         ) : null}
                         <a className="oak-ui-btn oak-ui-btn-sm" href={note.obsidianUri}>
@@ -788,7 +1442,463 @@ export function ObsidianPanel({
           </>
         ) : null}
 
-        {/* ==================== TAB 2: NIGHTLY SCHEDULE ==================== */}
+        {/* ==================== TAB 2: ARTICLE REVIEW & WRITING CONVENTIONS ==================== */}
+        {snapshot && tab === "review" ? (
+          <>
+            {/* Card 1: Article Reader + Inline Feedback Submission */}
+            <div className="oak-ui-card">
+              <div className="oak-ui-card-head">
+                <div className="oak-ui-card-title">
+                  <span>文章审阅与修改建议</span>
+                  {notePreview ? (
+                    <span
+                      className={`oak-ui-badge ${notePreview.writable ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
+                    >
+                      {notePreview.writable ? "AI 可直接改稿" : "只读保护区（改稿另存草稿）"}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="oak-ui-row">
+                  {notePreview && notePreview.writable ? (
+                    <button
+                      type="button"
+                      className="oak-ui-btn oak-ui-btn-sm"
+                      disabled={busy}
+                      onClick={() => setEditingNoteRaw((v) => !v)}
+                    >
+                      {editingNoteRaw ? "取消手改" : "直接微调原文"}
+                    </button>
+                  ) : null}
+                  {selectedNotePath ? (
+                    <button
+                      type="button"
+                      className="oak-ui-btn oak-ui-btn-sm"
+                      disabled={noteLoading || busy}
+                      onClick={() => void loadReviewNote(selectedNotePath)}
+                    >
+                      {noteLoading ? "读取中..." : "刷新全文"}
+                    </button>
+                  ) : null}
+                  {notePreview ? (
+                    <a className="oak-ui-btn oak-ui-btn-sm" href={notePreview.obsidianUri}>
+                      在 Obsidian 打开
+                    </a>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Note Picker */}
+              <div className="oak-ui-row">
+                <input
+                  type="text"
+                  className="oak-ui-input"
+                  style={{ width: 160 }}
+                  placeholder="搜标题或目录筛选..."
+                  value={noteFilter}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNoteFilter(e.target.value)}
+                />
+                <select
+                  className="oak-ui-select"
+                  style={{ flex: 1, minWidth: 200 }}
+                  value={selectedNotePath}
+                  onChange={(e: ChangeEvent<HTMLSelectElement>) => {
+                    const next = e.target.value;
+                    setSelectedNotePath(next);
+                    void loadReviewNote(next);
+                  }}
+                >
+                  <option value="">-- 选择要查看或提修改意见的文章 --</option>
+                  {snapshot.collaboration.reviewableNotes
+                    .filter((n) => {
+                      const kw = noteFilter.trim().toLowerCase();
+                      if (!kw) return true;
+                      return (
+                        n.title.toLowerCase().includes(kw) ||
+                        n.relPosixPath.toLowerCase().includes(kw)
+                      );
+                    })
+                    .map((n) => (
+                      <option key={n.relPosixPath} value={n.relPosixPath}>
+                        [{n.folder}] {n.title} ({n.relPosixPath})
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              {/* Note Markdown Preview or Direct Edit */}
+              {noteLoading ? (
+                <div className="oak-ui-card-desc">正在读取文章内容...</div>
+              ) : notePreview ? (
+                editingNoteRaw ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <textarea
+                      className="oak-ui-textarea oak-ui-mono"
+                      style={{ minHeight: 240 }}
+                      value={noteRawDraft}
+                      onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setNoteRawDraft(e.target.value)}
+                    />
+                    <div className="oak-ui-row">
+                      <button
+                        type="button"
+                        className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                        disabled={busy}
+                        onClick={() => void handleSaveRawNote()}
+                      >
+                        保存原文修改
+                      </button>
+                      <button
+                        type="button"
+                        className="oak-ui-btn oak-ui-btn-sm"
+                        onClick={() => {
+                          setNoteRawDraft(notePreview.content);
+                          setEditingNoteRaw(false);
+                        }}
+                      >
+                        放弃修改
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="oak-ui-preview-box">{notePreview.content}</div>
+                )
+              ) : (
+                <div className="oak-ui-card-desc">
+                  在上方下拉框选择一篇卡片、项目文档或日记，即可直接阅读全文并提修改意见。
+                </div>
+              )}
+
+              {/* Submit Feedback Form */}
+              <div
+                style={{
+                  borderTop: "0.5px solid var(--oak-border)",
+                  paddingTop: 10,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div className="oak-ui-row" style={{ justifyContent: "space-between" }}>
+                  <span className="oak-ui-label">对当前选中文章提修改建议：</span>
+                  <div className="oak-ui-row">
+                    {(["general", "tone", "format", "content"] as FeedbackScope[]).map((sc) => (
+                      <button
+                        key={sc}
+                        type="button"
+                        className={`oak-ui-btn oak-ui-btn-sm ${fbScope === sc ? "oak-ui-btn-primary" : ""}`}
+                        onClick={() => setFbScope(sc)}
+                      >
+                        {SCOPE_LABELS[sc]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <textarea
+                  className="oak-ui-textarea"
+                  placeholder="写下你的修改意见（格式、语气、内容删减或补充细节，例如：把第 2 节代码压缩到 10 行以内；去掉书面套话；补上超时边界说明）"
+                  value={fbComment}
+                  disabled={busy || !selectedNotePath}
+                  onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setFbComment(e.target.value)}
+                />
+
+                <label className="oak-ui-row" style={{ cursor: "pointer", fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    className="oak-ui-todo-check"
+                    style={{ marginTop: 0 }}
+                    checked={fbPromoteSpec}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                      setFbPromoteSpec(Boolean(e.target.checked))
+                    }
+                  />
+                  <span>
+                    同时将这条偏好沉淀进长期《编写规范》，以后写其他文档也不再犯同类问题
+                  </span>
+                </label>
+
+                {fbPromoteSpec ? (
+                  <input
+                    type="text"
+                    className="oak-ui-input"
+                    placeholder="可选：直接写一句通用规范立即入库（留空则由 DSH 在改稿/复盘时自动提炼）"
+                    value={fbCustomRule}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) => setFbCustomRule(e.target.value)}
+                  />
+                ) : null}
+
+                <div className="oak-ui-row">
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-primary"
+                    disabled={busy || !selectedNotePath || !fbComment.trim()}
+                    onClick={() => void handleSubmitFeedback(true)}
+                  >
+                    立即让 DSH 按意见改稿
+                  </button>
+                  <button
+                    type="button"
+                    className="oak-ui-btn"
+                    disabled={busy || !selectedNotePath || !fbComment.trim()}
+                    onClick={() => void handleSubmitFeedback(false)}
+                    title="先记入待改队列，方便连续看完多篇后批量处理或等凌晨自动处理"
+                  >
+                    加入待改队列
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Card 2: Pending / Historical Feedback Queue */}
+            <div className="oak-ui-card">
+              <div className="oak-ui-card-head">
+                <div className="oak-ui-card-title">
+                  <span>文章修改建议队列</span>
+                  <span className="oak-ui-badge">待处理 {pendingFeedbackCount}</span>
+                </div>
+                <div className="oak-ui-row">
+                  {pendingFeedbackCount > 0 ? (
+                    <button
+                      type="button"
+                      className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleDispatchCollaboration("feedback")}
+                    >
+                      批量让 DSH 处理全部待改 ({pendingFeedbackCount})
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    onClick={() => setShowAllFeedback((v) => !v)}
+                  >
+                    {showAllFeedback
+                      ? `只看待处理 (${pendingFeedbackCount})`
+                      : `查看全部 (${snapshot.collaboration.feedback.length})`}
+                  </button>
+                  <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.feedback}>
+                    队列文件
+                  </a>
+                </div>
+              </div>
+
+              {(() => {
+                const list = showAllFeedback
+                  ? snapshot.collaboration.feedback
+                  : snapshot.collaboration.feedback.filter((f) => f.status === "pending");
+                if (list.length === 0) {
+                  return <div className="oak-ui-card-desc">当前没有待处理的文章修改建议。</div>;
+                }
+                return (
+                  <div className="oak-ui-note-list">
+                    {list.map((fb) => (
+                      <div key={fb.id} className="oak-ui-q-card">
+                        <div className="oak-ui-card-head">
+                          <div className="oak-ui-row">
+                            <span className="oak-ui-badge oak-ui-mono">{fb.id}</span>
+                            <span className="oak-ui-badge">{SCOPE_LABELS[fb.scope]}</span>
+                            {fb.promoteToSpec ? (
+                              <span className="oak-ui-badge oak-ui-badge-warn">需沉淀规范</span>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm oak-ui-mono"
+                              onClick={() => jumpToReviewNote(fb.targetPath)}
+                            >
+                              {fb.targetTitle || fb.targetPath}
+                            </button>
+                          </div>
+                          <div className="oak-ui-row">
+                            {fb.status === "pending" ? (
+                              <button
+                                type="button"
+                                className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                                disabled={busy}
+                                onClick={() => void handleDispatchCollaboration("feedback", fb.id)}
+                              >
+                                让 DSH 改这篇
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => void handlePromoteFeedbackToSpecNow(fb)}
+                              title="直接把这条建议加入长期《编写规范》"
+                            >
+                              沉淀进规范
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => void handleToggleFeedbackStatus(fb)}
+                            >
+                              {fb.status === "applied" ? "标回待处理" : "标为已处理"}
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-chip-del"
+                              disabled={busy}
+                              onClick={() => void handleRemoveFeedback(fb.id)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                        <div style={{ fontSize: 12.5 }}>建议：{fb.comment}</div>
+                        {fb.resolution ? (
+                          <div className="oak-ui-card-desc">处理记录：{fb.resolution}</div>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Card 3: Persistent Writing Conventions & User Preferences */}
+            <div className="oak-ui-card">
+              <div className="oak-ui-card-head">
+                <div className="oak-ui-card-title">
+                  <span>长期《文档编写规范与用户偏好》</span>
+                  <span className="oak-ui-badge oak-ui-badge-ok">实时注入系统提示词</span>
+                </div>
+                <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.writingSpec}>
+                  在 Obsidian 打开 Writing_Spec.md
+                </a>
+              </div>
+
+              <div className="oak-ui-card-desc">
+                这里沉淀你的语气偏好、排版习惯和多次强调过的写作边界。修改后无需重启，下一轮对话与凌晨复盘立即生效；平时对话里你纠正过的习惯也会由 DSH 自动归入此处。
+              </div>
+
+              <div className="oak-ui-note-list">
+                {snapshot.collaboration.conventions.map((conv) => (
+                  <div key={conv.id} className="oak-ui-note-row">
+                    {editingSpecId === conv.id ? (
+                      <div style={{ display: "flex", flex: 1, gap: 6, flexWrap: "wrap" }}>
+                        <select
+                          className="oak-ui-select"
+                          value={editingSpecCat}
+                          onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                            setEditingSpecCat(e.target.value as WritingConventionCategory)
+                          }
+                        >
+                          {(["tone", "format", "content", "ban"] as WritingConventionCategory[]).map(
+                            (cat) => (
+                              <option key={cat} value={cat}>
+                                {SPEC_CATEGORY_LABELS[cat]}
+                              </option>
+                            )
+                          )}
+                        </select>
+                        <input
+                          type="text"
+                          className="oak-ui-input"
+                          style={{ flex: 1, minWidth: 200 }}
+                          value={editingSpecRule}
+                          onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                            setEditingSpecRule(e.target.value)
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleSaveEditConvention(conv.id)}
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          className="oak-ui-btn oak-ui-btn-sm"
+                          onClick={() => setEditingSpecId("")}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="oak-ui-row" style={{ flex: 1, minWidth: 0 }}>
+                          <span className="oak-ui-badge">
+                            {SPEC_CATEGORY_LABELS[conv.category]}
+                          </span>
+                          <span style={{ fontSize: 12.5, flex: 1 }}>{conv.rule}</span>
+                        </div>
+                        <div className="oak-ui-row">
+                          <button
+                            type="button"
+                            className="oak-ui-btn oak-ui-btn-sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditingSpecId(conv.id);
+                              setEditingSpecCat(conv.category);
+                              setEditingSpecRule(conv.rule);
+                            }}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="oak-ui-chip-del"
+                            disabled={busy}
+                            title="删除该条规范"
+                            onClick={() => void handleRemoveConvention(conv.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="oak-ui-row">
+                <select
+                  className="oak-ui-select"
+                  value={newSpecCategory}
+                  onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                    setNewSpecCategory(e.target.value as WritingConventionCategory)
+                  }
+                >
+                  {(["tone", "format", "content", "ban"] as WritingConventionCategory[]).map(
+                    (cat) => (
+                      <option key={cat} value={cat}>
+                        {SPEC_CATEGORY_LABELS[cat]}
+                      </option>
+                    )
+                  )}
+                </select>
+                <input
+                  type="text"
+                  className="oak-ui-input"
+                  style={{ flex: 1, minWidth: 200 }}
+                  placeholder="+ 新增一条长期写作规范（例如：代码示例不超过 15 行；不写反问句）"
+                  value={newSpecRule}
+                  disabled={busy}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNewSpecRule(e.target.value)}
+                  onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                    if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
+                      e.preventDefault();
+                      void handleAddConvention();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                  disabled={busy || !newSpecRule.trim()}
+                  onClick={() => void handleAddConvention()}
+                >
+                  添加规范
+                </button>
+              </div>
+            </div>
+          </>
+        ) : null}
+
+        {/* ==================== TAB 3: NIGHTLY SCHEDULE ==================== */}
         {snapshot && tab === "nightly" ? (
           <div className="oak-ui-card">
             <div className="oak-ui-card-head">
@@ -821,7 +1931,7 @@ export function ObsidianPanel({
             </div>
 
             <div className="oak-ui-card-desc">
-              自动扫描昨日 04:00 至今日 04:00 期间本机与全部远程 SSH (dsh-remote) 工作区的活跃会话：收尾更新昨日日记、提炼终态结论（不保留对话试错弯路），并将未闭环事项接力写入今日晨间待办。若夜间电脑休眠，次日早上唤醒 DSH 时会自动补跑。
+              自动扫描昨日 04:00 至今日 04:00 期间本机与远程 (dsh-remote) 工作区的活跃会话：先消化你在工作台留下的文章修改建议与问题决策，再按《文档编写规范》沉淀新卡片、归纳你强调的写作习惯、汇总需要你今早拍板的问题，最后收尾昨日日记并生成今日晨间待办。若夜间电脑休眠，次日早上唤醒 DSH 时会自动补跑。
             </div>
 
             <div className="oak-ui-switch-row" style={{ borderTop: "0.5px solid var(--oak-border)", paddingTop: 10 }}>

@@ -284,7 +284,8 @@ export const OAK_PANEL_CSS = `
 }
 
 .oak-ui-input,
-.oak-ui-select {
+.oak-ui-select,
+.oak-ui-textarea {
   box-sizing: border-box;
   padding: 6px 9px;
   border-radius: 6px;
@@ -296,9 +297,41 @@ export const OAK_PANEL_CSS = `
   outline: none;
 }
 
+.oak-ui-textarea {
+  resize: vertical;
+  min-height: 62px;
+  line-height: 1.5;
+  width: 100%;
+}
+
 .oak-ui-input:focus,
-.oak-ui-select:focus {
+.oak-ui-select:focus,
+.oak-ui-textarea:focus {
   border-color: var(--oak-accent);
+}
+
+.oak-ui-preview-box {
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 10px 12px;
+  border-radius: 7px;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-base);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.oak-ui-q-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-base);
 }
 
 .oak-ui-mono {

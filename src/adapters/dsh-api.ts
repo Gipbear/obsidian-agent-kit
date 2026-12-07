@@ -31,6 +31,31 @@ import {
 import { formatLocalDate, parseMarkdownNote, serializeMarkdownNote } from "../core/markdown.js";
 import { listVaultNotes } from "../core/notes.js";
 import {
+  addDocFeedback,
+  addQuestion,
+  addWritingConvention,
+  DEFAULT_WRITING_CONVENTIONS,
+  getLedgerRelPaths,
+  isCollaborationLedgerPath,
+  listDocFeedback,
+  listQuestions,
+  listWritingConventions,
+  removeDocFeedback,
+  removeQuestion,
+  removeWritingConvention,
+  updateDocFeedback,
+  updateQuestion,
+  updateWritingConvention,
+  type FeedbackScope,
+  type FeedbackStatus,
+  type OakDocFeedbackItem,
+  type OakQuestionItem,
+  type OakWritingConvention,
+  type QuestionSource,
+  type QuestionStatus,
+  type WritingConventionCategory,
+} from "../core/collaboration.js";
+import {
   loadOrBootstrapConfig,
   scaffoldVaultDirectories,
   type ScaffoldVaultResult,
@@ -41,7 +66,30 @@ export const OAK_API_PATH = "/api/obsidian-agent-kit";
 
 export const NIGHTLY_SCHEDULE_MARKER = "[OAK-NIGHTLY-REVIEW]";
 export const NIGHTLY_SCHEDULE_TITLE = "每日工作会话复盘与今日待办生成";
-export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：调用 oak_sessions_digest 汇总昨日全部会话，收尾更新昨日工作日记，并为今天预生成包含昨日完成速览与遗留接力待办的晨间日记草稿（严守终态直述原则，不带过程试错包袱）。`;
+export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：读取长期编写规范、处理用户已回复的决策与待改文章批注，调用 oak_sessions_digest 汇总昨日全部会话，沉淀知识卡片、待用户拍板的问题及新发现的写作习惯，收尾昨日工作日记并预生成今日晨间日记（严守终态直述原则）。`;
+
+export const OAK_DISPATCH_MARKER = "[OAK-DISPATCH]";
+
+export interface OakReviewableNoteItem {
+  relPosixPath: string;
+  title: string;
+  folder: string;
+  writable: boolean;
+  mtimeMs: number;
+  obsidianUri: string;
+}
+
+export interface OakCollaborationSnapshot {
+  questions: OakQuestionItem[];
+  feedback: OakDocFeedbackItem[];
+  conventions: OakWritingConvention[];
+  reviewableNotes: OakReviewableNoteItem[];
+  uris: {
+    questions: string;
+    feedback: string;
+    writingSpec: string;
+  };
+}
 
 export interface OakRecentNoteSummary {
   relPosixPath: string;
@@ -103,6 +151,7 @@ export interface OakPanelSnapshot {
   vaultStats: OakVaultStats;
   daily: DailyNoteSnapshot;
   nightlySchedule: OakNightlyScheduleState;
+  collaboration: OakCollaborationSnapshot;
 }
 
 export interface HostActionResult {
@@ -232,12 +281,56 @@ async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState
   };
 }
 
+async function dispatchOneShotAgentTask(
+  ctx: any,
+  title: string,
+  prompt: string
+): Promise<{ scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }> {
+  const scheduleSvc = ctx?.get?.("schedule") ?? ctx?.schedule;
+  if (!scheduleSvc || typeof scheduleSvc.create !== "function") {
+    return { scheduled: false, error: "当前 DSH 宿主未挂载 schedule 服务，已保存记录供下次会话或凌晨复盘处理" };
+  }
+
+  try {
+    if (typeof scheduleSvc.catalog === "function" && typeof scheduleSvc.edit === "function") {
+      const entries: Array<Record<string, any>> = await scheduleSvc.catalog();
+      for (const entry of entries) {
+        const p = typeof entry.prompt === "string" ? entry.prompt : "";
+        if (p.includes(OAK_DISPATCH_MARKER) && entry.status === "ended" && entry.id) {
+          try {
+            await scheduleSvc.edit({ id: entry.id, action: "delete" });
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+
+    const created = await scheduleSvc.create({
+      title: title.slice(0, 110),
+      prompt,
+      timing: { kind: "after", after_seconds: 1 },
+      target: { kind: "new_once" },
+    });
+    return {
+      scheduled: true,
+      ...(created?.id ? { scheduleId: String(created.id) } : {}),
+      ...(created?.target?.sessionId ? { sessionId: String(created.target.sessionId) } : {}),
+    };
+  } catch (err) {
+    return {
+      scheduled: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 async function computeVaultStats(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
   backend: ObsidianBackend,
   vaultAbsPath: string
-): Promise<OakVaultStats> {
+): Promise<{ stats: OakVaultStats; reviewableNotes: OakReviewableNoteItem[] }> {
   const listed = await listVaultNotes(guard, backend, { limit: 2000 });
 
   const normDir = (d: string) => d.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -248,6 +341,8 @@ async function computeVaultStats(
     permanent: normDir(config.vault.dirs.permanent),
     projects: normDir(config.vault.dirs.projects),
     dailyLogs: normDir(config.vault.dirs.dailyLogs),
+    templates: normDir(config.vault.dirs.templates),
+    archive: normDir(config.vault.dirs.archive),
   };
 
   const byDir = {
@@ -260,9 +355,16 @@ async function computeVaultStats(
   };
 
   const candidatePaths: Array<{ relPosixPath: string; mtimeMs: number; absPath: string }> = [];
+  const reviewCandidates: Array<{ relPosixPath: string; mtimeMs: number; absPath: string }> = [];
+  let userNoteCount = 0;
 
   for (const note of listed.notes) {
     const rel = note.relPosixPath;
+    if (isCollaborationLedgerPath(config, rel)) {
+      continue;
+    }
+    userNoteCount += 1;
+
     if (rel.startsWith(`${dirs.inbox}/`)) byDir.inbox += 1;
     else if (rel.startsWith(`${dirs.devNotes}/`)) byDir.devNotes += 1;
     else if (rel.startsWith(`${dirs.workSops}/`)) byDir.workSops += 1;
@@ -277,11 +379,19 @@ async function computeVaultStats(
       rel.startsWith(`${dirs.projects}/`) ||
       rel.startsWith(`${dirs.inbox}/`);
 
-    if (isKnowledgeOrDraft) {
+    const isTemplateOrArchive =
+      rel.startsWith(`${dirs.templates}/`) || rel.startsWith(`${dirs.archive}/`);
+
+    if (isKnowledgeOrDraft || !isTemplateOrArchive) {
       const absPath = path.join(vaultAbsPath, ...rel.split("/"));
       try {
         const st = fs.statSync(absPath);
-        candidatePaths.push({ relPosixPath: rel, mtimeMs: st.mtimeMs, absPath });
+        if (isKnowledgeOrDraft) {
+          candidatePaths.push({ relPosixPath: rel, mtimeMs: st.mtimeMs, absPath });
+        }
+        if (!isTemplateOrArchive) {
+          reviewCandidates.push({ relPosixPath: rel, mtimeMs: st.mtimeMs, absPath });
+        }
       } catch {
         // ignore stat race
       }
@@ -289,10 +399,9 @@ async function computeVaultStats(
   }
 
   candidatePaths.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  const topCandidates = candidatePaths.slice(0, 10);
-  const recentNotes: OakRecentNoteSummary[] = [];
+  reviewCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  for (const item of topCandidates) {
+  const readTitleMeta = (item: { relPosixPath: string; absPath: string }) => {
     let title = path.posix.basename(item.relPosixPath, ".md");
     let domain: string | undefined;
     let status: string | undefined;
@@ -314,22 +423,43 @@ async function computeVaultStats(
     } catch {
       // ignore read race
     }
+    return { title, domain, status };
+  };
+
+  const recentNotes: OakRecentNoteSummary[] = candidatePaths.slice(0, 10).map((item) => {
+    const meta = readTitleMeta(item);
     const folder = item.relPosixPath.split("/")[0] ?? "";
-    recentNotes.push({
+    return {
       relPosixPath: item.relPosixPath,
-      title,
+      title: meta.title,
       folder,
-      ...(domain ? { domain } : {}),
-      ...(status ? { status } : {}),
+      ...(meta.domain ? { domain: meta.domain } : {}),
+      ...(meta.status ? { status: meta.status } : {}),
       mtimeMs: item.mtimeMs,
       obsidianUri: buildObsidianOpenUri(vaultAbsPath, item.relPosixPath),
-    });
-  }
+    };
+  });
+
+  const reviewableNotes: OakReviewableNoteItem[] = reviewCandidates.slice(0, 80).map((item) => {
+    const meta = readTitleMeta(item);
+    const folder = item.relPosixPath.split("/")[0] ?? "";
+    return {
+      relPosixPath: item.relPosixPath,
+      title: meta.title,
+      folder,
+      writable: guard.isWritableRelPath(item.relPosixPath),
+      mtimeMs: item.mtimeMs,
+      obsidianUri: buildObsidianOpenUri(vaultAbsPath, item.relPosixPath),
+    };
+  });
 
   return {
-    totalNotes: listed.totalMatched,
-    byDir,
-    recentNotes,
+    stats: {
+      totalNotes: userNoteCount,
+      byDir,
+      recentNotes,
+    },
+    reviewableNotes,
   };
 }
 
@@ -360,15 +490,39 @@ export async function buildOakPanelSnapshot(
     recentNotes: [],
   };
   let daily: DailyNoteSnapshot;
+  const ledgerPaths = getLedgerRelPaths(config);
+  let collaboration: OakCollaborationSnapshot = {
+    questions: [],
+    feedback: [],
+    conventions: DEFAULT_WRITING_CONVENTIONS.map((c) => ({ ...c, source: "builtin", createdAt: "" })),
+    reviewableNotes: [],
+    uris: {
+      questions: buildObsidianOpenUri(resolvedVaultPath, ledgerPaths.questionsRelPath),
+      feedback: buildObsidianOpenUri(resolvedVaultPath, ledgerPaths.feedbackRelPath),
+      writingSpec: buildObsidianOpenUri(resolvedVaultPath, ledgerPaths.writingSpecRelPath),
+    },
+  };
 
   if (vaultExists) {
     const resolved = await resolveBackend(config, guard);
     activeBackend = resolved.backend.kind;
     backends = resolved.statuses;
-    [vaultStats, daily] = await Promise.all([
+    const [statsBundle, dailySnap, questions, feedback, conventions] = await Promise.all([
       computeVaultStats(config, guard, resolved.backend, resolvedVaultPath),
       inspectDailyNote(config, guard, resolved.backend, options?.date),
+      listQuestions(config, guard, resolved.backend),
+      listDocFeedback(config, guard, resolved.backend),
+      listWritingConventions(config, guard, resolved.backend),
     ]);
+    vaultStats = statsBundle.stats;
+    daily = dailySnap;
+    collaboration = {
+      questions,
+      feedback,
+      conventions,
+      reviewableNotes: statsBundle.reviewableNotes,
+      uris: collaboration.uris,
+    };
   } else {
     const fallbackDate = options?.date ?? formatLocalDate();
     daily = {
@@ -403,6 +557,7 @@ export async function buildOakPanelSnapshot(
     vaultStats,
     daily,
     nightlySchedule,
+    collaboration,
   };
 }
 
@@ -553,6 +708,291 @@ export async function dispatchOakPanelAction(
         const promoted = await promoteDraftCard(loaded.config, guard, relPosixPath);
         const snapshot = await buildOakPanelSnapshot(ctx, { configPath: loaded.configPath, date });
         return { status: 200, body: { ok: true, promoted, snapshot } };
+      }
+
+      case "noteRead": {
+        const relPosixPath = typeof payload.relPosixPath === "string" ? payload.relPosixPath.trim() : "";
+        if (!relPosixPath) {
+          return { status: 400, body: { error: "relPosixPath 不能为空" } };
+        }
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const resolved = guard.assertCanRead(relPosixPath);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        if (!(await backend.exists(resolved.relPosixPath))) {
+          return { status: 404, body: { error: `笔记不存在: ${resolved.relPosixPath}` } };
+        }
+        const content = await backend.readNote(resolved.relPosixPath);
+        const parsed = parseMarkdownNote(content);
+        const h1 = parsed.body.match(/^#\s+(.+)$/m)?.[1]?.trim();
+        const title =
+          (typeof parsed.frontmatter.title === "string" && parsed.frontmatter.title.trim()) ||
+          h1 ||
+          path.posix.basename(resolved.relPosixPath, ".md");
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            relPosixPath: resolved.relPosixPath,
+            title,
+            content,
+            writable: guard.isWritableRelPath(resolved.relPosixPath),
+            obsidianUri: buildObsidianOpenUri(loaded.resolvedVaultPath, resolved.relPosixPath),
+          },
+        };
+      }
+
+      case "noteSaveContent": {
+        const relPosixPath = typeof payload.relPosixPath === "string" ? payload.relPosixPath.trim() : "";
+        const content = typeof payload.content === "string" ? payload.content : "";
+        if (!relPosixPath) {
+          return { status: 400, body: { error: "relPosixPath 不能为空" } };
+        }
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const resolved = guard.assertCanWrite(relPosixPath);
+        const dailyPrefix = `${loaded.config.vault.dirs.dailyLogs.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")}/`;
+        const isProcessDoc =
+          resolved.relPosixPath.startsWith(dailyPrefix) ||
+          isCollaborationLedgerPath(loaded.config, resolved.relPosixPath);
+        guard.assertContentSafeForWrite(content, { allowProcessNotes: isProcessDoc });
+        const { backend } = await resolveBackend(loaded.config, guard);
+        await backend.writeNote(resolved.relPosixPath, content);
+        const snapshot = await buildOakPanelSnapshot(ctx, { configPath: loaded.configPath, date });
+        return { status: 200, body: { ok: true, relPosixPath: resolved.relPosixPath, snapshot } };
+      }
+
+      case "questionAdd": {
+        const question = typeof payload.question === "string" ? payload.question : "";
+        const context = typeof payload.context === "string" ? payload.context : undefined;
+        const relatedPath = typeof payload.relatedPath === "string" ? payload.relatedPath : undefined;
+        const source: QuestionSource = payload.source === "ai" ? "ai" : "user";
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const res = await addQuestion(loaded.config, guard, backend, {
+          question,
+          context,
+          relatedPath,
+          source,
+        });
+        return { status: 200, body: { ok: true, item: res.item, deduplicated: res.deduplicated, questions: res.all } };
+      }
+
+      case "questionUpdate": {
+        const id = typeof payload.id === "string" ? payload.id.trim() : "";
+        if (!id) {
+          return { status: 400, body: { error: "id 不能为空" } };
+        }
+        const reply = typeof payload.reply === "string" ? payload.reply : undefined;
+        const status =
+          payload.status === "open" || payload.status === "resolved"
+            ? (payload.status as QuestionStatus)
+            : undefined;
+        const question = typeof payload.question === "string" ? payload.question : undefined;
+        const context = typeof payload.context === "string" ? payload.context : undefined;
+        const followupHandled =
+          typeof payload.followupHandled === "boolean" ? payload.followupHandled : undefined;
+
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const res = await updateQuestion(loaded.config, guard, backend, {
+          id,
+          reply,
+          status,
+          question,
+          context,
+          followupHandled,
+        });
+        return { status: 200, body: { ok: true, item: res.item, questions: res.all } };
+      }
+
+      case "questionRemove": {
+        const id = typeof payload.id === "string" ? payload.id.trim() : "";
+        if (!id) {
+          return { status: 400, body: { error: "id 不能为空" } };
+        }
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const questions = await removeQuestion(loaded.config, guard, backend, id);
+        return { status: 200, body: { ok: true, questions } };
+      }
+
+      case "feedbackAdd": {
+        const targetPath = typeof payload.targetPath === "string" ? payload.targetPath.trim() : "";
+        const comment = typeof payload.comment === "string" ? payload.comment : "";
+        const scope: FeedbackScope =
+          payload.scope === "tone" || payload.scope === "format" || payload.scope === "content"
+            ? payload.scope
+            : "general";
+        const promoteToSpec = Boolean(payload.promoteToSpec);
+        const customRule = typeof payload.customRule === "string" ? payload.customRule.trim() : "";
+        const runNow = Boolean(payload.runNow);
+
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const added = await addDocFeedback(loaded.config, guard, backend, {
+          targetPath,
+          scope,
+          comment,
+          promoteToSpec,
+        });
+
+        let conventions = await listWritingConventions(loaded.config, guard, backend);
+        if (customRule) {
+          const cat: WritingConventionCategory =
+            scope === "tone" || scope === "format" || scope === "content" ? scope : "tone";
+          const specRes = await addWritingConvention(loaded.config, guard, backend, {
+            category: cat,
+            rule: customRule,
+            source: `feedback:${added.item.id}`,
+          });
+          conventions = specRes.all;
+        }
+
+        let dispatched:
+          | { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }
+          | undefined;
+        if (runNow) {
+          const prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，立即处理文章批注 ${added.item.id}（目标文档：\`${added.item.targetPath}\`，维度：${added.item.scope}，修改建议：${added.item.comment}，沉淀规范：${added.item.promoteToSpec ? "是" : "否"}）：先调用 oak_conventions 读取长期编写规范，再用 oak_note_read 读取全文并按建议修改落盘；若需沉淀规范且尚未写入则调用 oak_conventions add 补充一条通用规则；最后调用 oak_feedback mark_applied 标记 ${added.item.id} 已完成。`;
+          dispatched = await dispatchOneShotAgentTask(
+            ctx,
+            `按批注改稿：${added.item.targetTitle || added.item.targetPath}`,
+            prompt
+          );
+        }
+
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            item: added.item,
+            feedback: added.all,
+            conventions,
+            ...(dispatched ? { dispatched } : {}),
+          },
+        };
+      }
+
+      case "feedbackUpdate": {
+        const id = typeof payload.id === "string" ? payload.id.trim() : "";
+        if (!id) {
+          return { status: 400, body: { error: "id 不能为空" } };
+        }
+        const status =
+          payload.status === "pending" || payload.status === "applied"
+            ? (payload.status as FeedbackStatus)
+            : undefined;
+        const resolution = typeof payload.resolution === "string" ? payload.resolution : undefined;
+        const promoteToSpec =
+          typeof payload.promoteToSpec === "boolean" ? payload.promoteToSpec : undefined;
+        const comment = typeof payload.comment === "string" ? payload.comment : undefined;
+
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const res = await updateDocFeedback(loaded.config, guard, backend, {
+          id,
+          status,
+          resolution,
+          promoteToSpec,
+          comment,
+        });
+        return { status: 200, body: { ok: true, item: res.item, feedback: res.all } };
+      }
+
+      case "feedbackRemove": {
+        const id = typeof payload.id === "string" ? payload.id.trim() : "";
+        if (!id) {
+          return { status: 400, body: { error: "id 不能为空" } };
+        }
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const feedback = await removeDocFeedback(loaded.config, guard, backend, id);
+        return { status: 200, body: { ok: true, feedback } };
+      }
+
+      case "conventionAdd": {
+        const category: WritingConventionCategory =
+          payload.category === "format" || payload.category === "content" || payload.category === "ban"
+            ? payload.category
+            : "tone";
+        const rule = typeof payload.rule === "string" ? payload.rule : "";
+        const source = typeof payload.source === "string" ? payload.source : "manual";
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const res = await addWritingConvention(loaded.config, guard, backend, {
+          category,
+          rule,
+          source,
+        });
+        return {
+          status: 200,
+          body: { ok: true, item: res.item, deduplicated: res.deduplicated, conventions: res.all },
+        };
+      }
+
+      case "conventionUpdate": {
+        const id = typeof payload.id === "string" ? payload.id.trim() : "";
+        if (!id) {
+          return { status: 400, body: { error: "id 不能为空" } };
+        }
+        const category =
+          payload.category === "tone" ||
+          payload.category === "format" ||
+          payload.category === "content" ||
+          payload.category === "ban"
+            ? (payload.category as WritingConventionCategory)
+            : undefined;
+        const rule = typeof payload.rule === "string" ? payload.rule : undefined;
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const res = await updateWritingConvention(loaded.config, guard, backend, { id, category, rule });
+        return { status: 200, body: { ok: true, item: res.item, conventions: res.all } };
+      }
+
+      case "conventionRemove": {
+        const id = typeof payload.id === "string" ? payload.id.trim() : "";
+        if (!id) {
+          return { status: 400, body: { error: "id 不能为空" } };
+        }
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const conventions = await removeWritingConvention(loaded.config, guard, backend, id);
+        return { status: 200, body: { ok: true, conventions } };
+      }
+
+      case "dispatchCollaboration": {
+        const mode =
+          payload.mode === "feedback" || payload.mode === "questions" ? payload.mode : "all";
+        const feedbackId = typeof payload.feedbackId === "string" ? payload.feedbackId.trim() : "";
+
+        let title = "处理工作台决策与文章修改意见";
+        let prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，立即读取并处理工作台中所有待处理的文章批注（oak_feedback status=pending）与用户已回复待落地的决策问题（oak_questions status=unhandled_resolved），遵循《文档编写规范》完成改稿、沉淀需长期保留的规范，并分别标记 mark_applied / mark_handled。`;
+
+        if (feedbackId) {
+          title = `处理文章批注 ${feedbackId}`;
+          prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，读取并处理文章批注 ${feedbackId}（调用 oak_feedback list 查看详情），按用户建议与长期《文档编写规范》修改对应文档落盘，如需沉淀规范则调用 oak_conventions add，完成后调用 oak_feedback mark_applied。`;
+        } else if (mode === "questions") {
+          title = "落地工作台已回复决策";
+          prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_questions（action="list", status="unhandled_resolved"）读取用户刚刚回复拍板的全部问题，将决策同步更新到关联文档和今日工作日记，最后逐条调用 oak_questions（action="mark_handled"）标记闭环。`;
+        } else if (mode === "feedback") {
+          title = "批量处理待改文章批注";
+          prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_feedback（action="list", status="pending"）读取全部待改文章批注，逐篇读取并按建议修改落盘，将勾选了 promoteToSpec 的偏好提炼进 oak_conventions，完成后逐条调用 oak_feedback（action="mark_applied"）。`;
+        }
+
+        const dispatched = await dispatchOneShotAgentTask(ctx, title, prompt);
+        if (!dispatched.scheduled) {
+          return { status: 503, body: { error: dispatched.error ?? "无法创建后台处理会话" } };
+        }
+        return { status: 200, body: { ok: true, dispatched } };
       }
 
       case "scheduleConfigure": {

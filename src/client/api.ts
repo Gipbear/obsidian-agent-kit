@@ -3,6 +3,16 @@ import type {
   OakPanelSnapshot,
 } from "../adapters/dsh-api.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
+import type {
+  FeedbackScope,
+  FeedbackStatus,
+  OakDocFeedbackItem,
+  OakQuestionItem,
+  OakWritingConvention,
+  QuestionSource,
+  QuestionStatus,
+  WritingConventionCategory,
+} from "../core/collaboration.js";
 import type { DailyNoteSnapshot } from "../core/daily.js";
 
 const API_ROUTE = "api/obsidian-agent-kit";
@@ -125,5 +135,113 @@ export const oakClientApi = {
     timeZone?: string;
   }): Promise<{ ok: boolean; runResult: Record<string, any>; nightlySchedule: OakNightlyScheduleState }> {
     return callOakAction("scheduleRunNow", params ?? {});
+  },
+
+  readNote(relPosixPath: string): Promise<{
+    ok: boolean;
+    relPosixPath: string;
+    title: string;
+    content: string;
+    writable: boolean;
+    obsidianUri: string;
+  }> {
+    return callOakAction("noteRead", { relPosixPath });
+  },
+
+  saveNoteContent(params: {
+    relPosixPath: string;
+    content: string;
+  }): Promise<{ ok: boolean; relPosixPath: string; snapshot: OakPanelSnapshot }> {
+    return callOakAction("noteSaveContent", params);
+  },
+
+  addQuestion(params: {
+    question: string;
+    context?: string;
+    relatedPath?: string;
+    source?: QuestionSource;
+  }): Promise<{ ok: boolean; item: OakQuestionItem; deduplicated: boolean; questions: OakQuestionItem[] }> {
+    return callOakAction("questionAdd", params);
+  },
+
+  updateQuestion(params: {
+    id: string;
+    reply?: string;
+    status?: QuestionStatus;
+    question?: string;
+    context?: string;
+    followupHandled?: boolean;
+  }): Promise<{ ok: boolean; item: OakQuestionItem; questions: OakQuestionItem[] }> {
+    return callOakAction("questionUpdate", params);
+  },
+
+  removeQuestion(id: string): Promise<{ ok: boolean; questions: OakQuestionItem[] }> {
+    return callOakAction("questionRemove", { id });
+  },
+
+  addFeedback(params: {
+    targetPath: string;
+    scope?: FeedbackScope;
+    comment: string;
+    promoteToSpec?: boolean;
+    customRule?: string;
+    runNow?: boolean;
+  }): Promise<{
+    ok: boolean;
+    item: OakDocFeedbackItem;
+    feedback: OakDocFeedbackItem[];
+    conventions: OakWritingConvention[];
+    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+  }> {
+    return callOakAction("feedbackAdd", params);
+  },
+
+  updateFeedback(params: {
+    id: string;
+    status?: FeedbackStatus;
+    resolution?: string;
+    promoteToSpec?: boolean;
+    comment?: string;
+  }): Promise<{ ok: boolean; item: OakDocFeedbackItem; feedback: OakDocFeedbackItem[] }> {
+    return callOakAction("feedbackUpdate", params);
+  },
+
+  removeFeedback(id: string): Promise<{ ok: boolean; feedback: OakDocFeedbackItem[] }> {
+    return callOakAction("feedbackRemove", { id });
+  },
+
+  addConvention(params: {
+    category: WritingConventionCategory;
+    rule: string;
+    source?: string;
+  }): Promise<{
+    ok: boolean;
+    item: OakWritingConvention;
+    deduplicated: boolean;
+    conventions: OakWritingConvention[];
+  }> {
+    return callOakAction("conventionAdd", params);
+  },
+
+  updateConvention(params: {
+    id: string;
+    category?: WritingConventionCategory;
+    rule?: string;
+  }): Promise<{ ok: boolean; item: OakWritingConvention; conventions: OakWritingConvention[] }> {
+    return callOakAction("conventionUpdate", params);
+  },
+
+  removeConvention(id: string): Promise<{ ok: boolean; conventions: OakWritingConvention[] }> {
+    return callOakAction("conventionRemove", { id });
+  },
+
+  dispatchCollaboration(params?: {
+    mode?: "all" | "feedback" | "questions";
+    feedbackId?: string;
+  }): Promise<{
+    ok: boolean;
+    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+  }> {
+    return callOakAction("dispatchCollaboration", params ?? {});
   },
 };

@@ -421,9 +421,10 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       oakCliInvocation: "oak",
     });
 
-    expect(syncRes.writtenFiles).toHaveLength(7);
+    expect(syncRes.writtenFiles).toHaveLength(8);
     expect(fs.existsSync(path.join(dshHome, "skills/obsidian-init/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/nightly-review/SKILL.md"))).toBe(true);
+    expect(fs.existsSync(path.join(dshHome, "skills/doc-review/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/dev-note/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/work-sop/SKILL.md"))).toBe(true);
     expect(fs.existsSync(path.join(dshHome, "skills/daily-log/SKILL.md"))).toBe(true);
@@ -505,6 +506,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       "work-sop",
       "daily-log",
       "nightly-review",
+      "doc-review",
       "vault-search",
     ]);
     expect([...registeredTools.keys()]).toEqual([
@@ -520,6 +522,9 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       "oak_note_move",
       "oak_note_delete",
       "oak_doctor",
+      "oak_questions",
+      "oak_feedback",
+      "oak_conventions",
     ]);
 
     const cardOut = JSON.parse(
@@ -1168,6 +1173,178 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       expect(registeredRightTabs[0]?.id).toBe("obsidian-agent-kit");
     } finally {
       (globalThis as any).window = prevWindow;
+    }
+  });
+
+  it("supports closed-loop pending questions, article review feedback dispatch, and live writing conventions injection", async () => {
+    const dshPlugin = await import("../src/adapters/dsh-plugin.js");
+    const root = makeTempDir("oak-collab-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+    const { config } = writeConfigFile(cfgFile, { vault: { path: vaultDir } });
+    const guard = new VaultSecurityGuard(config);
+    scaffoldVaultDirectories(config, guard);
+    const backend = new FilesystemBackend(guard);
+
+    // Seed a knowledge card to review
+    const card = await saveStructuredCard(config, guard, backend, {
+      domain: "dev",
+      kind: "troubleshooting",
+      title: "网关超时排查",
+      tldr: "上游超时需小于网关 30s 阈值",
+      scenario: "大批量 CSV 导出",
+      solution: "改为流式分片响应",
+      boundaries: "Nginx proxy_read_timeout 需同步核对",
+    });
+
+    const createdTasks: any[] = [];
+    const deletedTaskIds: string[] = [];
+    let registeredPromptSection: any = null;
+    const registeredTools = new Map<string, any>();
+
+    const mockSchedule = {
+      async catalog() {
+        return createdTasks;
+      },
+      async create(req: any) {
+        const entry = {
+          id: `sched-${createdTasks.length + 1}`,
+          title: req.title,
+          prompt: req.prompt,
+          kind: req.timing.kind,
+          status: "active",
+          target: { kind: req.target?.kind ?? "new_once", sessionId: `sess-${createdTasks.length + 1}` },
+        };
+        createdTasks.push(entry);
+        return entry;
+      },
+      async edit(req: any) {
+        if (req.action === "delete") {
+          deletedTaskIds.push(req.id);
+        }
+        return { id: req.id, deleted: true };
+      },
+    };
+
+    const mockCtx: any = {
+      schedule: mockSchedule,
+      get(name: string) {
+        if (name === "schedule") return mockSchedule;
+        return undefined;
+      },
+      effect(fn: () => any) {
+        return fn();
+      },
+      skills: { register: () => {} },
+      tools: { register: (t: any) => registeredTools.set(t.name, t) },
+      inject(deps: string[], cb: (sub: any) => void) {
+        if (deps.includes("systemPrompt")) {
+          cb({
+            effect: (fn: () => any) => fn(),
+            systemPrompt: {
+              section(sec: any) {
+                registeredPromptSection = sec;
+                return () => {};
+              },
+            },
+          });
+        }
+      },
+    };
+
+    const prevOakCfg = process.env.OAK_CONFIG;
+    process.env.OAK_CONFIG = cfgFile;
+    try {
+      dshPlugin.apply(mockCtx);
+
+      // 1. AI files an open decision question via oak_questions native tool
+      const qAddRaw = await registeredTools.get("oak_questions")!.execute({
+        action: "add",
+        question: "超过 10 万行的导出是直接限流还是走后台异步下载中心？",
+        context: "目前流式导出在 50 万行时耗时 24s",
+        relatedPath: card.relPosixPath,
+        configPath: cfgFile,
+      });
+      const qAdded = JSON.parse(qAddRaw);
+      expect(qAdded.item.status).toBe("open");
+
+      // User replies & resolves right from the panel API
+      const qReplied = await dispatchOakPanelAction(mockCtx, "questionUpdate", {
+        configPath: cfgFile,
+        id: qAdded.item.id,
+        reply: "超过 5 万行一律走异步任务并推飞书通知",
+        status: "resolved",
+      });
+      expect(qReplied.status).toBe(200);
+      expect((qReplied.body as any).item.status).toBe("resolved");
+      expect((qReplied.body as any).item.followupHandled).toBe(false);
+
+      // Live systemPrompt section immediately surfaces both baseline conventions and the newly answered decision!
+      expect(registeredPromptSection).toBeTruthy();
+      const livePrompt1 = registeredPromptSection.text();
+      expect(livePrompt1).toContain("超过 5 万行一律走异步任务并推飞书通知");
+      expect(livePrompt1).toContain("终态直述");
+
+      // 2. User reads the card in the panel & submits revision feedback with promoteToSpec + customRule + runNow
+      const readRes = await dispatchOakPanelAction(mockCtx, "noteRead", {
+        configPath: cfgFile,
+        relPosixPath: card.relPosixPath,
+      });
+      expect(readRes.status).toBe(200);
+      expect((readRes.body as any).content).toContain("## 做法 / 要点");
+
+      const fbRes = await dispatchOakPanelAction(mockCtx, "feedbackAdd", {
+        configPath: cfgFile,
+        targetPath: card.relPosixPath,
+        scope: "format",
+        comment: "代码块控制在 10 行以内，并写明 Nginx 具体配置项名称",
+        promoteToSpec: true,
+        customRule: "卡片中的代码示例一律控制在 10 行以内，只保留关键配置行。",
+        runNow: true,
+      });
+      expect(fbRes.status).toBe(200);
+      const fbBody = fbRes.body as any;
+      expect(fbBody.dispatched?.scheduled).toBe(true);
+      expect(createdTasks).toHaveLength(1);
+      expect(createdTasks[0].prompt).toContain("[OAK-DISPATCH]");
+
+      // 3. The new custom writing convention is deduplicated on repeat add and immediately reflected in live systemPrompt!
+      const dupSpec = await dispatchOakPanelAction(mockCtx, "conventionAdd", {
+        configPath: cfgFile,
+        category: "format",
+        rule: "卡片中的代码示例一律控制在 10 行以内，只保留关键配置行",
+      });
+      expect((dupSpec.body as any).deduplicated).toBe(true);
+
+      const livePrompt2 = registeredPromptSection.text();
+      expect(livePrompt2).toContain("卡片中的代码示例一律控制在 10 行以内");
+
+      // Mark question handled & feedback applied via native tools -> unhandled decision disappears from prompt
+      await registeredTools.get("oak_questions")!.execute({
+        action: "mark_handled",
+        id: qAdded.item.id,
+        configPath: cfgFile,
+      });
+      await registeredTools.get("oak_feedback")!.execute({
+        action: "mark_applied",
+        id: fbBody.item.id,
+        resolution: "已精简代码并补充 proxy_read_timeout",
+        configPath: cfgFile,
+      });
+
+      const livePrompt3 = registeredPromptSection.text();
+      expect(livePrompt3).not.toContain("用户最新拍板的待落地决策");
+
+      // Ended one-shot tasks are cleaned up automatically on next dispatch
+      createdTasks[0].status = "ended";
+      await dispatchOakPanelAction(mockCtx, "dispatchCollaboration", {
+        configPath: cfgFile,
+        mode: "all",
+      });
+      expect(deletedTaskIds).toContain("sched-1");
+    } finally {
+      if (prevOakCfg === undefined) delete process.env.OAK_CONFIG;
+      else process.env.OAK_CONFIG = prevOakCfg;
     }
   });
 });
