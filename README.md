@@ -19,7 +19,7 @@ obsidian-agent-kit/
 │   ├── config/                    # Zod 配置 Schema、obsidian.json 自动发现与多级配置加载器
 │   ├── security/                  # 只读保护区、隐私禁区黑名单、终态直述审查与密钥泄露硬拦截
 │   ├── backends/                  # Local REST API / 官方 Obsidian CLI / 原子文件引擎自动降级
-│   ├── core/                      # 5段式卡片校验器 + 双链发现 + 日记待办引擎 + 跨工作区会话摘要
+│   ├── core/                      # 6 节卡片校验器 + 双链发现 + 日记待办引擎 + 跨工作区会话摘要
 │   ├── adapters/                  # DSH 原生宿主插件 / 面板 API / 多 Agent 技能编译接口
 │   ├── client/                    # DSH 桌面端/Web 原生可视化控制台面板 (React + DSH Slots)
 │   └── cli/                       # oak 命令行入口
@@ -83,12 +83,12 @@ node ./bin/oak.js doctor
 
 | 命令 | 作用说明 |
 | :--- | :--- |
-| `oak init --vault <path>` | 初始化全局或项目级 `config.yaml`，创建知识库目录与 `WorkOS.base`；已有知识库加 `--refresh-templates` 可把 3 个模板文件刷新为最新版 |
+| `oak init --vault <path>` | 初始化全局或项目级 `config.yaml`，创建知识库目录与 `WorkOS.base`；已有知识库加 `--refresh-templates` 可把 3 个模板文件刷新为最新版（旧的两套卡片模板会归档到 `90_Archive/templates-legacy/`） |
 | `oak doctor [--json]` | 检查配置文件、Obsidian 连接通道（REST / CLI / 文件系统）、安全边界与 Agent 同步状态 |
 | `oak sync --agent dsh` | 将配置与确定性操作命令编译同步至 `~/.dsh/skills/*` 与 `~/.dsh/AGENTS.md` |
 | `oak adapters` | 查看当前已支持（`dsh`）与二期预留（`opencode`、`cursor`）的适配器状态 |
-| `oak card create --domain dev\|work --stdin` | 校验 5 段式标题、拦截官腔黑话与泄露密钥、自动发现库内 `[[双链]]` 并写入卡片 |
-| `oak daily append ...` | 按 4 大固定板块增量追加今日工作日记，支持 `--done` 自动勾选待办与 `--highlight` 述职标记 |
+| `oak card create --domain dev\|work --stdin` | 校验 6 个固定标题、拦截官腔黑话与泄露密钥、自动发现库内 `[[双链]]` 并写入卡片 |
+| `oak daily append ...` | 按固定板块增量追加今日工作日记，支持 `--done` 自动勾选待办与 `--highlight` 述职标记 |
 | `oak search "<关键词>" [--domain dev\|work]` | 在跳过 `Private`/`Finance` 等禁区的前提下检索库内卡片与日记 |
 
 ---

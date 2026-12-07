@@ -21,8 +21,11 @@ export interface StructuredCardInput {
   oneLineRule?: string;
   scenario: string;
   solution: string;
-  rationale: string;
+  /** 可选：做法背后的原理，会并入「做法 / 要点」 */
+  rationale?: string;
   boundaries: string;
+  /** 可选：「来源与验证」正文；缺省写“待补充 / 待验证” */
+  verification?: string;
   stack?: string[];
   tags?: string[];
   relatedLinks?: string[];
@@ -49,13 +52,23 @@ export interface CreatedCardResult {
   styleWarnings: string[];
 }
 
-const REQUIRED_DEV_HEADINGS = [
-  "## 1.",
-  "## 2.",
-  "## 3.",
-  "## 4.",
-  "## 5.",
-];
+export const CARD_HEADINGS = {
+  conclusion: "## 一句话结论",
+  scenario: "## 适用场景",
+  practice: "## 做法 / 要点",
+  boundaries: "## 边界与坑",
+  verification: "## 来源与验证",
+  related: "## 相关",
+} as const;
+
+function hasHeading(body: string, heading: string): boolean {
+  const title = heading.replace(/^##\s+/, "");
+  const pattern = title
+    .split(/\s*\/\s*/)
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("\\s*/\\s*");
+  return new RegExp(`^##\\s+${pattern}\\s*$`, "m").test(body);
+}
 
 export async function discoverExistingWikiLinks(
   backend: ObsidianBackend,
@@ -133,43 +146,45 @@ export function renderStructuredCardMarkdown(
     ai_assisted: true,
   };
 
-  const calloutLabel = input.domain === "dev" ? "一句话结论" : "一句话口诀";
-  const topCallout = input.oneLineRule?.trim() || input.tldr.trim();
-
-  const s1Title =
-    input.domain === "dev" ? "## 1. 什么时候会用到" : "## 1. 适用场景";
-  const s2Title = input.domain === "dev" ? "## 2. 解法" : "## 2. 具体做法";
-  const s3Title = input.domain === "dev" ? "## 3. 为什么会这样" : "## 3. 为什么管用";
-  const s4Title = input.domain === "dev" ? "## 4. 边界与注意" : "## 4. 不适用的情况";
+  const topLine = input.oneLineRule?.trim() || input.tldr.trim();
 
   const linksBlock =
     mergedLinks.size > 0
       ? [...mergedLinks].map((link) => `- ${link}`).join("\n")
-      : "- 待补充关联卡片";
+      : "- 待补充";
+
+  const rationale = input.rationale?.trim();
+  const solutionBlock = rationale
+    ? `${input.solution.trim()}\n\n**原理**：\n\n${rationale}`
+    : input.solution.trim();
+
+  const verification =
+    input.verification?.trim() || "- 来源：待补充\n- 验证：待验证";
 
   const body = [
     `# ${input.title.trim()}`,
     "",
-    `> [!abstract] ${calloutLabel}`,
-    `> ${topCallout.replace(/\n/g, "\n> ")}`,
+    CARD_HEADINGS.conclusion,
     "",
-    s1Title,
+    topLine,
+    "",
+    CARD_HEADINGS.scenario,
     "",
     input.scenario.trim(),
     "",
-    s2Title,
+    CARD_HEADINGS.practice,
     "",
-    input.solution.trim(),
+    solutionBlock,
     "",
-    s3Title,
-    "",
-    input.rationale.trim(),
-    "",
-    s4Title,
+    CARD_HEADINGS.boundaries,
     "",
     input.boundaries.trim(),
     "",
-    "## 5. 关联卡片",
+    CARD_HEADINGS.verification,
+    "",
+    verification,
+    "",
+    CARD_HEADINGS.related,
     "",
     linksBlock,
   ].join("\n");
@@ -186,7 +201,7 @@ export async function saveStructuredCard(
   backend: ObsidianBackend,
   input: StructuredCardInput
 ): Promise<CreatedCardResult> {
-  const scanText = `${input.title}\n${input.scenario}\n${input.solution}\n${input.rationale}`;
+  const scanText = `${input.title}\n${input.scenario}\n${input.solution}\n${input.rationale ?? ""}`;
   const autoLinks = config.notes.autoLinkExistingNotes
     ? await discoverExistingWikiLinks(backend, scanText, input.title)
     : [];
@@ -222,7 +237,7 @@ export async function saveValidatedRawCard(
   input: RawMarkdownCardInput
 ): Promise<CreatedCardResult> {
   const { frontmatter, body } = parseMarkdownNote(input.rawMarkdown);
-  const missingHeadings = REQUIRED_DEV_HEADINGS.filter((prefix) => !body.includes(prefix));
+  const missingHeadings = Object.values(CARD_HEADINGS).filter((heading) => !hasHeading(body, heading));
   if (missingHeadings.length > 0) {
     throw new Error(
       `知识卡片结构校验失败：缺少固定二级标题 (${missingHeadings.join(", ")})，严禁自由发挥章节结构`

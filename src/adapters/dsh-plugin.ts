@@ -197,7 +197,7 @@ export function apply(ctx: any): void {
   ctx.tools.register({
     name: "oak_card_create",
     description:
-      "校验 5 段式固定结构、拦截官腔与泄露密钥、自动发现库内 [[双链]]，并将技术经验卡 (dev) 或工作 SOP 卡 (work) 直接写入本机 Obsidian Vault。必须遵循终态直述原则：只写最终落地的定稿方案，严禁带入同日试错过程或“相比之前方案改进”等防御性描述。",
+      "校验固定 6 节结构（一句话结论 / 适用场景 / 做法 / 边界与坑 / 来源与验证 / 相关）、拦截官腔与泄露密钥、自动发现库内 [[双链]]，并将技术经验卡 (dev) 或工作 SOP 卡 (work) 直接写入本机 Obsidian Vault。必须遵循终态直述原则：只写最终落地的定稿方案，严禁带入同日试错过程或“相比之前方案改进”等防御性描述。",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -211,15 +211,16 @@ export function apply(ctx: any): void {
         },
         title: { type: "string", description: "卡片标题（不含日期前缀）" },
         tldr: { type: "string", description: "45字以内一句话结论" },
-        rule: { type: "string", description: "顶部 [!abstract] 口诀（遇到X时，别Y，直接Z；因为W）" },
-        scenario: { type: "string", description: "第1节：触发场景与典型症状/危险信号" },
-        solution: { type: "string", description: "第2节：直接抄的最小可用代码对比或实操步骤/现成话术" },
-        rationale: { type: "string", description: "第3节：为什么会这样（实际原因）" },
-        boundaries: { type: "string", description: "第4节：边界前提与踩坑红线" },
+        rule: { type: "string", description: "可选：「一句话结论」正文，缺省使用 tldr" },
+        scenario: { type: "string", description: "「适用场景」：触发场景与典型症状/信号" },
+        solution: { type: "string", description: "「做法 / 要点」：最小可用代码、实操步骤或现成话术" },
+        rationale: { type: "string", description: "可选：做法背后的原理，并入「做法 / 要点」" },
+        boundaries: { type: "string", description: "「边界与坑」：适用前提、不适用情况与易错点" },
+        verification: { type: "string", description: "可选：「来源与验证」，写来源与验证方式；未验证写“待验证”" },
         stack: { type: "array", items: { type: "string" }, description: "涉及的技术栈列表（dev 卡片可选）" },
         tags: { type: "array", items: { type: "string" }, description: "标签列表（最多5个）" },
         links: { type: "array", items: { type: "string" }, description: "手动指定的关联卡片标题列表" },
-        rawMarkdown: { type: "string", description: "可选：直接传入完整包含 5 段式标题与 YAML Frontmatter 的 Markdown 原文" },
+        rawMarkdown: { type: "string", description: "可选：直接传入完整包含 6 个固定标题与 YAML Frontmatter 的 Markdown 原文" },
         overwrite: { type: "boolean", description: "若同名卡片已存在是否允许覆盖（默认 false）" },
         strict: { type: "boolean", description: "是否对命中官腔黑名单直接硬拦截报错（默认 false）" },
         configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
@@ -249,8 +250,8 @@ export function apply(ctx: any): void {
         const solution = asOptionalString(rawArgs.solution);
         const rationale = asOptionalString(rawArgs.rationale);
         const boundaries = asOptionalString(rawArgs.boundaries);
-        if (!title || !tldr || !scenario || !solution || !rationale || !boundaries) {
-          throw new Error("oak_card_create 需传入 rawMarkdown，或完整提供 title, tldr, scenario, solution, rationale, boundaries");
+        if (!title || !tldr || !scenario || !solution || !boundaries) {
+          throw new Error("oak_card_create 需传入 rawMarkdown，或提供 title, tldr, scenario, solution, boundaries");
         }
         const defaultKind = domain === "dev" ? "troubleshooting" : "sop";
         result = await saveStructuredCard(loaded.config, guard, backend, {
@@ -263,6 +264,7 @@ export function apply(ctx: any): void {
           solution,
           rationale,
           boundaries,
+          verification: asOptionalString(rawArgs.verification),
           stack: asOptionalStringArray(rawArgs.stack),
           tags: asOptionalStringArray(rawArgs.tags),
           relatedLinks: asOptionalStringArray(rawArgs.links),
@@ -278,7 +280,7 @@ export function apply(ctx: any): void {
   ctx.tools.register({
     name: "oak_daily_append",
     description:
-      "按 4 大固定板块增量追加本机 Obsidian 今日工作日记（自动合并去重、自动将匹配的待办 [ ] 勾选为 [x]、支持标记年度述职高光，绝不覆盖已有内容）。",
+      "按固定板块（今日目标 / 今日待办 / 今日进展 / 踩坑与转向 / 决策与备忘）增量追加本机 Obsidian 今日工作日记（自动合并去重、自动将匹配的待办 [ ] 勾选为 [x]、支持标记年度述职高光，绝不覆盖已有内容）。",
     parameters: {
       type: "object",
       additionalProperties: false,

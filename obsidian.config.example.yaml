@@ -52,7 +52,7 @@ backend:
 notes:
   # 经验卡片文件名格式: "date-slug" (如 2026-12-04-redis-lock.md) | "title" (如 Redis锁踩坑.md)
   fileNameStyle: "date-slug"
-  # 写入卡片时自动扫描全库已有标题与 aliases，在「5. 关联卡片」补全 [[双链]]
+  # 写入卡片时自动扫描全库已有标题与 aliases，在「相关」小节补全 [[双链]]
   autoLinkExistingNotes: true
   # “不说人话”硬性审查词表（发现时自动告警并在 --strict 模式下拦截）
   forbiddenPhrases:

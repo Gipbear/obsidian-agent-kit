@@ -59,7 +59,7 @@ function printHelp(): void {
   sync            编译并同步技能与全局路由规则至目标 Agent（一期默认: --agent dsh）
   doctor          诊断配置文件、Obsidian 连接通道、目录权限与 Agent 技能安装状态
   adapters        查看当前已就绪与二期预留的 Agent 适配器列表
-  card create     校验 5 段式人话结构、脱敏审查并写入技术卡 (dev) 或职场打法卡 (work)
+  card create     校验固定 6 节结构、脱敏审查并写入技术卡 (dev) 或职场打法卡 (work)
   daily append    按章节增量合并更新每日工作日记（支持勾选已完成待办与述职高光标记）
   search <query>  在遵守隐私黑名单的前提下快速检索库内卡片与日记
   note list       列出可读笔记清单（支持 --dir 按子目录过滤并显示是否可写）
@@ -370,6 +370,7 @@ async function cmdCardCreate(rawArgs: string[]): Promise<void> {
       solution: { type: "string" },
       rationale: { type: "string" },
       boundaries: { type: "string" },
+      verification: { type: "string" },
       stack: { type: "string" },
       tags: { type: "string" },
       links: { type: "string" },
@@ -409,9 +410,9 @@ async function cmdCardCreate(rawArgs: string[]): Promise<void> {
       fs.unlinkSync(resolvedInputFile);
     }
   } else {
-    if (!values.title || !values.tldr || !values.scenario || !values.solution || !values.rationale || !values.boundaries) {
+    if (!values.title || !values.tldr || !values.scenario || !values.solution || !values.boundaries) {
       throw new Error(
-        "结构化创建卡片需提供 --title, --tldr, --scenario, --solution, --rationale, --boundaries，或使用 --stdin 直接传入完整 5 段式 Markdown"
+        "结构化创建卡片需提供 --title, --tldr, --scenario, --solution, --boundaries（可选 --rationale, --verification），或使用 --stdin 直接传入完整的 6 节 Markdown"
       );
     }
     const defaultKind = domain === "dev" ? "troubleshooting" : "sop";
@@ -425,6 +426,7 @@ async function cmdCardCreate(rawArgs: string[]): Promise<void> {
       solution: values.solution,
       rationale: values.rationale,
       boundaries: values.boundaries,
+      verification: values.verification,
       stack: values.stack ? values.stack.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
       tags: values.tags ? values.tags.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
       relatedLinks: values.links ? values.links.split(",").map((s) => s.trim()).filter(Boolean) : undefined,

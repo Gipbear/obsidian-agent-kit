@@ -4,11 +4,28 @@ import type { VaultSecurityGuard } from "../security/guard.js";
 import { formatLocalDate, parseMarkdownNote, serializeMarkdownNote } from "./markdown.js";
 
 const DAILY_SECTIONS = {
-  todos: "## 1. 今日待办",
-  progress: "## 2. 今日进展",
-  insights: "## 3. 踩坑与转向",
-  memos: "## 4. 决策与备忘",
+  todos: "## 今日待办",
+  progress: "## 今日进展",
+  insights: "## 踩坑与转向",
+  memos: "## 决策与备忘",
 } as const;
+
+const GOAL_HEADING = "## 今日目标";
+const DEFAULT_FOCUS = "日常研发与协作推进";
+const FOCUS_PLACEHOLDERS = new Set([
+  "今日核心主线（25 字以内）",
+  "今日核心主线（25字以内）",
+  DEFAULT_FOCUS,
+]);
+
+/** 取「今日目标」小节第一条有效内容；为空或仍是占位文字时返回 undefined */
+function pickGoalText(goalLines: string[]): string | undefined {
+  for (const line of goalLines) {
+    const text = line.trim().replace(/^[-*]\s*(\[[ xX]\]\s*)?/, "").trim();
+    if (text && !FOCUS_PLACEHOLDERS.has(text)) return text;
+  }
+  return undefined;
+}
 
 type DailySectionKey = keyof typeof DAILY_SECTIONS;
 
@@ -66,6 +83,7 @@ const DAILY_PLACEHOLDERS = new Set([
 
 interface ParsedDailyBody {
   yesterdayCalloutLines: string[];
+  goalLines: string[];
   buckets: Record<DailySectionKey, string[]>;
 }
 
@@ -85,20 +103,29 @@ function parseDailySections(body: string): ParsedDailyBody {
     memos: [],
   };
   const yesterdayCalloutLines: string[] = [];
+  const goalLines: string[] = [];
 
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   let currentKey: DailySectionKey | null = null;
   let inTopCallout = false;
+  let inGoal = false;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith("## ")) {
       inTopCallout = false;
       currentKey = classifyHeading(trimmed);
+      inGoal = currentKey === null && /目标/.test(trimmed);
       continue;
     }
     if (trimmed.startsWith("# ")) {
       inTopCallout = false;
+      inGoal = false;
+      continue;
+    }
+
+    if (inGoal) {
+      if (trimmed.length > 0) goalLines.push(rawLine);
       continue;
     }
 
@@ -117,7 +144,7 @@ function parseDailySections(body: string): ParsedDailyBody {
     }
   }
 
-  return { yesterdayCalloutLines, buckets };
+  return { yesterdayCalloutLines, goalLines, buckets };
 }
 
 function appendUniqueLines(existing: string[], additions: string[], formatter: (item: string) => string): void {
@@ -197,6 +224,7 @@ export async function appendDailyLog(
 
   let existingFrontmatter: Record<string, unknown> = {};
   let yesterdayCalloutLines: string[] = [];
+  let bodyGoal: string | undefined;
   let buckets: Record<DailySectionKey, string[]> = {
     todos: [],
     progress: [],
@@ -210,6 +238,7 @@ export async function appendDailyLog(
     existingFrontmatter = parsed.frontmatter;
     const parsedBody = parseDailySections(parsed.body);
     yesterdayCalloutLines = parsedBody.yesterdayCalloutLines;
+    bodyGoal = pickGoalText(parsedBody.goalLines);
     buckets = parsedBody.buckets;
   }
 
@@ -250,9 +279,10 @@ export async function appendDailyLog(
   const mergedHighlight = Boolean(existingFrontmatter.highlight) || Boolean(input.highlight);
   const mergedFocus =
     input.focus?.trim() ||
+    bodyGoal ||
     (typeof existingFrontmatter.focus === "string" && existingFrontmatter.focus.trim()
       ? existingFrontmatter.focus.trim()
-      : "日常研发与协作推进");
+      : DEFAULT_FOCUS);
 
   const frontmatter: Record<string, unknown> = {
     ...existingFrontmatter,
@@ -271,6 +301,8 @@ export async function appendDailyLog(
   const cleanedBody = [
     `# ${date} 工作日记`,
     ...(calloutLines.length > 0 ? ["", ...calloutLines] : []),
+    "",
+    `${GOAL_HEADING}\n\n- ${mergedFocus}`,
     "",
     renderSection(DAILY_SECTIONS.todos, buckets.todos, "- [ ] 暂无待办阻塞项"),
     "",
@@ -306,7 +338,8 @@ function serializeDailyDocument(
   date: string,
   existingFrontmatter: Record<string, unknown>,
   yesterdayCalloutLines: string[],
-  buckets: Record<DailySectionKey, string[]>
+  buckets: Record<DailySectionKey, string[]>,
+  goalText?: string
 ): string {
   const renderSection = (heading: string, items: string[], emptyFallback: string) => {
     const realItems = items.filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()));
@@ -314,14 +347,17 @@ function serializeDailyDocument(
     return `${heading}\n\n${content}`;
   };
 
+  const focus =
+    goalText ||
+    (typeof existingFrontmatter.focus === "string" && existingFrontmatter.focus.trim()
+      ? existingFrontmatter.focus.trim()
+      : DEFAULT_FOCUS);
+
   const frontmatter: Record<string, unknown> = {
     ...existingFrontmatter,
     date,
     type: "daily-log",
-    focus:
-      typeof existingFrontmatter.focus === "string" && existingFrontmatter.focus.trim()
-        ? existingFrontmatter.focus.trim()
-        : "日常研发与协作推进",
+    focus,
     highlight: Boolean(existingFrontmatter.highlight),
     tags: Array.isArray(existingFrontmatter.tags) ? existingFrontmatter.tags : ["daily"],
   };
@@ -329,6 +365,8 @@ function serializeDailyDocument(
   const body = [
     `# ${date} 工作日记`,
     ...(yesterdayCalloutLines.length > 0 ? ["", ...yesterdayCalloutLines] : []),
+    "",
+    `${GOAL_HEADING}\n\n- ${focus}`,
     "",
     renderSection(DAILY_SECTIONS.todos, buckets.todos, "- [ ] 暂无待办阻塞项"),
     "",
@@ -371,7 +409,7 @@ export async function inspectDailyNote(
 
   const raw = await backend.readNote(relPosixPath);
   const parsed = parseMarkdownNote(raw);
-  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+  const { yesterdayCalloutLines, goalLines, buckets } = parseDailySections(parsed.body);
 
   const yesterdaySummary = yesterdayCalloutLines
     .slice(1)
@@ -399,7 +437,9 @@ export async function inspectDailyNote(
     date,
     relPosixPath,
     exists: true,
-    focus: typeof parsed.frontmatter.focus === "string" ? parsed.frontmatter.focus : "",
+    focus:
+      pickGoalText(goalLines) ??
+      (typeof parsed.frontmatter.focus === "string" ? parsed.frontmatter.focus : ""),
     highlight: Boolean(parsed.frontmatter.highlight),
     yesterdaySummary,
     todos,
@@ -423,7 +463,7 @@ export async function toggleDailyTodo(
 
   const raw = await backend.readNote(relPosixPath);
   const parsed = parseMarkdownNote(raw);
-  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+  const { yesterdayCalloutLines, goalLines, buckets } = parseDailySections(parsed.body);
   const realTodos = buckets.todos.filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()));
 
   if (input.index < 0 || input.index >= realTodos.length) {
@@ -440,7 +480,13 @@ export async function toggleDailyTodo(
   realTodos[input.index] = `- [${nextChecked ? "x" : " "}] ${text}`;
   buckets.todos = realTodos;
 
-  const finalMd = serializeDailyDocument(date, parsed.frontmatter, yesterdayCalloutLines, buckets);
+  const finalMd = serializeDailyDocument(
+    date,
+    parsed.frontmatter,
+    yesterdayCalloutLines,
+    buckets,
+    pickGoalText(goalLines)
+  );
   guard.assertContentSafeForWrite(finalMd, { allowProcessNotes: true });
   await backend.writeNote(relPosixPath, finalMd);
   return inspectDailyNote(config, guard, backend, date);
@@ -477,7 +523,7 @@ export async function removeDailyTodo(
   }
   const raw = await backend.readNote(relPosixPath);
   const parsed = parseMarkdownNote(raw);
-  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+  const { yesterdayCalloutLines, goalLines, buckets } = parseDailySections(parsed.body);
   const realTodos = buckets.todos.filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()));
 
   if (input.index < 0 || input.index >= realTodos.length) {
@@ -486,7 +532,13 @@ export async function removeDailyTodo(
   realTodos.splice(input.index, 1);
   buckets.todos = realTodos;
 
-  const finalMd = serializeDailyDocument(date, parsed.frontmatter, yesterdayCalloutLines, buckets);
+  const finalMd = serializeDailyDocument(
+    date,
+    parsed.frontmatter,
+    yesterdayCalloutLines,
+    buckets,
+    pickGoalText(goalLines)
+  );
   guard.assertContentSafeForWrite(finalMd, { allowProcessNotes: true });
   await backend.writeNote(relPosixPath, finalMd);
   return inspectDailyNote(config, guard, backend, date);
@@ -510,14 +562,22 @@ export async function updateDailyMeta(
   }
   const raw = await backend.readNote(relPosixPath);
   const parsed = parseMarkdownNote(raw);
-  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+  const { yesterdayCalloutLines, goalLines, buckets } = parseDailySections(parsed.body);
+  let goalText = pickGoalText(goalLines);
   if (input.focus !== undefined) {
-    parsed.frontmatter.focus = input.focus.trim() || "日常研发与协作推进";
+    goalText = input.focus.trim() || DEFAULT_FOCUS;
+    parsed.frontmatter.focus = goalText;
   }
   if (input.highlight !== undefined) {
     parsed.frontmatter.highlight = Boolean(input.highlight);
   }
-  const finalMd = serializeDailyDocument(date, parsed.frontmatter, yesterdayCalloutLines, buckets);
+  const finalMd = serializeDailyDocument(
+    date,
+    parsed.frontmatter,
+    yesterdayCalloutLines,
+    buckets,
+    goalText
+  );
   guard.assertContentSafeForWrite(finalMd, { allowProcessNotes: true });
   await backend.writeNote(relPosixPath, finalMd);
   return inspectDailyNote(config, guard, backend, date);

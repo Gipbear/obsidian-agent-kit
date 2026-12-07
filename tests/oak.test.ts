@@ -63,7 +63,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     ).toThrow(/敏感凭据泄露拦截/);
   });
 
-  it("validates 5-section cards, rejects AI-slop under strict mode, and auto-discovers [[WikiLinks]]", async () => {
+  it("validates 6-section cards, rejects AI-slop under strict mode, and auto-discovers [[WikiLinks]]", async () => {
     const root = makeTempDir("oak-cards-");
     const cfgFile = path.join(root, "config.yaml");
     const vaultDir = path.join(root, "Vault");
@@ -169,7 +169,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     expect(hits[0]?.relPosixPath).toBe("50_Daily/2026-12-04.md");
   });
 
-  it("uses plain section headings, refreshes old templates on demand, and still merges legacy-heading daily logs", async () => {
+  it("uses unified card/daily templates, refreshes old templates on demand, and still merges legacy-heading daily logs", async () => {
     const root = makeTempDir("oak-restyle-");
     const cfgFile = path.join(root, "config.yaml");
     const vaultDir = path.join(root, "Vault");
@@ -178,8 +178,14 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     scaffoldVaultDirectories(config, guard);
     const backend = new FilesystemBackend(guard);
 
-    const devTplPath = path.join(vaultDir, config.vault.dirs.templates, "dev-knowledge-card.md");
+    const tplDir = path.join(vaultDir, config.vault.dirs.templates);
+    const devTplPath = path.join(tplDir, "knowledge-card.md");
     fs.writeFileSync(devTplPath, "## 旧版模板\n", "utf8");
+    // Legacy split templates left by older versions
+    fs.writeFileSync(path.join(tplDir, "dev-knowledge-card.md"), "旧技术卡模板\n", "utf8");
+    fs.writeFileSync(path.join(tplDir, "work-sop-card.md"), "旧 SOP 卡模板\n", "utf8");
+    expect(fs.existsSync(path.join(tplDir, "tech-doc.md"))).toBe(true);
+    expect(fs.existsSync(path.join(tplDir, "knowledge-doc.md"))).toBe(true);
 
     // Default scaffold must not clobber a user's edited template
     scaffoldVaultDirectories(config, guard);
@@ -190,9 +196,15 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     fs.writeFileSync(agentsPath, "# 我的自定义 AGENTS\n", "utf8");
     const refreshed = scaffoldVaultDirectories(config, guard, { refreshTemplates: true });
     const refreshedDev = fs.readFileSync(devTplPath, "utf8");
-    expect(refreshedDev).toContain("## 1. 什么时候会用到");
-    expect(refreshedDev).toContain("## 2. 解法");
+    for (const heading of ["## 一句话结论", "## 适用场景", "## 做法 / 要点", "## 边界与坑", "## 来源与验证", "## 相关"]) {
+      expect(refreshedDev).toContain(heading);
+    }
     expect(refreshedDev).not.toContain("大白话");
+    // Legacy templates are archived, not deleted
+    expect(fs.existsSync(path.join(tplDir, "dev-knowledge-card.md"))).toBe(false);
+    expect(fs.existsSync(path.join(tplDir, "work-sop-card.md"))).toBe(false);
+    const archivedDir = path.join(vaultDir, config.vault.dirs.archive, "templates-legacy");
+    expect(fs.readFileSync(path.join(archivedDir, "dev-knowledge-card.md"), "utf8")).toBe("旧技术卡模板\n");
     expect(refreshed.writtenFiles).not.toContain("AGENTS.md");
     expect(fs.readFileSync(agentsPath, "utf8")).toBe("# 我的自定义 AGENTS\n");
 
@@ -225,8 +237,10 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       doneMatches: ["老王"],
     });
     const merged = fs.readFileSync(dailyAbs, "utf8");
-    expect(merged).toContain("## 1. 今日待办");
-    expect(merged).toContain("## 2. 今日进展");
+    expect(merged).toContain("## 今日目标");
+    expect(merged).toContain("## 今日待办");
+    expect(merged).toContain("## 今日进展");
+    expect(merged).not.toContain("实打实");
     expect(merged).toContain("旧推进项");
     expect(merged).toContain("新推进项");
     expect(merged).toContain("- [x] 催老王确认阈值");
@@ -243,9 +257,45 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       boundaries: "边界描述",
     });
     const cardText = fs.readFileSync(card.absPath, "utf8");
-    expect(cardText).toContain("## 3. 为什么会这样");
-    expect(cardText).toContain("## 4. 边界与注意");
-    expect(cardText).toContain("> [!abstract] 一句话结论");
+    for (const heading of ["## 一句话结论", "## 适用场景", "## 做法 / 要点", "## 边界与坑", "## 来源与验证", "## 相关"]) {
+      expect(cardText).toContain(heading);
+    }
+    expect(cardText).toContain("**原理**");
+    expect(cardText).toContain("- 验证：待验证");
+
+    // rationale / verification are optional; the generated card is accepted by the raw validator
+    const minimal = await saveStructuredCard(config, guard, backend, {
+      domain: "work",
+      kind: "sop",
+      title: "最小字段卡片",
+      tldr: "只填必填字段也能生成完整卡片",
+      scenario: "场景",
+      solution: "做法",
+      boundaries: "边界",
+      verification: "- 来源：2026-12-07 会话\n- 验证：已跑通",
+    });
+    const minimalText = fs.readFileSync(minimal.absPath, "utf8");
+    expect(minimalText).not.toContain("**原理**");
+    expect(minimalText).toContain("- 验证：已跑通");
+    const roundTrip = await saveValidatedRawCard(config, guard, backend, {
+      domain: "work",
+      title: "回环校验卡片",
+      rawMarkdown: minimalText,
+    });
+    expect(roundTrip.relPosixPath).toContain("回环校验卡片");
+
+    // A goal edited by hand in the body wins over stale frontmatter on the next append
+    const goalDaily = path.join(vaultDir, config.vault.dirs.dailyLogs, "2026-12-02.md");
+    fs.writeFileSync(
+      goalDaily,
+      '---\ndate: "2026-12-02"\ntype: daily-log\nfocus: 旧主线\n---\n\n# 2026-12-02 工作日记\n\n## 今日目标\n\n- 手改后的新主线\n\n## 今日待办\n\n- [ ] 事项甲\n',
+      "utf8"
+    );
+    await appendDailyLog(config, guard, backend, { date: "2026-12-02", progress: ["推进乙"] });
+    const goalText = fs.readFileSync(goalDaily, "utf8");
+    expect(goalText).toContain("focus: 手改后的新主线");
+    expect(goalText).toContain("- 手改后的新主线");
+    expect(goalText).toContain("- [ ] 事项甲");
   });
 
   it("supports Obsidian Local REST API backend when online", async () => {

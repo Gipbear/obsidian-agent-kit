@@ -158,7 +158,7 @@ const VAULT_AGENTS_MD = `# Vault 架构与 AI 协作宪章 (AGENTS.md)
 
 ## 2. 确定性落盘与写作铁律
 
-- 优先调用 \`obsidian-agent-kit\`（\`oak\` CLI 或 \`oak_*\` 原生工具）创建卡片与追加日记，确保 5 段式结构校验、脱敏审查与 \`[[WikiLinks]]\` 双链自动关联生效。
+- 优先调用 \`obsidian-agent-kit\`（\`oak\` CLI 或 \`oak_*\` 原生工具）创建卡片与追加日记，确保固定 6 节结构校验、脱敏审查与 \`[[WikiLinks]]\` 双链自动关联生效。
 - 严禁访问 \`Private/\`、\`Finance/\`、\`Secrets/\` 等隐私目录。
 - **终态直述原则（禁带试错历史包袱与防御性描述）**：
   - 撰写技术卡片、SOP 或项目方案文档时，**只直接陈述最终敲定落地的方案本身**。当天讨论中途被否决的初版想法、临时写错又当场修掉的细节，严禁写进文档，更不要把“一开始没想周全、中途换了个方法”包装成“相比之前方案一改进/升级为方案二”。
@@ -166,99 +166,104 @@ const VAULT_AGENTS_MD = `# Vault 架构与 AI 协作宪章 (AGENTS.md)
   - 当日试错与方案转向如值得留痕，仅在 \`50_Daily/\` 工作日记的「踩坑与转向」板块用一句话简记取舍结果。
 `;
 
-const DEV_TEMPLATE_MD = `---
+const CARD_TEMPLATE_MD = `---
 created: "{{date:YYYY-MM-DD}}"
-domain: dev
-kind: troubleshooting
-stack:
-  - 待填技术栈
+domain: dev # dev(开发技术) | work(日常工作)
+kind: troubleshooting # dev: troubleshooting | pattern | mechanism；work: sop | communication | retro | efficiency
+stack: [] # 仅 dev 填写
 tags:
-  - dev-note
+  - knowledge-card
 tldr: 一句话结论（45 字以内，会显示在 WorkOS.base 表格里）
 ai_assisted: false
 ---
 
 # {{title}}
 
-> [!abstract] 一句话结论
-> 什么场景下，该怎么做，原因是什么。
+## 一句话结论
 
-## 1. 什么时候会用到
+## 适用场景
 
-- **场景**：
-- **症状 / 报错**：
+## 做法 / 要点
 
-## 2. 解法
+## 边界与坑
 
-\`\`\`python
-# 不推荐
+## 来源与验证
 
-# 推荐
-\`\`\`
+- 来源：
+- 验证：
 
-## 3. 为什么会这样
+## 相关
 
-1. **常见误解**：
-2. **实际原因**：
-
-## 4. 边界与注意
-
-- **适用前提**：
-- **不适用的情况**：
-
-## 5. 关联卡片
-
-- [[待关联核心概念]]
+- 来源文档：
+- 相关项目：
 `;
 
-const WORK_TEMPLATE_MD = `---
-created: "{{date:YYYY-MM-DD}}"
-domain: work
-kind: sop
-tags:
-  - work-sop
-tldr: 一句话口诀（45 字以内，会显示在 WorkOS.base 表格里）
-ai_assisted: false
----
+const TECH_DOC_TEMPLATE_MD = `# {{title}}
 
-# {{title}}
+> 一句话说明这篇文档解决什么问题、结论是什么。
 
-> [!abstract] 一句话口诀
-> 遇到什么局面，该怎么做，别怎么做。
+## 1. 背景与目标
 
-## 1. 适用场景
+## 2. 方案 / 步骤
 
-- **场景**：
-- **出现这些信号时用**：
+## 3. 验证结果
 
-## 2. 具体做法
+## 4. 边界与风险
 
-1. 
-2. 
-3. 
+## 5. 相关
 
-可直接使用的话术 / 检查清单：
+- 日记：
+- 项目：
+`;
 
-> 
+const KNOWLEDGE_DOC_TEMPLATE_MD = `# {{title}}
 
-## 3. 为什么管用
+## 0. 这份文档是干什么的
 
-- **原来的问题**：
-- **这样做解决了什么**：
+（2-4 句：解决什么问题、谁该读、什么时候读、不覆盖什么。）
 
-## 4. 不适用的情况
+## 1. 简要说明
 
-- 
+（5-8 行：核心结论/一页速览。先给判断，再给理由。）
 
-## 5. 关联卡片
+## 2. 人类阅读
 
-- [[相关项目或流程卡片]]
+（≤40 行：表格或短句，只放根因、决策、判据；细节下沉到 Agent 阅读。）
+
+## 3. Agent 阅读
+
+### 3.1 检索锚点
+
+（关键词 / 文件名 / 配置键 / 错误码，用 / 分隔。）
+
+### 3.2 事实条目
+
+- **A-01 结论**：一句话可执行/可判断的事实。
+  - 证据：路径:行号 或会话日期+时间点。
+  - 边界：适用条件、反例、时效性。
+  - 置信度：高 / 中 / 低（低必须写待验证点）。
+
+### 3.3 决策规则
+
+- 若 <条件> → <动作>；验证：<命令或判据>。
+
+### 3.4 禁止与易错
+
+- （明确写出"这么做会错"的路径。）
+
+### 3.5 待验证
+
+- （未验证项 + 验证方法。）
+
+### 3.6 相关
+
+- 相关文档：（相对路径，如 任务执行与自动化经验.md）
 `;
 
 const DAILY_TEMPLATE_MD = `---
 date: "{{date:YYYY-MM-DD}}"
 type: daily-log
-focus: 今日核心主线（25字以内）
+focus: 今日核心主线（25 字以内）
 highlight: false
 tags:
   - daily
@@ -266,19 +271,23 @@ tags:
 
 # {{date:YYYY-MM-DD}} 工作日记
 
-## 1. 今日待办
+## 今日目标
+
+- 
+
+## 今日待办
 
 - [ ] 
 
-## 2. 今日进展
+## 今日进展
 
 - 
 
-## 3. 踩坑与转向
+## 踩坑与转向
 
 - 
 
-## 4. 决策与备忘
+## 决策与备忘
 
 - 
 `;
@@ -454,8 +463,9 @@ export function scaffoldVaultDirectories(
     { relPath: "WorkOS.base", content: WORK_OS_BASE_YAML },
     { relPath: ".gitignore", content: VAULT_GITIGNORE },
     { relPath: "AGENTS.md", content: VAULT_AGENTS_MD },
-    { relPath: `${config.vault.dirs.templates}/dev-knowledge-card.md`, content: DEV_TEMPLATE_MD },
-    { relPath: `${config.vault.dirs.templates}/work-sop-card.md`, content: WORK_TEMPLATE_MD },
+    { relPath: `${config.vault.dirs.templates}/knowledge-card.md`, content: CARD_TEMPLATE_MD },
+    { relPath: `${config.vault.dirs.templates}/tech-doc.md`, content: TECH_DOC_TEMPLATE_MD },
+    { relPath: `${config.vault.dirs.templates}/knowledge-doc.md`, content: KNOWLEDGE_DOC_TEMPLATE_MD },
     { relPath: `${config.vault.dirs.templates}/daily-work-log.md`, content: DAILY_TEMPLATE_MD },
   ];
 
@@ -467,6 +477,24 @@ export function scaffoldVaultDirectories(
     if (shouldOverwrite || !fs.existsSync(absTarget)) {
       fs.writeFileSync(absTarget, item.content, "utf8");
       writtenFiles.push(item.relPath.replace(/\\/g, "/"));
+    }
+  }
+
+  if (options?.refreshTemplates) {
+    // 旧版本拆成两套卡片模板，现已合并为 knowledge-card.md；把旧文件归档而不是删除
+    for (const legacyName of ["dev-knowledge-card.md", "work-sop-card.md"]) {
+      const legacyRel = `${config.vault.dirs.templates}/${legacyName}`;
+      const legacyAbs = path.resolve(guard.vaultRoot, legacyRel);
+      if (!fs.existsSync(legacyAbs)) continue;
+      const archiveRel = `${config.vault.dirs.archive}/templates-legacy`;
+      const archiveDir = path.resolve(guard.vaultRoot, archiveRel);
+      fs.mkdirSync(archiveDir, { recursive: true });
+      let target = path.join(archiveDir, legacyName);
+      if (fs.existsSync(target)) {
+        target = path.join(archiveDir, `${Date.now()}-${legacyName}`);
+      }
+      fs.renameSync(legacyAbs, target);
+      writtenFiles.push(`${archiveRel}/${path.basename(target)} (旧模板归档)`);
     }
   }
 
