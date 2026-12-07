@@ -16,11 +16,12 @@ obsidian-agent-kit/
 ├── bin/oak.js                     # CLI 可执行入口
 ├── obsidian.config.example.yaml   # Obsidian 完整配置项示例与注释说明
 ├── src/
-│   ├── config/                    # Zod 配置 Schema、~ 路径展开与多级配置加载器
-│   ├── security/                  # 只读保护区、隐私禁区黑名单、路径越界与密钥泄露硬拦截
+│   ├── config/                    # Zod 配置 Schema、obsidian.json 自动发现与多级配置加载器
+│   ├── security/                  # 只读保护区、隐私禁区黑名单、终态直述审查与密钥泄露硬拦截
 │   ├── backends/                  # Local REST API / 官方 Obsidian CLI / 原子文件引擎自动降级
-│   ├── core/                      # 5段式人话卡片校验器 + 双链自动发现 + 工作日记增量合并引擎
-│   ├── adapters/                  # 多 Agent 技能编译接口（一期实现 dsh，预留 opencode / cursor）
+│   ├── core/                      # 5段式卡片校验器 + 双链发现 + 日记待办引擎 + 跨工作区会话摘要
+│   ├── adapters/                  # DSH 原生宿主插件 / 面板 API / 多 Agent 技能编译接口
+│   ├── client/                    # DSH 桌面端/Web 原生可视化控制台面板 (React + DSH Slots)
 │   └── cli/                       # oak 命令行入口
 ├── tests/                         # 自动化单元与集成测试套件 (Vitest)
 ├── starter-vault/                 # 开箱即用 Obsidian AI 工作库模板（WorkOS.base、模板、AGENTS.md）
@@ -62,6 +63,19 @@ node ./bin/oak.js doctor
 - 向 `~/.dsh/skills/` 安装 4 个符合 `dsh` 规范的热更新技能：`dev-note`（开发技术卡）、`work-sop`（职场实战打法卡）、`daily-log`（增量工作日记）、`vault-search`（知识库检索）；
 - 以幂等标记块（`<!-- OAK-MANAGED:START/END -->`）更新 `~/.dsh/AGENTS.md` 全局路由规则，**绝不破坏你原有的个人全局规则**；
 - 输出适配你本地目录的 `dsh --profile cli --add-dir ...` 启动命令，复制进 `~/.bashrc` 或 `~/.zshrc` 即可在任意代码仓库无感写入 Obsidian。
+
+---
+
+## DSH 桌面端可视化控制台（`v0.5.0+`）
+
+作为原生 DSH Bundle 安装后，无需手改 YAML 或记命令，可直接在 DSH 桌面端以下 **3 个入口**打开 **Obsidian WorkOS 控制台**：
+
+1. **左侧全局导航栏 → `Obsidian 知识库`**：整页总控台，查看今日聚焦、勾选/新增/删除今日待办、查看昨日完成速览、一键将 AI 草稿卡转正为 `verified`、或用 `obsidian://` 直接唤起本机 Obsidian 打开对应笔记与 `WorkOS.base`。
+2. **会话右侧边栏（Right Sidebar）→ `+` 新建标签页 → `Obsidian WorkOS`**：在任意本地或 `dsh-remote` 远程 SSH 代码会话旁并排停靠，边写代码边勾选今日待办或触发复盘。
+3. **左侧 `Plugins（插件）` → `Installed` → `obsidian-agent-kit`**：内嵌完整图形化配置表单，支持：
+   - 自动扫描系统 `obsidian.json` 一键切换绑定的 Obsidian Vault 并无损对齐 `.obsidian/` 配置；
+   - 一键开启/暂停 **每日凌晨跨工作区自动复盘**、调整触发时间（默认 `03:30`）与点击 **「立即触发一次跨会话复盘」**；
+   - 图形化编辑九宫格目录映射、`readOnlyDirs` 只读目录、`denyDirs` 隐私黑名单、反周报黑话与反防御性试错流水账词库。
 
 ---
 

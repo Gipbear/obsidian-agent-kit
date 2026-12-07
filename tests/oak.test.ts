@@ -5,10 +5,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   appendDailyLog,
+  createOakFetchHandler,
+  dispatchOakPanelAction,
   DshAdapter,
   FilesystemBackend,
   getAdapter,
   loadConfig,
+  NIGHTLY_SCHEDULE_MARKER,
   resolveBackend,
   saveStructuredCard,
   saveValidatedRawCard,
@@ -778,5 +781,264 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
         strictStyle: true,
       })
     ).rejects.toThrow(/文风审查未通过/);
+  });
+
+  it("supports DSH visual panel host API actions, schedule control, and client bundle slot registration", async () => {
+    const root = makeTempDir("oak-panel-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultA = path.join(root, "VaultA");
+    const vaultB = path.join(root, "VaultB");
+
+    writeConfigFile(cfgFile, {
+      version: 1,
+      vault: { path: vaultA },
+    });
+    const { config } = loadConfig(cfgFile);
+    const guard = new VaultSecurityGuard(config);
+    scaffoldVaultDirectories(config, guard);
+    const { backend } = await resolveBackend(config, guard);
+
+    // Seed a draft card so we can test promoteDraft in the panel
+    const draftCard = await saveStructuredCard(config, guard, backend, {
+      domain: "dev",
+      kind: "troubleshooting",
+      title: "WSL 代理泄漏排障",
+      tldr: "子进程清理 HTTP_PROXY 避免主界面被代理劫持",
+      scenario: "- 桌面端安装插件后启动请求失败",
+      solution: "在独立子进程设置代理，不污染父进程环境",
+      rationale: "1. 全局代理变量传入 Electron 主进程导致本地回环失败",
+      boundaries: "- 仅需访问外部 npm 仓库时在子 Shell 开启代理",
+    });
+
+    // Realistic in-memory mock of @deepseek-ai/dsh-schedule
+    const storedTasks = new Map<string, Record<string, any>>();
+    let runCount = 0;
+    const mockScheduleSvc = {
+      async catalog() {
+        return [...storedTasks.values()];
+      },
+      async create(req: Record<string, any>) {
+        const id = `schedule-${storedTasks.size + 1}`;
+        const entry = {
+          id,
+          kind: req.timing.kind,
+          title: req.title,
+          prompt: req.prompt,
+          time: `${req.timing.daily.time}.000`,
+          timeZone: req.timing.daily.time_zone,
+          scheduledAt: "2026-12-08T19:30:00.000Z",
+          target: req.target,
+          involvedSessionIds: [],
+          status: "active",
+        };
+        storedTasks.set(id, entry);
+        return entry;
+      },
+      async edit(req: Record<string, any>) {
+        const cur = storedTasks.get(req.id);
+        if (!cur) return { id: req.id, code: "schedule_not_found" };
+        if (req.patch.active !== undefined) {
+          cur.status = req.patch.active ? "active" : "paused";
+        }
+        if (req.patch.timing?.daily) {
+          cur.time = `${req.patch.timing.daily.time}.000`;
+          cur.timeZone = req.patch.timing.daily.time_zone;
+        }
+        if (req.patch.title) cur.title = req.patch.title;
+        if (req.patch.prompt) cur.prompt = req.patch.prompt;
+        return cur;
+      },
+      async run(req: { id: string }) {
+        const cur = storedTasks.get(req.id);
+        if (!cur) return { id: req.id, code: "schedule_not_found" };
+        runCount += 1;
+        cur.lastDelivery = {
+          scheduledAt: cur.scheduledAt,
+          deliveredAt: "2026-12-07T08:30:00.000Z",
+          messageId: "msg-1",
+          targetSessionId: "session-review-1",
+        };
+        return cur;
+      },
+    };
+    const mockCtx = {
+      get(serviceName: string) {
+        return serviceName === "schedule" ? mockScheduleSvc : undefined;
+      },
+    };
+
+    // 1. Initial status snapshot
+    const initialRes = await dispatchOakPanelAction(mockCtx, "status", {
+      configPath: cfgFile,
+      date: "2026-12-07",
+    });
+    expect(initialRes.status).toBe(200);
+    const snap1 = initialRes.body as any;
+    expect(snap1.vaultExists).toBe(true);
+    expect(snap1.vaultStats.byDir.devNotes).toBe(1);
+    expect(snap1.nightlySchedule.available).toBe(true);
+    expect(snap1.nightlySchedule.configured).toBe(false);
+
+    // 2. Interactive daily todos & focus/highlight
+    const addRes = await dispatchOakPanelAction(mockCtx, "dailyAddTodo", {
+      configPath: cfgFile,
+      date: "2026-12-07",
+      text: "验证 DSH 可视化面板交互",
+    });
+    expect(addRes.status).toBe(200);
+    expect((addRes.body as any).daily.todos).toEqual([
+      { index: 0, text: "验证 DSH 可视化面板交互", checked: false },
+    ]);
+
+    const toggleRes = await dispatchOakPanelAction(mockCtx, "dailyToggleTodo", {
+      configPath: cfgFile,
+      date: "2026-12-07",
+      index: 0,
+    });
+    expect((toggleRes.body as any).daily.todos[0].checked).toBe(true);
+
+    const metaRes = await dispatchOakPanelAction(mockCtx, "dailyUpdateMeta", {
+      configPath: cfgFile,
+      date: "2026-12-07",
+      focus: "完成 Obsidian 可视化工作台",
+      highlight: true,
+    });
+    expect((metaRes.body as any).daily.focus).toBe("完成 Obsidian 可视化工作台");
+    expect((metaRes.body as any).daily.highlight).toBe(true);
+
+    // 3. Promote draft card -> verified
+    const promoteRes = await dispatchOakPanelAction(mockCtx, "promoteDraft", {
+      configPath: cfgFile,
+      relPosixPath: draftCard.relPosixPath,
+    });
+    expect(promoteRes.status).toBe(200);
+    expect((promoteRes.body as any).promoted.status).toBe("verified");
+
+    // 4. Configure nightly schedule (enable, pause, run now)
+    const schedOn = await dispatchOakPanelAction(mockCtx, "scheduleConfigure", {
+      active: true,
+      time: "03:45",
+      timeZone: "Asia/Shanghai",
+    });
+    expect(schedOn.status).toBe(200);
+    expect((schedOn.body as any).nightlySchedule.status).toBe("active");
+    expect((schedOn.body as any).nightlySchedule.time).toBe("03:45");
+    expect([...storedTasks.values()][0]?.prompt).toContain(NIGHTLY_SCHEDULE_MARKER);
+
+    const schedPause = await dispatchOakPanelAction(mockCtx, "scheduleConfigure", {
+      active: false,
+      time: "03:45",
+      timeZone: "Asia/Shanghai",
+    });
+    expect((schedPause.body as any).nightlySchedule.status).toBe("paused");
+
+    const runNowRes = await dispatchOakPanelAction(mockCtx, "scheduleRunNow", {});
+    expect(runNowRes.status).toBe(200);
+    expect(runCount).toBe(1);
+    expect((runNowRes.body as any).nightlySchedule.lastTargetSessionId).toBe("session-review-1");
+
+    // 5. Fetch handler roundtrip & switchVault
+    const fetchHandler = createOakFetchHandler(mockCtx);
+    const postResp = await fetchHandler(
+      new Request("http://127.0.0.1/api/obsidian-agent-kit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "switchVault",
+          configPath: cfgFile,
+          vaultPath: vaultB,
+        }),
+      })
+    );
+    expect(postResp.status).toBe(200);
+    const switchedJson = (await postResp.json()) as any;
+    expect(switchedJson.snapshot.resolvedVaultPath).toBe(path.resolve(vaultB));
+    expect(fs.existsSync(path.join(vaultB, "WorkOS.base"))).toBe(true);
+
+    // 6. Verify built dist/client.js registers via __ModuleLoader__ and wires all 3 UI surfaces
+    const clientBundlePath = path.resolve(process.cwd(), "dist/client.js");
+    expect(fs.existsSync(clientBundlePath)).toBe(true);
+    const clientCode = fs.readFileSync(clientBundlePath, "utf8");
+
+    let registeredModule: { id: string; factory: (req: (spec: string) => any) => any } | undefined;
+    const prevWindow = (globalThis as any).window;
+    (globalThis as any).window = {
+      __ModuleLoader__: {
+        load(entry: { id: string; factory: (req: (spec: string) => any) => any }) {
+          registeredModule = entry;
+        },
+      },
+    };
+    try {
+      new Function(clientCode)();
+      expect(registeredModule?.id).toBe("obsidian-agent-kit");
+
+      const clientExports = registeredModule!.factory((spec: string) => {
+        if (spec === "react") {
+          return {
+            useState: (v: any) => [typeof v === "function" ? v() : v, () => {}],
+            useEffect: () => {},
+            useCallback: (fn: any) => fn,
+            useMemo: (fn: any) => fn(),
+            useRef: (v: any) => ({ current: v }),
+          };
+        }
+        if (spec === "react/jsx-runtime") {
+          return {
+            Fragment: Symbol.for("react.fragment"),
+            jsx: (type: any, props: any) => ({ type, props }),
+            jsxs: (type: any, props: any) => ({ type, props }),
+          };
+        }
+        return {};
+      });
+
+      expect(clientExports.inject).toEqual(["slots"]);
+      expect(typeof clientExports.apply).toBe("function");
+
+      const registeredSlots: Array<Record<string, unknown>> = [];
+      const registeredRightTabs: Array<Record<string, unknown>> = [];
+      const mockClientCtx = {
+        effect(fn: () => any) {
+          fn();
+        },
+        inject(_deps: string[], cb: (sub: any) => void) {
+          cb({
+            effect(fn: () => any) {
+              fn();
+            },
+            sidebarRightTabs: {
+              register(def: Record<string, unknown>) {
+                registeredRightTabs.push(def);
+                return () => {};
+              },
+            },
+            slots: mockClientCtx.slots,
+          });
+        },
+        slots: {
+          inject(_name: string, factory: () => any) {
+            factory();
+            return () => {};
+          },
+          register(meta: Record<string, unknown>) {
+            registeredSlots.push(meta);
+            return () => {};
+          },
+        },
+      };
+
+      clientExports.apply(mockClientCtx);
+      const slotNames = registeredSlots.map((s) => `${s.name}:${s.key ?? s.id}`);
+      expect(slotNames).toContain("main:obsidian-workos");
+      expect(slotNames).toContain("sidebar.panellist:obsidian-workos");
+      expect(slotNames).toContain("plugins.bundle.config:obsidian-agent-kit");
+      expect(slotNames).toContain("sidebar.right.pane.tab:obsidian-agent-kit");
+      expect(slotNames).toContain("sidebar.right.pane.tab.title:obsidian-agent-kit");
+      expect(registeredRightTabs).toHaveLength(1);
+      expect(registeredRightTabs[0]?.id).toBe("obsidian-agent-kit");
+    } finally {
+      (globalThis as any).window = prevWindow;
+    }
   });
 });

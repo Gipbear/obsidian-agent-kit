@@ -1,0 +1,125 @@
+import type {
+  OakNightlyScheduleState,
+  OakPanelSnapshot,
+} from "../adapters/dsh-api.js";
+import type { ObsidianKitConfig } from "../config/schema.js";
+import type { DailyNoteSnapshot } from "../core/daily.js";
+
+const API_ROUTE = "api/obsidian-agent-kit";
+
+interface DshTransportLike {
+  fetch?: (input: string | URL, init: RequestInit) => Promise<Response>;
+}
+
+function getCarrierFetch(): (input: string | URL, init: RequestInit) => Promise<Response> {
+  const transport = (globalThis as unknown as { __DSH_TRANSPORT__?: DshTransportLike }).__DSH_TRANSPORT__;
+  if (typeof transport?.fetch === "function") {
+    return (input, init) => transport.fetch!(input, init);
+  }
+  return (input, init) => globalThis.fetch(input, init);
+}
+
+async function callOakAction<T>(action: string, payload: Record<string, unknown> = {}): Promise<T> {
+  const doFetch = getCarrierFetch();
+  const res = await doFetch(API_ROUTE, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ action, ...payload }),
+  });
+  const text = await res.text();
+  let parsed: any = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+  }
+  if (!res.ok) {
+    throw new Error(parsed?.error || `请求失败 (HTTP ${res.status})`);
+  }
+  return parsed as T;
+}
+
+export const oakClientApi = {
+  getStatus(date?: string): Promise<OakPanelSnapshot> {
+    return callOakAction<OakPanelSnapshot>("status", date ? { date } : {});
+  },
+
+  saveConfig(
+    config: ObsidianKitConfig,
+    alignObsidian = true
+  ): Promise<{ ok: boolean; snapshot: OakPanelSnapshot }> {
+    return callOakAction<{ ok: boolean; snapshot: OakPanelSnapshot }>("saveConfig", {
+      config,
+      alignObsidian,
+    });
+  },
+
+  switchVault(
+    vaultPath: string,
+    force = false
+  ): Promise<{ ok: boolean; snapshot: OakPanelSnapshot }> {
+    return callOakAction<{ ok: boolean; snapshot: OakPanelSnapshot }>("switchVault", {
+      vaultPath,
+      force,
+    });
+  },
+
+  alignObsidian(force = false): Promise<{ ok: boolean; snapshot: OakPanelSnapshot }> {
+    return callOakAction<{ ok: boolean; snapshot: OakPanelSnapshot }>("alignObsidian", {
+      force,
+    });
+  },
+
+  toggleTodo(params: {
+    date?: string;
+    index: number;
+    checked?: boolean;
+  }): Promise<{ ok: boolean; daily: DailyNoteSnapshot }> {
+    return callOakAction<{ ok: boolean; daily: DailyNoteSnapshot }>("dailyToggleTodo", params);
+  },
+
+  addTodo(params: {
+    date?: string;
+    text: string;
+  }): Promise<{ ok: boolean; daily: DailyNoteSnapshot }> {
+    return callOakAction<{ ok: boolean; daily: DailyNoteSnapshot }>("dailyAddTodo", params);
+  },
+
+  removeTodo(params: {
+    date?: string;
+    index: number;
+  }): Promise<{ ok: boolean; daily: DailyNoteSnapshot }> {
+    return callOakAction<{ ok: boolean; daily: DailyNoteSnapshot }>("dailyRemoveTodo", params);
+  },
+
+  updateDailyMeta(params: {
+    date?: string;
+    focus?: string;
+    highlight?: boolean;
+  }): Promise<{ ok: boolean; daily: DailyNoteSnapshot }> {
+    return callOakAction<{ ok: boolean; daily: DailyNoteSnapshot }>("dailyUpdateMeta", params);
+  },
+
+  promoteDraft(relPosixPath: string): Promise<{
+    ok: boolean;
+    promoted: { fromRelPosixPath: string; toRelPosixPath: string; status: string };
+    snapshot: OakPanelSnapshot;
+  }> {
+    return callOakAction("promoteDraft", { relPosixPath });
+  },
+
+  configureSchedule(params: {
+    active: boolean;
+    time: string;
+    timeZone: string;
+  }): Promise<{ ok: boolean; nightlySchedule: OakNightlyScheduleState }> {
+    return callOakAction("scheduleConfigure", params);
+  },
+
+  runScheduleNow(params?: {
+    time?: string;
+    timeZone?: string;
+  }): Promise<{ ok: boolean; runResult: Record<string, any>; nightlySchedule: OakNightlyScheduleState }> {
+    return callOakAction("scheduleRunNow", params ?? {});
+  },
+};

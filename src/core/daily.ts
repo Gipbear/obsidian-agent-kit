@@ -36,6 +36,33 @@ export interface DailyAppendResult {
   styleWarnings: string[];
 }
 
+export interface DailyTodoItem {
+  index: number;
+  text: string;
+  checked: boolean;
+}
+
+export interface DailyNoteSnapshot {
+  date: string;
+  relPosixPath: string;
+  exists: boolean;
+  focus: string;
+  highlight: boolean;
+  yesterdaySummary: string[];
+  todos: DailyTodoItem[];
+  progress: string[];
+  insights: string[];
+  memos: string[];
+}
+
+const DAILY_PLACEHOLDERS = new Set([
+  "- 暂无记录",
+  "- [ ] 暂无待办阻塞项",
+  "- 暂无踩坑或拆卡苗头",
+  "- 暂无踩坑或方案转向记录",
+  "- 暂无会议拍板备忘",
+]);
+
 interface ParsedDailyBody {
   yesterdayCalloutLines: string[];
   buckets: Record<DailySectionKey, string[]>;
@@ -207,16 +234,9 @@ export async function appendDailyLog(
   appendUniqueLines(buckets.insights, input.insights ?? [], formatBullet);
   appendUniqueLines(buckets.memos, input.memos ?? [], formatBullet);
 
-  const placeholderSet = new Set([
-    "- 暂无记录",
-    "- [ ] 暂无待办阻塞项",
-    "- 暂无踩坑或拆卡苗头",
-    "- 暂无踩坑或方案转向记录",
-    "- 暂无会议拍板备忘",
-  ]);
   for (const key of Object.keys(buckets) as DailySectionKey[]) {
     if (buckets[key].length > 1) {
-      buckets[key] = buckets[key].filter((line) => !placeholderSet.has(line.trim()));
+      buckets[key] = buckets[key].filter((line) => !DAILY_PLACEHOLDERS.has(line.trim()));
     }
   }
 
@@ -275,4 +295,229 @@ export async function appendDailyLog(
     highlight: mergedHighlight,
     styleWarnings: inspection.matchedForbiddenPhrases,
   };
+}
+
+function stripBulletPrefix(line: string): string {
+  return line.trim().replace(/^[-*]\s+/, "").trim();
+}
+
+function serializeDailyDocument(
+  date: string,
+  existingFrontmatter: Record<string, unknown>,
+  yesterdayCalloutLines: string[],
+  buckets: Record<DailySectionKey, string[]>
+): string {
+  const renderSection = (heading: string, items: string[], emptyFallback: string) => {
+    const realItems = items.filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()));
+    const content = realItems.length > 0 ? realItems.join("\n") : emptyFallback;
+    return `${heading}\n\n${content}`;
+  };
+
+  const frontmatter: Record<string, unknown> = {
+    ...existingFrontmatter,
+    date,
+    type: "daily-log",
+    focus:
+      typeof existingFrontmatter.focus === "string" && existingFrontmatter.focus.trim()
+        ? existingFrontmatter.focus.trim()
+        : "日常研发与协作推进",
+    highlight: Boolean(existingFrontmatter.highlight),
+    tags: Array.isArray(existingFrontmatter.tags) ? existingFrontmatter.tags : ["daily"],
+  };
+
+  const body = [
+    `# ${date} 工作日记`,
+    ...(yesterdayCalloutLines.length > 0 ? ["", ...yesterdayCalloutLines] : []),
+    "",
+    renderSection(DAILY_SECTIONS.todos, buckets.todos, "- [ ] 暂无待办阻塞项"),
+    "",
+    renderSection(DAILY_SECTIONS.progress, buckets.progress, "- 暂无记录"),
+    "",
+    renderSection(DAILY_SECTIONS.insights, buckets.insights, "- 暂无踩坑或方案转向记录"),
+    "",
+    renderSection(DAILY_SECTIONS.memos, buckets.memos, "- 暂无会议拍板备忘"),
+  ].join("\n");
+
+  return serializeMarkdownNote(frontmatter, body);
+}
+
+export async function inspectDailyNote(
+  config: ObsidianKitConfig,
+  _guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  targetDate?: string
+): Promise<DailyNoteSnapshot> {
+  const date = targetDate ?? formatLocalDate();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error(`日期格式必须为 YYYY-MM-DD，当前输入: "${date}"`);
+  }
+  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  const exists = await backend.exists(relPosixPath);
+  if (!exists) {
+    return {
+      date,
+      relPosixPath,
+      exists: false,
+      focus: "",
+      highlight: false,
+      yesterdaySummary: [],
+      todos: [],
+      progress: [],
+      insights: [],
+      memos: [],
+    };
+  }
+
+  const raw = await backend.readNote(relPosixPath);
+  const parsed = parseMarkdownNote(raw);
+  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+
+  const yesterdaySummary = yesterdayCalloutLines
+    .slice(1)
+    .map((l) => l.replace(/^>\s*[-*]?\s*/, "").trim())
+    .filter(Boolean);
+
+  const realTodoLines = buckets.todos.filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()));
+  const todos: DailyTodoItem[] = realTodoLines.map((line, index) => {
+    const trimmed = line.trim();
+    const checked = /^-\s*\[[xX]\]/.test(trimmed);
+    const text = trimmed
+      .replace(/^-\s*\[[ xX]\]\s*/, "")
+      .replace(/^[-*]\s+/, "")
+      .trim();
+    return { index, text, checked };
+  });
+
+  const cleanList = (lines: string[]) =>
+    lines
+      .filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()))
+      .map(stripBulletPrefix)
+      .filter(Boolean);
+
+  return {
+    date,
+    relPosixPath,
+    exists: true,
+    focus: typeof parsed.frontmatter.focus === "string" ? parsed.frontmatter.focus : "",
+    highlight: Boolean(parsed.frontmatter.highlight),
+    yesterdaySummary,
+    todos,
+    progress: cleanList(buckets.progress),
+    insights: cleanList(buckets.insights),
+    memos: cleanList(buckets.memos),
+  };
+}
+
+export async function toggleDailyTodo(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  input: { date?: string; index: number; checked?: boolean }
+): Promise<DailyNoteSnapshot> {
+  const date = input.date ?? formatLocalDate();
+  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  if (!(await backend.exists(relPosixPath))) {
+    throw new Error(`当日日记尚未创建: ${relPosixPath}`);
+  }
+
+  const raw = await backend.readNote(relPosixPath);
+  const parsed = parseMarkdownNote(raw);
+  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+  const realTodos = buckets.todos.filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()));
+
+  if (input.index < 0 || input.index >= realTodos.length) {
+    throw new Error(`待办序号越界: ${input.index}（共 ${realTodos.length} 条）`);
+  }
+
+  const targetLine = realTodos[input.index]!.trim();
+  const currentlyChecked = /^-\s*\[[xX]\]/.test(targetLine);
+  const nextChecked = input.checked !== undefined ? input.checked : !currentlyChecked;
+  const text = targetLine
+    .replace(/^-\s*\[[ xX]\]\s*/, "")
+    .replace(/^[-*]\s+/, "")
+    .trim();
+  realTodos[input.index] = `- [${nextChecked ? "x" : " "}] ${text}`;
+  buckets.todos = realTodos;
+
+  const finalMd = serializeDailyDocument(date, parsed.frontmatter, yesterdayCalloutLines, buckets);
+  guard.assertContentSafeForWrite(finalMd, { allowProcessNotes: true });
+  await backend.writeNote(relPosixPath, finalMd);
+  return inspectDailyNote(config, guard, backend, date);
+}
+
+export async function addDailyTodo(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  input: { date?: string; text: string }
+): Promise<DailyNoteSnapshot> {
+  const text = input.text.trim();
+  if (!text) {
+    throw new Error("待办内容不能为空");
+  }
+  const date = input.date ?? formatLocalDate();
+  await appendDailyLog(config, guard, backend, {
+    date,
+    todos: [text],
+  });
+  return inspectDailyNote(config, guard, backend, date);
+}
+
+export async function removeDailyTodo(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  input: { date?: string; index: number }
+): Promise<DailyNoteSnapshot> {
+  const date = input.date ?? formatLocalDate();
+  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  if (!(await backend.exists(relPosixPath))) {
+    throw new Error(`当日日记尚未创建: ${relPosixPath}`);
+  }
+  const raw = await backend.readNote(relPosixPath);
+  const parsed = parseMarkdownNote(raw);
+  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+  const realTodos = buckets.todos.filter((l) => !DAILY_PLACEHOLDERS.has(l.trim()));
+
+  if (input.index < 0 || input.index >= realTodos.length) {
+    throw new Error(`待办序号越界: ${input.index}（共 ${realTodos.length} 条）`);
+  }
+  realTodos.splice(input.index, 1);
+  buckets.todos = realTodos;
+
+  const finalMd = serializeDailyDocument(date, parsed.frontmatter, yesterdayCalloutLines, buckets);
+  guard.assertContentSafeForWrite(finalMd, { allowProcessNotes: true });
+  await backend.writeNote(relPosixPath, finalMd);
+  return inspectDailyNote(config, guard, backend, date);
+}
+
+export async function updateDailyMeta(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  input: { date?: string; focus?: string; highlight?: boolean }
+): Promise<DailyNoteSnapshot> {
+  const date = input.date ?? formatLocalDate();
+  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  if (!(await backend.exists(relPosixPath))) {
+    await appendDailyLog(config, guard, backend, {
+      date,
+      focus: input.focus,
+      highlight: input.highlight,
+    });
+    return inspectDailyNote(config, guard, backend, date);
+  }
+  const raw = await backend.readNote(relPosixPath);
+  const parsed = parseMarkdownNote(raw);
+  const { yesterdayCalloutLines, buckets } = parseDailySections(parsed.body);
+  if (input.focus !== undefined) {
+    parsed.frontmatter.focus = input.focus.trim() || "日常研发与协作推进";
+  }
+  if (input.highlight !== undefined) {
+    parsed.frontmatter.highlight = Boolean(input.highlight);
+  }
+  const finalMd = serializeDailyDocument(date, parsed.frontmatter, yesterdayCalloutLines, buckets);
+  guard.assertContentSafeForWrite(finalMd, { allowProcessNotes: true });
+  await backend.writeNote(relPosixPath, finalMd);
+  return inspectDailyNote(config, guard, backend, date);
 }

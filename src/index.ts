@@ -11,4 +11,6 @@ export * from "./core/vault.js";
 export * from "./adapters/types.js";
 export * from "./adapters/skill-templates.js";
 export * from "./adapters/dsh.js";
+export * from "./adapters/dsh-api.js";
+export { name, inject, apply } from "./adapters/dsh-plugin.js";
 export * from "./adapters/index.js";
