@@ -169,6 +169,85 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     expect(hits[0]?.relPosixPath).toBe("50_Daily/2026-12-04.md");
   });
 
+  it("uses plain section headings, refreshes old templates on demand, and still merges legacy-heading daily logs", async () => {
+    const root = makeTempDir("oak-restyle-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+    const { config } = writeConfigFile(cfgFile, { vault: { path: vaultDir } });
+    const guard = new VaultSecurityGuard(config);
+    scaffoldVaultDirectories(config, guard);
+    const backend = new FilesystemBackend(guard);
+
+    const devTplPath = path.join(vaultDir, config.vault.dirs.templates, "dev-knowledge-card.md");
+    fs.writeFileSync(devTplPath, "## 旧版模板\n", "utf8");
+
+    // Default scaffold must not clobber a user's edited template
+    scaffoldVaultDirectories(config, guard);
+    expect(fs.readFileSync(devTplPath, "utf8")).toBe("## 旧版模板\n");
+
+    // Explicit refresh rewrites only template files
+    const agentsPath = path.join(vaultDir, "AGENTS.md");
+    fs.writeFileSync(agentsPath, "# 我的自定义 AGENTS\n", "utf8");
+    const refreshed = scaffoldVaultDirectories(config, guard, { refreshTemplates: true });
+    const refreshedDev = fs.readFileSync(devTplPath, "utf8");
+    expect(refreshedDev).toContain("## 1. 什么时候会用到");
+    expect(refreshedDev).toContain("## 2. 解法");
+    expect(refreshedDev).not.toContain("大白话");
+    expect(refreshed.writtenFiles).not.toContain("AGENTS.md");
+    expect(fs.readFileSync(agentsPath, "utf8")).toBe("# 我的自定义 AGENTS\n");
+
+    // Legacy-heading daily log is still recognised and merged
+    const dailyAbs = path.join(vaultDir, config.vault.dirs.dailyLogs, "2026-12-01.md");
+    fs.writeFileSync(
+      dailyAbs,
+      [
+        "---",
+        'date: "2026-12-01"',
+        "type: daily-log",
+        "---",
+        "",
+        "# 2026-12-01 工作日记",
+        "",
+        "## 1. 今日待办与遗留接力（早上打开直接增删调整）",
+        "",
+        "- [ ] 催老王确认阈值",
+        "",
+        "## 2. 今日实打实推进（结果与量化事实）",
+        "",
+        "- 旧推进项",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    await appendDailyLog(config, guard, backend, {
+      date: "2026-12-01",
+      progress: ["新推进项"],
+      doneMatches: ["老王"],
+    });
+    const merged = fs.readFileSync(dailyAbs, "utf8");
+    expect(merged).toContain("## 1. 今日待办");
+    expect(merged).toContain("## 2. 今日进展");
+    expect(merged).toContain("旧推进项");
+    expect(merged).toContain("新推进项");
+    expect(merged).toContain("- [x] 催老王确认阈值");
+
+    // Generated cards use the new headings
+    const card = await saveStructuredCard(config, guard, backend, {
+      domain: "dev",
+      kind: "troubleshooting",
+      title: "测试卡片",
+      tldr: "示例结论",
+      scenario: "场景描述",
+      solution: "解法描述",
+      rationale: "原因描述",
+      boundaries: "边界描述",
+    });
+    const cardText = fs.readFileSync(card.absPath, "utf8");
+    expect(cardText).toContain("## 3. 为什么会这样");
+    expect(cardText).toContain("## 4. 边界与注意");
+    expect(cardText).toContain("> [!abstract] 一句话结论");
+  });
+
   it("supports Obsidian Local REST API backend when online", async () => {
     const store = new Map<string, string>();
     const server = http.createServer((req, res) => {

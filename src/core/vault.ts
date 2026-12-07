@@ -163,7 +163,7 @@ const VAULT_AGENTS_MD = `# Vault 架构与 AI 协作宪章 (AGENTS.md)
 - **终态直述原则（禁带试错历史包袱与防御性描述）**：
   - 撰写技术卡片、SOP 或项目方案文档时，**只直接陈述最终敲定落地的方案本身**。当天讨论中途被否决的初版想法、临时写错又当场修掉的细节，严禁写进文档，更不要把“一开始没想周全、中途换了个方法”包装成“相比之前方案一改进/升级为方案二”。
   - 若被弃方案确实具有普适避坑价值，最多保留客观静态的「方案选型对比」，绝不写时间线流水账或免责式补丁说明（如“注意这里已不再采用…”、“为防止再次出现此前的…”）。
-  - 当日试错与方案转向如值得留痕，仅在 \`50_Daily/\` 工作日记的「今日踩坑与方案转向」板块用一句话简记取舍结果。
+  - 当日试错与方案转向如值得留痕，仅在 \`50_Daily/\` 工作日记的「踩坑与转向」板块用一句话简记取舍结果。
 `;
 
 const DEV_TEMPLATE_MD = `---
@@ -174,37 +174,37 @@ stack:
   - 待填技术栈
 tags:
   - dev-note
-tldr: 一句话人话结论（不超过 45 字，供 WorkOS.base 表格直接预览）
+tldr: 一句话结论（45 字以内，会显示在 WorkOS.base 表格里）
 ai_assisted: false
 ---
 
 # {{title}}
 
-> [!abstract] 一句话人话结论
-> 遇到 **【具体场景或报错】** 时，别 **【踩坑做法】**，直接 **【正确做法】**；因为 **【一句大白话本质原因】**。
+> [!abstract] 一句话结论
+> 什么场景下，该怎么做，原因是什么。
 
-## 1. 什么时候会用到 / 撞见它？
+## 1. 什么时候会用到
 
-- **触发场景**：
-- **典型症状 / 报错**：
+- **场景**：
+- **症状 / 报错**：
 
-## 2. 直接抄的解法（最小可用代码）
+## 2. 解法
 
 \`\`\`python
-# [反例 - 踩坑写法]
+# 不推荐
 
-# [正例 - 推荐写法]
+# 推荐
 \`\`\`
 
-## 3. 为什么会这样？（大白话底层逻辑）
+## 3. 为什么会这样
 
-1. **直觉误区**：
-2. **底层真相**：
+1. **常见误解**：
+2. **实际原因**：
 
-## 4. 边界与踩坑红线
+## 4. 边界与注意
 
 - **适用前提**：
-- **什么时候别这么干**：
+- **不适用的情况**：
 
 ## 5. 关联卡片
 
@@ -217,33 +217,36 @@ domain: work
 kind: sop
 tags:
   - work-sop
-tldr: 一句话实战口诀（不超过 45 字，供 WorkOS.base 表格预览）
+tldr: 一句话口诀（45 字以内，会显示在 WorkOS.base 表格里）
 ai_assisted: false
 ---
 
 # {{title}}
 
-> [!abstract] 一句话实战口诀
-> 碰到 **【什么具体工作局面】** 时，千万别 **【本能踩坑做法】**，直接 **【最管用的核心动作】**。
+> [!abstract] 一句话口诀
+> 遇到什么局面，该怎么做，别怎么做。
 
-## 1. 适用局面（什么时候掏出这招？）
+## 1. 适用场景
 
-- **典型场景**：
-- **危险信号**：
+- **场景**：
+- **出现这些信号时用**：
 
-## 2. 实操打法（照着抄的步骤 / 现成话术清单）
+## 2. 具体做法
 
-1. **第一步**：
-2. **第二步**：
-3. **现成话术 / 检查清单**：
-   > 「……」
+1. 
+2. 
+3. 
 
-## 3. 为什么这招管用？（点破本质）
+可直接使用的话术 / 检查清单：
 
-- **以前为什么翻车**：
-- **这招解决了什么**：
+> 
 
-## 4. 翻车红线（什么时候别硬套？）
+## 3. 为什么管用
+
+- **原来的问题**：
+- **这样做解决了什么**：
+
+## 4. 不适用的情况
 
 - 
 
@@ -263,19 +266,19 @@ tags:
 
 # {{date:YYYY-MM-DD}} 工作日记
 
-## 1. 今日待办与遗留接力（早上打开直接增删调整）
+## 1. 今日待办
 
 - [ ] 
 
-## 2. 今日实打实推进（结果与量化事实）
+## 2. 今日进展
 
 - 
 
-## 3. 今日踩坑与方案转向（过程留痕）
+## 3. 踩坑与转向
 
 - 
 
-## 4. 关键拍板与随手备忘（防扯皮留痕）
+## 4. 决策与备忘
 
 - 
 `;
@@ -433,7 +436,7 @@ export function configureObsidianVaultSettings(
 export function scaffoldVaultDirectories(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
-  options?: { force?: boolean; configureObsidian?: boolean }
+  options?: { force?: boolean; configureObsidian?: boolean; refreshTemplates?: boolean }
 ): ScaffoldVaultResult {
   fs.mkdirSync(guard.vaultRoot, { recursive: true });
   const createdDirs: string[] = [];
@@ -459,7 +462,9 @@ export function scaffoldVaultDirectories(
   for (const item of seedFiles) {
     const absTarget = path.resolve(guard.vaultRoot, item.relPath);
     fs.mkdirSync(path.dirname(absTarget), { recursive: true });
-    if (options?.force || !fs.existsSync(absTarget)) {
+    const isTemplateFile = item.relPath.startsWith(`${config.vault.dirs.templates}/`);
+    const shouldOverwrite = options?.force || (options?.refreshTemplates === true && isTemplateFile);
+    if (shouldOverwrite || !fs.existsSync(absTarget)) {
       fs.writeFileSync(absTarget, item.content, "utf8");
       writtenFiles.push(item.relPath.replace(/\\/g, "/"));
     }

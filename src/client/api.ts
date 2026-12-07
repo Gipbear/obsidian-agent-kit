@@ -64,9 +64,13 @@ export const oakClientApi = {
     });
   },
 
-  alignObsidian(force = false): Promise<{ ok: boolean; snapshot: OakPanelSnapshot }> {
+  alignObsidian(
+    force = false,
+    refreshTemplates = false
+  ): Promise<{ ok: boolean; snapshot: OakPanelSnapshot }> {
     return callOakAction<{ ok: boolean; snapshot: OakPanelSnapshot }>("alignObsidian", {
       force,
+      refreshTemplates,
     });
   },
 

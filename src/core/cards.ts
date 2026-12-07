@@ -133,25 +133,14 @@ export function renderStructuredCardMarkdown(
     ai_assisted: true,
   };
 
-  const calloutLabel = input.domain === "dev" ? "一句话人话结论" : "一句话实战口诀";
+  const calloutLabel = input.domain === "dev" ? "一句话结论" : "一句话口诀";
   const topCallout = input.oneLineRule?.trim() || input.tldr.trim();
 
   const s1Title =
-    input.domain === "dev"
-      ? "## 1. 什么时候会用到 / 撞见它？"
-      : "## 1. 适用局面（什么时候掏出这招？）";
-  const s2Title =
-    input.domain === "dev"
-      ? "## 2. 直接抄的解法（最小可用代码）"
-      : "## 2. 实操打法（照着抄的步骤 / 现成话术清单）";
-  const s3Title =
-    input.domain === "dev"
-      ? "## 3. 为什么会这样？（大白话底层逻辑）"
-      : "## 3. 为什么这招管用？（点破本质）";
-  const s4Title =
-    input.domain === "dev"
-      ? "## 4. 边界与踩坑红线"
-      : "## 4. 翻车红线（什么时候别硬套？）";
+    input.domain === "dev" ? "## 1. 什么时候会用到" : "## 1. 适用场景";
+  const s2Title = input.domain === "dev" ? "## 2. 解法" : "## 2. 具体做法";
+  const s3Title = input.domain === "dev" ? "## 3. 为什么会这样" : "## 3. 为什么管用";
+  const s4Title = input.domain === "dev" ? "## 4. 边界与注意" : "## 4. 不适用的情况";
 
   const linksBlock =
     mergedLinks.size > 0
@@ -265,7 +254,7 @@ export async function saveValidatedRawCard(
   };
   normalizedFrontmatter.domain = input.domain;
   if (typeof normalizedFrontmatter.tldr !== "string" || !normalizedFrontmatter.tldr.trim()) {
-    throw new Error("知识卡片 Frontmatter 缺少必填的 `tldr`（一句话人话结论）字段");
+    throw new Error("知识卡片 Frontmatter 缺少必填的 `tldr`（一句话结论）字段");
   }
 
   const autoLinks = config.notes.autoLinkExistingNotes

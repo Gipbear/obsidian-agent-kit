@@ -94,6 +94,7 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
       local: { type: "boolean", default: false },
       "dsh-home": { type: "string" },
       force: { type: "boolean", default: false },
+      "refresh-templates": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
@@ -108,7 +109,10 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   if (!values.force && !values.vault && fs.existsSync(targetConfigPath)) {
     const loaded = loadOrBootstrapConfig(targetConfigPath);
     const guard = new VaultSecurityGuard(loaded.config);
-    const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force: false });
+    const scaffolded = scaffoldVaultDirectories(loaded.config, guard, {
+      force: false,
+      refreshTemplates: values["refresh-templates"],
+    });
     if (values.json) {
       process.stdout.write(
         `${JSON.stringify({ reusedExistingConfig: true, configPath: loaded.configPath, vaultPath: loaded.resolvedVaultPath, ...scaffolded }, null, 2)}\n`
@@ -145,7 +149,10 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
   if (!values.force && fs.existsSync(targetConfigPath)) {
     const loaded = loadOrBootstrapConfig(targetConfigPath);
     const guard = new VaultSecurityGuard(loaded.config);
-    const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force: false });
+    const scaffolded = scaffoldVaultDirectories(loaded.config, guard, {
+      force: false,
+      refreshTemplates: values["refresh-templates"],
+    });
     if (values.json) {
       process.stdout.write(
         `${JSON.stringify({ reusedExistingConfig: true, configPath: loaded.configPath, vaultPath: loaded.resolvedVaultPath, ...scaffolded }, null, 2)}\n`

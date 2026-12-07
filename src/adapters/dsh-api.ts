@@ -493,7 +493,8 @@ export async function dispatchOakPanelAction(
         const loaded = loadOrBootstrapConfig(configPath);
         const guard = new VaultSecurityGuard(loaded.config);
         const force = Boolean(payload.force);
-        const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force });
+        const refreshTemplates = Boolean(payload.refreshTemplates);
+        const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force, refreshTemplates });
         const snapshot = await buildOakPanelSnapshot(ctx, { configPath: loaded.configPath, date });
         return { status: 200, body: { ok: true, scaffolded, snapshot } };
       }

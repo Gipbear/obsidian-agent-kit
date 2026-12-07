@@ -4,10 +4,10 @@ import type { VaultSecurityGuard } from "../security/guard.js";
 import { formatLocalDate, parseMarkdownNote, serializeMarkdownNote } from "./markdown.js";
 
 const DAILY_SECTIONS = {
-  todos: "## 1. 今日待办与遗留接力（早上打开直接增删调整）",
-  progress: "## 2. 今日实打实推进（结果与量化事实）",
-  insights: "## 3. 今日踩坑与方案转向（过程留痕）",
-  memos: "## 4. 关键拍板与随手备忘（防扯皮留痕）",
+  todos: "## 1. 今日待办",
+  progress: "## 2. 今日进展",
+  insights: "## 3. 踩坑与转向",
+  memos: "## 4. 决策与备忘",
 } as const;
 
 type DailySectionKey = keyof typeof DAILY_SECTIONS;
@@ -61,6 +61,7 @@ const DAILY_PLACEHOLDERS = new Set([
   "- 暂无踩坑或拆卡苗头",
   "- 暂无踩坑或方案转向记录",
   "- 暂无会议拍板备忘",
+  "- 暂无决策或备忘",
 ]);
 
 interface ParsedDailyBody {
@@ -70,9 +71,9 @@ interface ParsedDailyBody {
 
 function classifyHeading(headingLine: string): DailySectionKey | null {
   if (/待办|接力/.test(headingLine)) return "todos";
-  if (/推进|完成/.test(headingLine)) return "progress";
+  if (/推进|进展|完成/.test(headingLine)) return "progress";
   if (/踩坑|苗头|转向/.test(headingLine)) return "insights";
-  if (/拍板|备忘/.test(headingLine)) return "memos";
+  if (/拍板|决策|备忘/.test(headingLine)) return "memos";
   return null;
 }
 

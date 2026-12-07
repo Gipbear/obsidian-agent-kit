@@ -83,7 +83,7 @@ node ./bin/oak.js doctor
 
 | 命令 | 作用说明 |
 | :--- | :--- |
-| `oak init --vault <path>` | 初始化全局或项目级 `config.yaml`，创建知识库目录与 `WorkOS.base` |
+| `oak init --vault <path>` | 初始化全局或项目级 `config.yaml`，创建知识库目录与 `WorkOS.base`；已有知识库加 `--refresh-templates` 可把 3 个模板文件刷新为最新版 |
 | `oak doctor [--json]` | 检查配置文件、Obsidian 连接通道（REST / CLI / 文件系统）、安全边界与 Agent 同步状态 |
 | `oak sync --agent dsh` | 将配置与确定性操作命令编译同步至 `~/.dsh/skills/*` 与 `~/.dsh/AGENTS.md` |
 | `oak adapters` | 查看当前已支持（`dsh`）与二期预留（`opencode`、`cursor`）的适配器状态 |

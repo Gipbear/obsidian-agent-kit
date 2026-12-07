@@ -92,7 +92,7 @@ export class DshAdapter implements AgentAdapter {
         "  6. 通用笔记增删改查（浏览目录、按路径精读、新建/局部编辑/重命名移动可写区笔记、归档或物理删除） -> 优先调用 `oak_note_list`、`oak_note_read`、`oak_note_write`、`oak_note_update`、`oak_note_move`、`oak_note_delete`（或 `oak note <list|read|write|update|move|delete>`）；删除默认软删除归档至 `90_Archive/Deleted/`，仅在用户明确要求彻底删除时传 `permanent: true`。",
         "- **全局文档与笔记文风铁律（终态直述，禁带过程包袱与防御性描述）**：",
         "  - 写任何方案文档、技术卡片或总结时，**只直接描述最终敲定落地的方案本身**。如果同一天讨论中途推翻了方案一改用方案二，或当场修掉了初版问题，严禁把未想好的初版细节写进定稿，禁止反复渲染“相比之前方案改进/优化”、“注意这里已不再采用…”、“为避免再次出现刚才的…”等防御性补丁话术。",
-        "  - 若确需体现取舍，在正式方案中最多保留静态客观的「方案对比」模块直陈优劣边界；当天讨论中的转向过程仅在 `50_Daily` 工作日记的「今日踩坑与方案转向」简记一句即可。",
+        "  - 若确需体现取舍，在正式方案中最多保留静态客观的「方案对比」模块直陈优劣边界；当天讨论中的转向过程仅在 `50_Daily` 工作日记的「踩坑与转向」简记一句即可。",
       ].join("\n");
 
       const updated = upsertManagedAgentsBlock(existing, managedBody);

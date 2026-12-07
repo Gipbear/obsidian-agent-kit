@@ -1,6 +1,6 @@
 {
   "name": "obsidian-agent-kit",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Configuration-driven Obsidian toolkit, visual WorkOS console, deterministic note engine, and multi-agent skill compiler (DSH first, extensible to OpenCode & Cursor)",
   "type": "module",
   "bin": {

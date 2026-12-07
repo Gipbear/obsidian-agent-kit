@@ -418,6 +418,27 @@ export function ObsidianPanel({
     }
   };
 
+  const handleRefreshTemplates = async () => {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.confirm === "function" &&
+      !window.confirm("将用最新版本覆盖模板目录里的 3 个模板文件（技术卡、工作 SOP 卡、工作日记），你对它们的手动修改会丢失。继续？")
+    ) {
+      return;
+    }
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.alignObsidian(false, true);
+      applyIncomingSnapshot(res.snapshot);
+      setBanner({ kind: "ok", text: "已刷新 3 个模板文件到最新版本" });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveFullConfig = async () => {
     if (!cfgDraft) return;
     setBusy(true);
@@ -705,7 +726,7 @@ export function ObsidianPanel({
               {snapshot.daily.progress.length > 0 ? (
                 <div style={{ borderTop: "0.5px solid var(--oak-border)", paddingTop: 8 }}>
                   <div className="oak-ui-label" style={{ marginBottom: 4 }}>
-                    今日已记录实打实推进 ({snapshot.daily.progress.length})
+                    今日已记录进展 ({snapshot.daily.progress.length})
                   </div>
                   {snapshot.daily.progress.map((p, idx) => (
                     <div key={idx} style={{ fontSize: 12, padding: "2px 0" }}>
@@ -880,14 +901,24 @@ export function ObsidianPanel({
             <div className="oak-ui-card">
               <div className="oak-ui-card-head">
                 <div className="oak-ui-card-title">1. 目标 Obsidian 知识库 (Vault) 绑定</div>
-                <button
-                  type="button"
-                  className="oak-ui-btn oak-ui-btn-sm"
-                  disabled={busy}
-                  onClick={() => void handleAlignObsidian()}
-                >
-                  一键补齐目录并对齐 .obsidian
-                </button>
+                <div className="oak-ui-row">
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleRefreshTemplates()}
+                  >
+                    刷新模板
+                  </button>
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleAlignObsidian()}
+                  >
+                    一键补齐目录并对齐 .obsidian
+                  </button>
+                </div>
               </div>
 
               {snapshot.discoveredVaults.length > 0 ? (
