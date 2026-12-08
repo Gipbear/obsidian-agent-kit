@@ -1416,6 +1416,23 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
         mode: "all",
       });
       expect(deletedTaskIds).toContain("sched-1");
+
+      // 5. Discarding an unnecessary note moves it to 90_Archive/Deleted and optionally dispatches boundary rule extraction
+      const discardRes = await dispatchOakPanelAction(mockCtx, "noteArchiveDiscard", {
+        configPath: cfgFile,
+        relPosixPath: card.relPosixPath,
+        reason: "一次性排查太琐碎，不值得单独建卡",
+        extractRule: true,
+      });
+      expect(discardRes.status).toBe(200);
+      const discardBody = discardRes.body as any;
+      expect(discardBody.archivedRelPosixPath).toContain("90_Archive/Deleted/");
+      expect(discardBody.dispatched?.scheduled).toBe(true);
+      expect(
+        discardBody.snapshot.collaboration.reviewableNotes.some(
+          (n: any) => n.relPosixPath === card.relPosixPath
+        )
+      ).toBe(false);
     } finally {
       if (prevOakCfg === undefined) delete process.env.OAK_CONFIG;
       else process.env.OAK_CONFIG = prevOakCfg;

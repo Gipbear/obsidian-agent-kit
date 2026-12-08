@@ -166,6 +166,20 @@ export const oakClientApi = {
     return callOakAction("noteMarkReviewed", params);
   },
 
+  archiveDiscardNote(params: {
+    relPosixPath: string;
+    reason?: string;
+    extractRule?: boolean;
+  }): Promise<{
+    ok: boolean;
+    deletedRelPosixPath: string;
+    archivedRelPosixPath?: string;
+    snapshot: OakPanelSnapshot;
+    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+  }> {
+    return callOakAction("noteArchiveDiscard", params);
+  },
+
   searchNotes(params: {
     query: string;
     folder?: string;

@@ -29,7 +29,7 @@ import {
   type DailyNoteSnapshot,
 } from "../core/daily.js";
 import { formatLocalDate, parseMarkdownNote, serializeMarkdownNote } from "../core/markdown.js";
-import { listVaultNotes } from "../core/notes.js";
+import { deleteVaultNote, listVaultNotes } from "../core/notes.js";
 import {
   addDocFeedback,
   addQuestion,
@@ -1065,6 +1065,87 @@ export async function dispatchOakPanelAction(
             reviewed: markReviewed,
             promotedToVerified,
             snapshot,
+          },
+        };
+      }
+
+      case "noteArchiveDiscard": {
+        const relPosixPath = typeof payload.relPosixPath === "string" ? payload.relPosixPath.trim() : "";
+        if (!relPosixPath) {
+          return { status: 400, body: { error: "relPosixPath 不能为空" } };
+        }
+        const reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
+        const extractRule = Boolean(payload.extractRule) && reason.length > 0;
+
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const resolved = guard.assertCanWrite(relPosixPath);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        if (!(await backend.exists(resolved.relPosixPath))) {
+          return { status: 404, body: { error: `笔记不存在: ${resolved.relPosixPath}` } };
+        }
+
+        let title = path.posix.basename(resolved.relPosixPath, ".md");
+        let excerpt = "";
+        try {
+          const raw = await backend.readNote(resolved.relPosixPath);
+          const parsed = parseMarkdownNote(raw);
+          const h1 = parsed.body.match(/^#\s+(.+)$/m)?.[1]?.trim();
+          title =
+            (typeof parsed.frontmatter.title === "string" && parsed.frontmatter.title.trim()) ||
+            h1 ||
+            title;
+          excerpt = parsed.body.replace(/\s+/g, " ").trim().slice(0, 260);
+        } catch {
+          // ignore
+        }
+
+        const deleted = await deleteVaultNote(loaded.config, guard, backend, {
+          path: resolved.relPosixPath,
+          permanent: false,
+        });
+
+        // Clean up review state entry
+        const reviewState = readVaultReviewState(loaded.resolvedVaultPath);
+        if (resolved.relPosixPath in reviewState) {
+          delete reviewState[resolved.relPosixPath];
+          writeVaultReviewState(loaded.resolvedVaultPath, reviewState);
+        }
+
+        // Mark any pending feedback on this discarded note as applied so it doesn't dangle
+        const pendingFbs = await listDocFeedback(loaded.config, guard, backend, {
+          status: "pending",
+          targetPath: resolved.relPosixPath,
+        });
+        for (const fb of pendingFbs) {
+          await updateDocFeedback(loaded.config, guard, backend, {
+            id: fb.id,
+            status: "applied",
+            resolution: `目标文档已判定没必要并移入归档（${deleted.archivedToRelPosixPath ?? "90_Archive/Deleted"}）`,
+          });
+        }
+
+        let dispatched:
+          | { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }
+          | undefined;
+        if (extractRule) {
+          const prompt = `${OAK_DISPATCH_MARKER} 用户在审阅知识库时判定文档《${title}》（原路径：\`${resolved.relPosixPath}\`，内容摘要：「${excerpt}」）**没有必要沉淀**并已移入归档，原因：「${reason}」。请先调用 oak_conventions（action="list"）查看已有规范避免重复，再基于用户给出的原因抽象提炼一条**脱离单篇具体文件名的通用建档过滤边界规则**（明确以后哪些类型的琐碎/重复/低价值内容不要单独建文档或卡片），调用 oak_conventions（action="add", category="ban" 或 "content", rule=..., source="discard:${resolved.relPosixPath}", reason="提炼自归档放弃文档《${title}》：${reason}"）存入「候选规范」供用户确认启用。`;
+          dispatched = await dispatchOneShotAgentTask(
+            ctx,
+            `提炼不建档边界规范：${title}`,
+            prompt
+          );
+        }
+
+        const snapshot = await buildOakPanelSnapshot(ctx, { configPath: loaded.configPath, date });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            deletedRelPosixPath: deleted.deletedRelPosixPath,
+            archivedRelPosixPath: deleted.archivedToRelPosixPath,
+            snapshot,
+            ...(dispatched ? { dispatched } : {}),
           },
         };
       }

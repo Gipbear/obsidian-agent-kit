@@ -258,6 +258,9 @@ export function ObsidianPanel({
   const [noteLoading, setNoteLoading] = useState<boolean>(false);
   const [editingNoteRaw, setEditingNoteRaw] = useState<boolean>(false);
   const [noteRawDraft, setNoteRawDraft] = useState<string>("");
+  const [showDiscardBox, setShowDiscardBox] = useState<boolean>(false);
+  const [discardReason, setDiscardReason] = useState<string>("");
+  const [discardExtractRule, setDiscardExtractRule] = useState<boolean>(true);
 
   const [fbScope, setFbScope] = useState<FeedbackScope>("general");
   const [fbComment, setFbComment] = useState<string>("");
@@ -601,6 +604,8 @@ export function ObsidianPanel({
       });
       setNoteRawDraft(res.content);
       setEditingNoteRaw(false);
+      setShowDiscardBox(false);
+      setDiscardReason("");
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -1183,6 +1188,58 @@ export function ObsidianPanel({
         setBanner({
           kind: "ok",
           text: `已将《${curTitle}》放回待审状态`,
+        });
+      }
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleArchiveDiscardNote = async () => {
+    if (!notePreview) return;
+    const targetPath = notePreview.relPosixPath;
+    const targetTitle = notePreview.title || targetPath;
+    const curIdx = filteredReviewNotes.findIndex((n) => n.relPosixPath === targetPath);
+    const nextCandidate =
+      curIdx >= 0
+        ? (filteredReviewNotes[curIdx + 1] ?? filteredReviewNotes[curIdx - 1] ?? null)
+        : null;
+    const cleanReason = discardReason.trim();
+    const shouldExtract = Boolean(discardExtractRule && cleanReason);
+
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.archiveDiscardNote({
+        relPosixPath: targetPath,
+        reason: cleanReason || undefined,
+        extractRule: shouldExtract,
+      });
+      applyIncomingSnapshot(res.snapshot);
+      setShowDiscardBox(false);
+      setDiscardReason("");
+
+      const ruleSuffix = shouldExtract
+        ? res.dispatched?.scheduled
+          ? "，并已让 DSH 提炼「不建档边界」候选规范（稍后刷新审核）"
+          : "（归档成功，候选规范提炼未触发）"
+        : "";
+
+      if (nextCandidate && nextCandidate.relPosixPath !== targetPath) {
+        setSelectedNotePath(nextCandidate.relPosixPath);
+        void loadReviewNote(nextCandidate.relPosixPath);
+        setBanner({
+          kind: "ok",
+          text: `已将《${targetTitle}》移入归档 (${res.archivedRelPosixPath || "90_Archive/Deleted"})${ruleSuffix}，已自动跳至下一篇`,
+        });
+      } else {
+        setSelectedNotePath("");
+        setNotePreview(null);
+        setBanner({
+          kind: "ok",
+          text: `已将《${targetTitle}》移入归档 (${res.archivedRelPosixPath || "90_Archive/Deleted"})${ruleSuffix}`,
         });
       }
     } catch (err) {
@@ -2171,15 +2228,26 @@ export function ObsidianPanel({
                             </>
                           )}
                           {notePreview.writable ? (
-                            <button
-                              type="button"
-                              className="oak-ui-btn oak-ui-btn-sm"
-                              disabled={busy}
-                              onClick={() => setEditingNoteRaw((v) => !v)}
-                              title="在面板内直接编辑 Markdown 原文，适合顺手改几个错别字或微调一句话"
-                            >
-                              {editingNoteRaw ? "取消手改" : "直接微调原文"}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="oak-ui-btn oak-ui-btn-sm"
+                                disabled={busy}
+                                onClick={() => setShowDiscardBox((v) => !v)}
+                                title="觉得这篇没必要沉淀：移入 90_Archive/Deleted/ 归档（可找回），可选让 DSH 总结不建档边界"
+                              >
+                                {showDiscardBox ? "取消归档" : "没必要·归档"}
+                              </button>
+                              <button
+                                type="button"
+                                className="oak-ui-btn oak-ui-btn-sm"
+                                disabled={busy}
+                                onClick={() => setEditingNoteRaw((v) => !v)}
+                                title="在面板内直接编辑 Markdown 原文，适合顺手改几个错别字或微调一句话"
+                              >
+                                {editingNoteRaw ? "取消手改" : "直接微调原文"}
+                              </button>
+                            </>
                           ) : null}
                           <button
                             type="button"
@@ -2194,6 +2262,77 @@ export function ObsidianPanel({
                           </a>
                         </div>
                       </div>
+
+                      {/* Optional Discard & Archive Confirmation Strip */}
+                      {showDiscardBox && notePreview.writable ? (
+                        <div className="oak-ui-q-card oak-ui-candidate-card">
+                          <div className="oak-ui-card-head">
+                            <span className="oak-ui-label">
+                              确认将《{notePreview.title}》移入 90_Archive/Deleted/（可随时在归档目录找回）
+                            </span>
+                          </div>
+                          <div className="oak-ui-pill-bar">
+                            {[
+                              "一次性排查太琐碎，不值得单独建卡",
+                              "基础常识或查官方文档即可，不用沉淀",
+                              "与已有知识文档重复，无需保留",
+                            ].map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                className={`oak-ui-pill ${discardReason === preset ? "oak-ui-pill-active" : ""}`}
+                                onClick={() => setDiscardReason(preset)}
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                          </div>
+                          <input
+                            type="text"
+                            className="oak-ui-input"
+                            placeholder="可选：一句话说明为什么没必要（填了可让 DSH 提炼成「不建档边界」候选规范，留空则直接归档）"
+                            value={discardReason}
+                            disabled={busy}
+                            onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                              setDiscardReason(e.target.value)
+                            }
+                          />
+                          {discardReason.trim() ? (
+                            <label className="oak-ui-row" style={{ cursor: "pointer", fontSize: 12 }}>
+                              <input
+                                type="checkbox"
+                                className="oak-ui-todo-check"
+                                style={{ marginTop: 0 }}
+                                checked={discardExtractRule}
+                                onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                                  setDiscardExtractRule(Boolean(e.target.checked))
+                                }
+                              />
+                              <span>
+                                同时让 DSH 抽象提炼一条「以后别再建这类文档」的候选规范，供我确认后长期生效
+                              </span>
+                            </label>
+                          ) : null}
+                          <div className="oak-ui-row">
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => void handleArchiveDiscardNote()}
+                            >
+                              确认移入归档并跳下一篇
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => setShowDiscardBox(false)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
 
                       {/* Note Body or Raw Editor */}
                       {editingNoteRaw ? (
