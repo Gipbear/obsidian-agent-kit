@@ -145,11 +145,25 @@ export const oakClientApi = {
     title: string;
     status?: string;
     domain?: string;
+    reviewed: boolean;
     content: string;
     writable: boolean;
     obsidianUri: string;
   }> {
     return callOakAction("noteRead", { relPosixPath });
+  },
+
+  markNoteReviewed(params: {
+    relPosixPath: string;
+    reviewed?: boolean;
+  }): Promise<{
+    ok: boolean;
+    relPosixPath: string;
+    reviewed: boolean;
+    promotedToVerified: boolean;
+    snapshot: OakPanelSnapshot;
+  }> {
+    return callOakAction("noteMarkReviewed", params);
   },
 
   searchNotes(params: {

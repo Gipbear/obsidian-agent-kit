@@ -13,7 +13,7 @@ import { oakClientApi } from "./api.js";
 
 export type OakSurfaceMode = "page" | "sidebar" | "embedded";
 export type OakTabKey = "today" | "review" | "nightly" | "config";
-type NavSmartFilter = "recent48h" | "drafts" | "pending_fb" | "all";
+type NavSmartFilter = "to_review" | "drafts" | "pending_fb" | "all";
 
 function formatShortNoteTime(mtimeMs: number): string {
   if (!mtimeMs) return "";
@@ -235,7 +235,7 @@ export function ObsidianPanel({
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
 
   // Review & Writing Spec tab state (Master-Detail + Full-Text Search)
-  const [navSmartFilter, setNavSmartFilter] = useState<NavSmartFilter>("recent48h");
+  const [navSmartFilter, setNavSmartFilter] = useState<NavSmartFilter>("to_review");
   const [navSmartInitialized, setNavSmartInitialized] = useState<boolean>(false);
   const [navFolderFilter, setNavFolderFilter] = useState<string>("");
   const [noteSearchQuery, setNoteSearchQuery] = useState<string>("");
@@ -250,6 +250,7 @@ export function ObsidianPanel({
     title: string;
     status?: string;
     domain?: string;
+    reviewed: boolean;
     content: string;
     writable: boolean;
     obsidianUri: string;
@@ -286,15 +287,22 @@ export function ObsidianPanel({
 
       if (!navSmartInitialized) {
         const cutoff48h = Date.now() - 48 * 3600 * 1000;
-        const hasRecent = snap.collaboration.reviewableNotes.some((n) => n.mtimeMs >= cutoff48h);
-        setNavSmartFilter(hasRecent ? "recent48h" : "all");
+        const draftsPrefix = snap.config.vault.dirs.devNotes.split("/")[0] || "40_AI_Drafts";
+        const toReviewNotes = snap.collaboration.reviewableNotes.filter(
+          (n) => !n.reviewed && (n.mtimeMs >= cutoff48h || n.status === "draft" || n.folder === draftsPrefix)
+        );
+        setNavSmartFilter(toReviewNotes.length > 0 ? "to_review" : "all");
         setNavSmartInitialized(true);
+        setSelectedNotePath((prev) => {
+          if (prev) return prev;
+          return toReviewNotes[0]?.relPosixPath ?? snap.collaboration.reviewableNotes[0]?.relPosixPath ?? "";
+        });
+      } else {
+        setSelectedNotePath((prev) => {
+          if (prev) return prev;
+          return snap.collaboration.reviewableNotes[0]?.relPosixPath ?? "";
+        });
       }
-
-      setSelectedNotePath((prev) => {
-        if (prev) return prev;
-        return snap.collaboration.reviewableNotes[0]?.relPosixPath ?? "";
-      });
     },
     [navSmartInitialized]
   );
@@ -586,6 +594,7 @@ export function ObsidianPanel({
         title: res.title,
         status: res.status,
         domain: res.domain,
+        reviewed: res.reviewed,
         content: res.content,
         writable: res.writable,
         obsidianUri: res.obsidianUri,
@@ -1053,17 +1062,19 @@ export function ObsidianPanel({
     const draftsPrefix = snapshot
       ? snapshot.config.vault.dirs.devNotes.split("/")[0] || "40_AI_Drafts"
       : "40_AI_Drafts";
-    let recent48h = 0;
+    let toReview = 0;
     let drafts = 0;
     let pendingFb = 0;
     for (const n of allNotes) {
-      if (n.mtimeMs >= cutoff48h) recent48h += 1;
-      if (n.status === "draft" || n.folder === draftsPrefix) drafts += 1;
-      if ((pendingFbByPath.get(n.relPosixPath) ?? 0) > 0) pendingFb += 1;
+      const hasFb = (pendingFbByPath.get(n.relPosixPath) ?? 0) > 0;
+      const isDraft = n.status === "draft" || (n.folder === draftsPrefix && n.status !== "verified");
+      if (!n.reviewed && (n.mtimeMs >= cutoff48h || isDraft || hasFb)) toReview += 1;
+      if (isDraft && !n.reviewed) drafts += 1;
+      if (hasFb) pendingFb += 1;
     }
     return {
       all: allNotes.length,
-      recent48h,
+      toReview,
       drafts,
       pendingFb,
     };
@@ -1095,14 +1106,18 @@ export function ObsidianPanel({
       ) {
         return false;
       }
+      const hasFb = (pendingFbByPath.get(n.relPosixPath) ?? 0) > 0;
+      const isDraft = n.status === "draft" || (n.folder === draftsPrefix && n.status !== "verified");
       // 搜索关键词激活时默认跨所有智能时间范围检索，除非切了待审草稿/待改批注
       if (!q) {
-        if (navSmartFilter === "recent48h" && n.mtimeMs < cutoff48h) return false;
+        if (navSmartFilter === "to_review" && (n.reviewed || (n.mtimeMs < cutoff48h && !isDraft && !hasFb))) {
+          return false;
+        }
       }
-      if (navSmartFilter === "drafts" && n.status !== "draft" && n.folder !== draftsPrefix) {
+      if (navSmartFilter === "drafts" && (!isDraft || n.reviewed)) {
         return false;
       }
-      if (navSmartFilter === "pending_fb" && (pendingFbByPath.get(n.relPosixPath) ?? 0) === 0) {
+      if (navSmartFilter === "pending_fb" && !hasFb) {
         return false;
       }
       return true;
@@ -1115,6 +1130,67 @@ export function ObsidianPanel({
     navSmartFilter,
     pendingFbByPath,
   ]);
+
+  const handleMarkNoteReviewed = async (relPosixPath: string, reviewed: boolean) => {
+    const curTitle = notePreview?.title || relPosixPath;
+    const curIdx = filteredReviewNotes.findIndex((n) => n.relPosixPath === relPosixPath);
+    const nextCandidate =
+      reviewed && curIdx >= 0
+        ? (filteredReviewNotes[curIdx + 1] ?? filteredReviewNotes[curIdx - 1] ?? null)
+        : null;
+
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.markNoteReviewed({ relPosixPath, reviewed });
+      applyIncomingSnapshot(res.snapshot);
+
+      if (reviewed) {
+        const promoSuffix = res.promotedToVerified ? "（草稿已同步转正 verified）" : "";
+        if (nextCandidate && nextCandidate.relPosixPath !== relPosixPath) {
+          setSelectedNotePath(nextCandidate.relPosixPath);
+          void loadReviewNote(nextCandidate.relPosixPath);
+          setBanner({
+            kind: "ok",
+            text: `已确认《${curTitle}》无需修改${promoSuffix}，已自动跳至下一篇`,
+          });
+        } else if (navSmartFilter === "to_review" || navSmartFilter === "drafts") {
+          setSelectedNotePath("");
+          setNotePreview(null);
+          setBanner({
+            kind: "ok",
+            text: `已确认《${curTitle}》无需修改${promoSuffix}，当前待审列表已全部清零！`,
+          });
+        } else {
+          setNotePreview((prev) =>
+            prev && prev.relPosixPath === relPosixPath
+              ? {
+                  ...prev,
+                  reviewed: true,
+                  ...(res.promotedToVerified ? { status: "verified" } : {}),
+                }
+              : prev
+          );
+          setBanner({
+            kind: "ok",
+            text: `已确认《${curTitle}》无需修改${promoSuffix}`,
+          });
+        }
+      } else {
+        setNotePreview((prev) =>
+          prev && prev.relPosixPath === relPosixPath ? { ...prev, reviewed: false } : prev
+        );
+        setBanner({
+          kind: "ok",
+          text: `已将《${curTitle}》放回待审状态`,
+        });
+      }
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const renderCandidateConventionsCard = (): ReactNode => {
     if (candidateConventions.length === 0) return null;
@@ -1834,7 +1910,7 @@ export function ObsidianPanel({
                   <div className="oak-ui-pill-bar">
                     {(
                       [
-                        { key: "recent48h", label: `近 48h (${navCounts.recent48h})` },
+                        { key: "to_review", label: `待审阅 (${navCounts.toReview})` },
                         { key: "drafts", label: `待审草稿 (${navCounts.drafts})` },
                         { key: "pending_fb", label: `待改批注 (${navCounts.pendingFb})` },
                         { key: "all", label: `全部 (${navCounts.all})` },
@@ -1941,8 +2017,8 @@ export function ObsidianPanel({
                   <div className="oak-ui-nav-list">
                     {filteredReviewNotes.length === 0 ? (
                       <div className="oak-ui-card-desc" style={{ padding: "8px 4px" }}>
-                        {navSmartFilter === "recent48h" && navCounts.all > 0
-                          ? "近 48 小时暂无更新文章，可点上方「全部」或左侧目录查看历史文章。"
+                        {navSmartFilter === "to_review" && navCounts.all > 0
+                          ? "当前待审文章已全部看完！可点上方「全部」或左侧目录随时翻看历史文章。"
                           : "当前筛选条件下没有匹配的文章。"}
                       </div>
                     ) : (
@@ -1987,7 +2063,9 @@ export function ObsidianPanel({
                                       {fbCnt} 待改
                                     </span>
                                   ) : null}
-                                  {n.status === "draft" ? (
+                                  {n.reviewed ? (
+                                    <span className="oak-ui-badge oak-ui-badge-ok">已审</span>
+                                  ) : n.status === "draft" ? (
                                     <span className="oak-ui-badge">draft</span>
                                   ) : null}
                                 </div>
@@ -2065,23 +2143,40 @@ export function ObsidianPanel({
                         </div>
 
                         <div className="oak-ui-row">
-                          {notePreview.status === "draft" ? (
+                          {!notePreview.reviewed ? (
                             <button
                               type="button"
                               className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
                               disabled={busy}
-                              onClick={() => void handlePromoteDraft(notePreview.relPosixPath)}
-                              title="审阅通过，一键移入 20_Permanent 永久卡片目录并标记为 verified"
+                              onClick={() =>
+                                void handleMarkNoteReviewed(notePreview.relPosixPath, true)
+                              }
+                              title="确认本文无需修改（草稿卡同步转正为 verified），移出待审列表并自动跳至下一篇"
                             >
-                              ✓ 草稿转正
+                              ✓ 确认无需修改
                             </button>
-                          ) : null}
+                          ) : (
+                            <>
+                              <span className="oak-ui-badge oak-ui-badge-ok">✓ 已确认无需修改</span>
+                              <button
+                                type="button"
+                                className="oak-ui-btn oak-ui-btn-sm"
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleMarkNoteReviewed(notePreview.relPosixPath, false)
+                                }
+                              >
+                                放回待审
+                              </button>
+                            </>
+                          )}
                           {notePreview.writable ? (
                             <button
                               type="button"
                               className="oak-ui-btn oak-ui-btn-sm"
                               disabled={busy}
                               onClick={() => setEditingNoteRaw((v) => !v)}
+                              title="在面板内直接编辑 Markdown 原文，适合顺手改几个错别字或微调一句话"
                             >
                               {editingNoteRaw ? "取消手改" : "直接微调原文"}
                             </button>

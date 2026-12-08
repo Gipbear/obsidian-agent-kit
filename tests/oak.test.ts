@@ -1296,14 +1296,40 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       expect((searchRes.body as any).notes[0].subFolder).toBe("40_AI_Drafts/Dev");
       expect((searchRes.body as any).notes[0].snippet).toContain("proxy_read_timeout");
 
-      // 3. User reads the card in the panel & submits revision feedback with promoteToSpec + runNow
+      // 3. User reads the card in the panel, confirms no edits needed (noteMarkReviewed promotes draft -> verified), then submits revision feedback
       const readRes = await dispatchOakPanelAction(mockCtx, "noteRead", {
         configPath: cfgFile,
         relPosixPath: card.relPosixPath,
       });
       expect(readRes.status).toBe(200);
       expect((readRes.body as any).status).toBe("draft");
+      expect((readRes.body as any).reviewed).toBe(false);
       expect((readRes.body as any).content).toContain("## 做法 / 要点");
+
+      const revRes = await dispatchOakPanelAction(mockCtx, "noteMarkReviewed", {
+        configPath: cfgFile,
+        relPosixPath: card.relPosixPath,
+        reviewed: true,
+      });
+      expect(revRes.status).toBe(200);
+      expect((revRes.body as any).promotedToVerified).toBe(true);
+      const revNoteItem = (revRes.body as any).snapshot.collaboration.reviewableNotes.find(
+        (n: any) => n.relPosixPath === card.relPosixPath
+      );
+      expect(revNoteItem?.reviewed).toBe(true);
+      expect(revNoteItem?.status).toBe("verified");
+
+      // Unmarking reviewed puts it back into pending review
+      const unrevRes = await dispatchOakPanelAction(mockCtx, "noteMarkReviewed", {
+        configPath: cfgFile,
+        relPosixPath: card.relPosixPath,
+        reviewed: false,
+      });
+      expect(unrevRes.status).toBe(200);
+      const unrevNoteItem = (unrevRes.body as any).snapshot.collaboration.reviewableNotes.find(
+        (n: any) => n.relPosixPath === card.relPosixPath
+      );
+      expect(unrevNoteItem?.reviewed).toBe(false);
 
       const fbRes = await dispatchOakPanelAction(mockCtx, "feedbackAdd", {
         configPath: cfgFile,

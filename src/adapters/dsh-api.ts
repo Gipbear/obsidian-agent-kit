@@ -80,6 +80,8 @@ export interface OakReviewableNoteItem {
   status?: string;
   tags?: string[];
   snippet?: string;
+  reviewed: boolean;
+  reviewedAtMs?: number;
   writable: boolean;
   mtimeMs: number;
   obsidianUri: string;
@@ -388,18 +390,58 @@ function readCachedNoteMeta(absPath: string, relPosixPath: string, mtimeMs: numb
   return entry;
 }
 
+const REVIEW_STATE_REL_PATH = path.join(".obsidian", "oak-review-state.json");
+
+function readVaultReviewState(vaultAbsPath: string): Record<string, number> {
+  const filePath = path.join(vaultAbsPath, REVIEW_STATE_REL_PATH);
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v)) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeVaultReviewState(vaultAbsPath: string, state: Record<string, number>): void {
+  const filePath = path.join(vaultAbsPath, REVIEW_STATE_REL_PATH);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+}
+
+function isNoteReviewedAtMtime(
+  reviewState: Record<string, number>,
+  relPosixPath: string,
+  mtimeMs: number
+): { reviewed: boolean; reviewedAtMs?: number } {
+  const reviewedAtMs = reviewState[relPosixPath];
+  if (typeof reviewedAtMs === "number" && reviewedAtMs >= mtimeMs - 500) {
+    return { reviewed: true, reviewedAtMs };
+  }
+  return { reviewed: false };
+}
+
 function buildReviewableNoteItem(
   vaultAbsPath: string,
   guard: VaultSecurityGuard,
   relPosixPath: string,
   absPath: string,
   mtimeMs: number,
+  reviewState: Record<string, number>,
   snippet?: string
 ): OakReviewableNoteItem {
   const meta = readCachedNoteMeta(absPath, relPosixPath, mtimeMs);
   const folder = relPosixPath.split("/")[0] ?? "";
   const dirName = path.posix.dirname(relPosixPath);
   const subFolder = dirName === "." ? "" : dirName;
+  const rev = isNoteReviewedAtMtime(reviewState, relPosixPath, mtimeMs);
   return {
     relPosixPath,
     title: meta.title,
@@ -409,6 +451,8 @@ function buildReviewableNoteItem(
     ...(meta.status ? { status: meta.status } : {}),
     ...(meta.tags ? { tags: meta.tags } : {}),
     ...(snippet ? { snippet } : {}),
+    reviewed: rev.reviewed,
+    ...(rev.reviewedAtMs !== undefined ? { reviewedAtMs: rev.reviewedAtMs } : {}),
     writable: guard.isWritableRelPath(relPosixPath),
     mtimeMs,
     obsidianUri: buildObsidianOpenUri(vaultAbsPath, relPosixPath),
@@ -505,11 +549,20 @@ async function computeVaultStats(
     };
   });
 
+  const reviewState = readVaultReviewState(vaultAbsPath);
+
   // 全量目录笔记元数据索引（基于 mtime 内存缓存，不再限制 80 篇）
   const reviewableNotes: OakReviewableNoteItem[] = reviewCandidates
     .slice(0, 5000)
     .map((item) =>
-      buildReviewableNoteItem(vaultAbsPath, guard, item.relPosixPath, item.absPath, item.mtimeMs)
+      buildReviewableNoteItem(
+        vaultAbsPath,
+        guard,
+        item.relPosixPath,
+        item.absPath,
+        item.mtimeMs,
+        reviewState
+      )
     );
 
   return {
@@ -540,6 +593,7 @@ async function searchReviewableVaultNotes(
   const limit = Math.min(Math.max(options.limit ?? 200, 1), 1000);
 
   const listed = await listVaultNotes(guard, backend, { limit: 20000 });
+  const reviewState = readVaultReviewState(vaultAbsPath);
   const normDir = (d: string) => d.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   const templatesDir = normDir(config.vault.dirs.templates);
   const archiveDir = normDir(config.vault.dirs.archive);
@@ -565,7 +619,7 @@ async function searchReviewableVaultNotes(
       scored.push({
         score: 1,
         mtimeMs: st.mtimeMs,
-        item: buildReviewableNoteItem(vaultAbsPath, guard, rel, absPath, st.mtimeMs),
+        item: buildReviewableNoteItem(vaultAbsPath, guard, rel, absPath, st.mtimeMs, reviewState),
       });
       continue;
     }
@@ -642,7 +696,7 @@ async function searchReviewableVaultNotes(
     scored.push({
       score,
       mtimeMs: st.mtimeMs,
-      item: buildReviewableNoteItem(vaultAbsPath, guard, rel, absPath, st.mtimeMs, snippet),
+      item: buildReviewableNoteItem(vaultAbsPath, guard, rel, absPath, st.mtimeMs, reviewState, snippet),
     });
   }
 
@@ -932,6 +986,14 @@ export async function dispatchOakPanelAction(
           typeof parsed.frontmatter.domain === "string" && parsed.frontmatter.domain.trim()
             ? parsed.frontmatter.domain.trim()
             : undefined;
+        const reviewState = readVaultReviewState(loaded.resolvedVaultPath);
+        let mtimeMs = 0;
+        try {
+          mtimeMs = fs.statSync(resolved.absPath).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+        const rev = isNoteReviewedAtMtime(reviewState, resolved.relPosixPath, mtimeMs);
         return {
           status: 200,
           body: {
@@ -940,9 +1002,69 @@ export async function dispatchOakPanelAction(
             title,
             ...(status ? { status } : {}),
             ...(domain ? { domain } : {}),
+            reviewed: rev.reviewed,
             content,
             writable: guard.isWritableRelPath(resolved.relPosixPath),
             obsidianUri: buildObsidianOpenUri(loaded.resolvedVaultPath, resolved.relPosixPath),
+          },
+        };
+      }
+
+      case "noteMarkReviewed": {
+        const relPosixPath = typeof payload.relPosixPath === "string" ? payload.relPosixPath.trim() : "";
+        if (!relPosixPath) {
+          return { status: 400, body: { error: "relPosixPath 不能为空" } };
+        }
+        const markReviewed = payload.reviewed !== false;
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const resolved = guard.assertCanRead(relPosixPath);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        if (!(await backend.exists(resolved.relPosixPath))) {
+          return { status: 404, body: { error: `笔记不存在: ${resolved.relPosixPath}` } };
+        }
+
+        let promotedToVerified = false;
+        if (markReviewed && guard.isWritableRelPath(resolved.relPosixPath)) {
+          const raw = await backend.readNote(resolved.relPosixPath);
+          const parsed = parseMarkdownNote(raw);
+          const draftsTop = loaded.config.vault.dirs.devNotes.split("/")[0] || "40_AI_Drafts";
+          const isDraftCard =
+            parsed.frontmatter.status === "draft" ||
+            (resolved.relPosixPath.startsWith(`${draftsTop}/`) &&
+              parsed.frontmatter.status !== "verified");
+          if (isDraftCard) {
+            parsed.frontmatter.status = "verified";
+            const updatedMd = serializeMarkdownNote(parsed.frontmatter, parsed.body);
+            guard.assertContentSafeForWrite(updatedMd, { allowProcessNotes: true });
+            await backend.writeNote(resolved.relPosixPath, updatedMd);
+            promotedToVerified = true;
+          }
+        }
+
+        const reviewState = readVaultReviewState(loaded.resolvedVaultPath);
+        if (markReviewed) {
+          let finalMtimeMs = Date.now();
+          try {
+            finalMtimeMs = Math.max(Date.now(), fs.statSync(resolved.absPath).mtimeMs);
+          } catch {
+            // keep Date.now()
+          }
+          reviewState[resolved.relPosixPath] = finalMtimeMs;
+        } else {
+          delete reviewState[resolved.relPosixPath];
+        }
+        writeVaultReviewState(loaded.resolvedVaultPath, reviewState);
+
+        const snapshot = await buildOakPanelSnapshot(ctx, { configPath: loaded.configPath, date });
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            relPosixPath: resolved.relPosixPath,
+            reviewed: markReviewed,
+            promotedToVerified,
+            snapshot,
           },
         };
       }
