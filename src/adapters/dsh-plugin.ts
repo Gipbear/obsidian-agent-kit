@@ -852,7 +852,7 @@ export function apply(ctx: any): void {
   ctx.tools.register({
     name: "oak_conventions",
     description:
-      "读取或沉淀长期《文档编写规范与用户偏好》（00_Inbox/Writing_Spec.md）。当用户纠正语气、格式或多次强调某习惯时调用 add 永久沉淀，所有会话实时生效。",
+      "读取已生效的《文档编写规范与用户偏好》，或从用户的修改意见/对话纠正中提炼通用规则存入「候选规范」（00_Inbox/Writing_Spec.md）。注意：add 提炼的规则必须是脱离单篇文章上下文的通用规范（切勿原样复制单篇批注原话），写入后处于 candidate 待确认状态，经用户在面板点击「确认启用」后正式生效。",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -861,16 +861,28 @@ export function apply(ctx: any): void {
         action: {
           type: "string",
           enum: ["list", "add", "update", "remove"],
-          description: "list（读取全部生效规范）| add（沉淀新规范，自动去重）| update（修改已有条目）| remove（删除条目）",
+          description: "list（读取生效规范与待确认候选）| add（提炼通用候选规范，自动去重）| update（修改规则措辞）| remove（删除条目）",
+        },
+        status: {
+          type: "string",
+          enum: ["active", "candidate"],
+          description: "可选：list 时仅过滤 active（已生效）或 candidate（待用户确认）",
         },
         category: {
           type: "string",
           enum: ["tone", "format", "content", "ban"],
           description: "规范分类：tone（语气与表达）| format（格式与排版）| content（内容与事实要求）| ban（明确禁止）",
         },
-        rule: { type: "string", description: "精炼可执行的一句话规范内容（add 必填）" },
-        source: { type: "string", description: "可选：来源标记（如 manual / session:2026-12-07 / feedback:F-...）" },
-        id: { type: "string", description: "规范条目 ID（如 S-20261207-01；update/remove 必填）" },
+        rule: {
+          type: "string",
+          description: "抽象提炼后的一句话通用规范（add 必填，必须脱离单篇具体文件名或段落号，禁止照搬批注原文）",
+        },
+        reason: {
+          type: "string",
+          description: "可选：简述提炼来源与依据（如：来自批注 F-20261208-01《网关改造》，用户要求去掉铺垫直给配置）",
+        },
+        source: { type: "string", description: "可选：来源标记（如 session:2026-12-08 / feedback:F-...）" },
+        id: { type: "string", description: "规范条目 ID（如 S-20261208-01；update/remove 必填）" },
         configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
@@ -882,20 +894,51 @@ export function apply(ctx: any): void {
       const { backend } = await resolveBackend(loaded.config, guard);
 
       if (action === "list") {
-        const items = await listWritingConventions(loaded.config, guard, backend);
-        return JSON.stringify({ count: items.length, items }, null, 2);
+        const filterStatus =
+          rawArgs.status === "active" || rawArgs.status === "candidate" ? rawArgs.status : undefined;
+        const items = await listWritingConventions(
+          loaded.config,
+          guard,
+          backend,
+          filterStatus ? { status: filterStatus } : undefined
+        );
+        const activeItems = items.filter((i) => i.status !== "candidate");
+        const candidateItems = items.filter((i) => i.status === "candidate");
+        return JSON.stringify(
+          {
+            activeCount: activeItems.length,
+            candidateCount: candidateItems.length,
+            activeItems,
+            candidateItems,
+            items,
+          },
+          null,
+          2
+        );
       }
       if (action === "add") {
         const rule = asOptionalString(rawArgs.rule);
-        if (!rule) throw new Error("oak_conventions add 需要提供 rule");
+        if (!rule) throw new Error("oak_conventions add 需要提供通用规则文本 rule");
         const category =
           (asOptionalString(rawArgs.category) as WritingConventionCategory | undefined) ?? "tone";
+        // AI 提炼的规则一律先存为 candidate，由用户在面板审核点「确认启用」后再正式生效
         const created = await addWritingConvention(loaded.config, guard, backend, {
           category,
           rule,
+          status: "candidate",
           source: asOptionalString(rawArgs.source) ?? "agent",
+          reason: asOptionalString(rawArgs.reason),
         });
-        return JSON.stringify({ ok: true, deduplicated: created.deduplicated, item: created.item }, null, 2);
+        return JSON.stringify(
+          {
+            ok: true,
+            pendingUserApproval: created.item.status === "candidate",
+            deduplicated: created.deduplicated,
+            item: created.item,
+          },
+          null,
+          2
+        );
       }
 
       const id = asOptionalString(rawArgs.id);
@@ -906,6 +949,7 @@ export function apply(ctx: any): void {
           id,
           category: asOptionalString(rawArgs.category) as WritingConventionCategory | undefined,
           rule: asOptionalString(rawArgs.rule),
+          reason: asOptionalString(rawArgs.reason),
         });
         return JSON.stringify({ ok: true, item: updated.item }, null, 2);
       }
@@ -941,7 +985,12 @@ export function apply(ctx: any): void {
         const conventions: OakWritingConvention[] =
           specMtime >= 0
             ? parseWritingSpecMarkdown(fs.readFileSync(specAbs, "utf8"))
-            : DEFAULT_WRITING_CONVENTIONS.map((c) => ({ ...c, source: "builtin", createdAt: "" }));
+            : DEFAULT_WRITING_CONVENTIONS.map((c) => ({
+                ...c,
+                status: "active" as const,
+                source: "builtin",
+                createdAt: "",
+              }));
 
         const unhandledQuestions: OakQuestionItem[] =
           qMtime >= 0

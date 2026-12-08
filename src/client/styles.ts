@@ -32,7 +32,7 @@ export const OAK_PANEL_CSS = `
 
 .oak-ui-root-page > .oak-ui-inner {
   width: 100%;
-  max-width: 920px;
+  max-width: 1160px;
 }
 
 .oak-ui-root-sidebar {
@@ -311,9 +311,9 @@ export const OAK_PANEL_CSS = `
 }
 
 .oak-ui-preview-box {
-  max-height: 320px;
+  max-height: 380px;
   overflow-y: auto;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: 7px;
   border: 0.5px solid var(--oak-border);
   background: var(--oak-bg-base);
@@ -321,7 +321,180 @@ export const OAK_PANEL_CSS = `
   word-break: break-word;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
-  line-height: 1.55;
+  line-height: 1.6;
+}
+
+.oak-ui-split {
+  display: flex;
+  align-items: stretch;
+  gap: 12px;
+  min-height: 540px;
+}
+
+.oak-ui-split-stacked,
+.oak-ui-root-sidebar .oak-ui-split {
+  flex-direction: column;
+  min-height: 0;
+}
+
+@media (max-width: 860px) {
+  .oak-ui-split {
+    flex-direction: column;
+    min-height: 0;
+  }
+}
+
+.oak-ui-split-left {
+  width: 300px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 12px;
+  border-right: 0.5px solid var(--oak-border);
+  min-width: 0;
+}
+
+.oak-ui-root-sidebar .oak-ui-split-left {
+  width: 100%;
+  padding-right: 0;
+  padding-bottom: 10px;
+  border-right: none;
+  border-bottom: 0.5px solid var(--oak-border);
+}
+
+@media (max-width: 860px) {
+  .oak-ui-split-left {
+    width: 100%;
+    padding-right: 0;
+    padding-bottom: 10px;
+    border-right: none;
+    border-bottom: 0.5px solid var(--oak-border);
+  }
+}
+
+.oak-ui-split-right {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.oak-ui-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.oak-ui-pill {
+  appearance: none;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-base);
+  color: var(--oak-text-sec);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.oak-ui-pill:hover {
+  background: var(--oak-bg-hover);
+  color: var(--oak-text);
+}
+
+.oak-ui-pill-active {
+  background: color-mix(in srgb, var(--oak-accent) 15%, transparent);
+  border-color: var(--oak-accent);
+  color: var(--oak-accent);
+  font-weight: 600;
+}
+
+.oak-ui-folder-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 155px;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 7px;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-base);
+}
+
+.oak-ui-folder-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--oak-text-sec);
+  text-align: left;
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.oak-ui-folder-item:hover {
+  background: var(--oak-bg-hover);
+  color: var(--oak-text);
+}
+
+.oak-ui-folder-item-active {
+  background: var(--oak-bg-active);
+  color: var(--oak-text);
+  font-weight: 600;
+}
+
+.oak-ui-folder-sub {
+  padding-left: 18px;
+  font-size: 11px;
+}
+
+.oak-ui-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.oak-ui-nav-item {
+  appearance: none;
+  width: 100%;
+  text-align: left;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-base);
+  color: var(--oak-text);
+  border-radius: 7px;
+  padding: 7px 9px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.oak-ui-nav-item:hover {
+  background: var(--oak-bg-hover);
+}
+
+.oak-ui-nav-item-active {
+  border-color: var(--oak-accent);
+  background: color-mix(in srgb, var(--oak-accent) 9%, transparent);
+}
+
+.oak-ui-candidate-card {
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: color-mix(in srgb, #d97706 6%, var(--oak-bg-card));
 }
 
 .oak-ui-q-card {

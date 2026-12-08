@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
-import type { OakPanelSnapshot } from "../adapters/dsh-api.js";
+import type { OakPanelSnapshot, OakReviewableNoteItem } from "../adapters/dsh-api.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import type {
   FeedbackScope,
@@ -13,6 +13,27 @@ import { oakClientApi } from "./api.js";
 
 export type OakSurfaceMode = "page" | "sidebar" | "embedded";
 export type OakTabKey = "today" | "review" | "nightly" | "config";
+type NavSmartFilter = "recent48h" | "drafts" | "pending_fb" | "all";
+
+function formatShortNoteTime(mtimeMs: number): string {
+  if (!mtimeMs) return "";
+  try {
+    const dt = new Date(mtimeMs);
+    const now = new Date();
+    const sameDay =
+      dt.getFullYear() === now.getFullYear() &&
+      dt.getMonth() === now.getMonth() &&
+      dt.getDate() === now.getDate();
+    const hh = String(dt.getHours()).padStart(2, "0");
+    const mm = String(dt.getMinutes()).padStart(2, "0");
+    if (sameDay) return `今天 ${hh}:${mm}`;
+    const mo = String(dt.getMonth() + 1).padStart(2, "0");
+    const da = String(dt.getDate()).padStart(2, "0");
+    return `${mo}-${da} ${hh}:${mm}`;
+  } catch {
+    return "";
+  }
+}
 
 const SCOPE_LABELS: Record<FeedbackScope, string> = {
   general: "综合建议",
@@ -213,12 +234,22 @@ export function ObsidianPanel({
   const [newQRelated, setNewQRelated] = useState<string>("");
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
 
-  // Review & Writing Spec tab state
-  const [noteFilter, setNoteFilter] = useState<string>("");
+  // Review & Writing Spec tab state (Master-Detail + Full-Text Search)
+  const [navSmartFilter, setNavSmartFilter] = useState<NavSmartFilter>("recent48h");
+  const [navSmartInitialized, setNavSmartInitialized] = useState<boolean>(false);
+  const [navFolderFilter, setNavFolderFilter] = useState<string>("");
+  const [noteSearchQuery, setNoteSearchQuery] = useState<string>("");
+  const [remoteSearchNotes, setRemoteSearchNotes] = useState<OakReviewableNoteItem[] | null>(null);
+  const [remoteSearchTotal, setRemoteSearchTotal] = useState<number>(0);
+  const [searchLoading, setSearchLoading] = useState<boolean>(false);
+  const [navPageLimit, setNavPageLimit] = useState<number>(80);
+
   const [selectedNotePath, setSelectedNotePath] = useState<string>("");
   const [notePreview, setNotePreview] = useState<{
     relPosixPath: string;
     title: string;
+    status?: string;
+    domain?: string;
     content: string;
     writable: boolean;
     obsidianUri: string;
@@ -230,29 +261,43 @@ export function ObsidianPanel({
   const [fbScope, setFbScope] = useState<FeedbackScope>("general");
   const [fbComment, setFbComment] = useState<string>("");
   const [fbPromoteSpec, setFbPromoteSpec] = useState<boolean>(false);
-  const [fbCustomRule, setFbCustomRule] = useState<string>("");
   const [showAllFeedback, setShowAllFeedback] = useState<boolean>(false);
 
+  // Candidate convention inline review drafts & active convention editor
+  const [candidateDrafts, setCandidateDrafts] = useState<
+    Record<string, { category: WritingConventionCategory; rule: string }>
+  >({});
   const [newSpecCategory, setNewSpecCategory] = useState<WritingConventionCategory>("tone");
   const [newSpecRule, setNewSpecRule] = useState<string>("");
   const [editingSpecId, setEditingSpecId] = useState<string>("");
   const [editingSpecRule, setEditingSpecRule] = useState<string>("");
   const [editingSpecCat, setEditingSpecCat] = useState<WritingConventionCategory>("tone");
 
-  const applyIncomingSnapshot = useCallback((snap: OakPanelSnapshot) => {
-    setSnapshot(snap);
-    setSelectedDate(snap.daily.date);
-    setFocusDraft(snap.daily.focus || "");
-    setSchedActive(snap.nightlySchedule.configured && snap.nightlySchedule.status === "active");
-    setSchedTime(snap.nightlySchedule.time || "03:30");
-    setSchedTz(snap.nightlySchedule.timeZone || "Asia/Shanghai");
-    setCfgDraft(JSON.parse(JSON.stringify(snap.config)) as ObsidianKitConfig);
-    setCustomVaultPath(snap.config.vault.path);
-    setSelectedNotePath((prev) => {
-      if (prev) return prev;
-      return snap.collaboration.reviewableNotes[0]?.relPosixPath ?? "";
-    });
-  }, []);
+  const applyIncomingSnapshot = useCallback(
+    (snap: OakPanelSnapshot) => {
+      setSnapshot(snap);
+      setSelectedDate(snap.daily.date);
+      setFocusDraft(snap.daily.focus || "");
+      setSchedActive(snap.nightlySchedule.configured && snap.nightlySchedule.status === "active");
+      setSchedTime(snap.nightlySchedule.time || "03:30");
+      setSchedTz(snap.nightlySchedule.timeZone || "Asia/Shanghai");
+      setCfgDraft(JSON.parse(JSON.stringify(snap.config)) as ObsidianKitConfig);
+      setCustomVaultPath(snap.config.vault.path);
+
+      if (!navSmartInitialized) {
+        const cutoff48h = Date.now() - 48 * 3600 * 1000;
+        const hasRecent = snap.collaboration.reviewableNotes.some((n) => n.mtimeMs >= cutoff48h);
+        setNavSmartFilter(hasRecent ? "recent48h" : "all");
+        setNavSmartInitialized(true);
+      }
+
+      setSelectedNotePath((prev) => {
+        if (prev) return prev;
+        return snap.collaboration.reviewableNotes[0]?.relPosixPath ?? "";
+      });
+    },
+    [navSmartInitialized]
+  );
 
   const refresh = useCallback(
     async (targetDate?: string) => {
@@ -378,6 +423,10 @@ export function ObsidianPanel({
     try {
       const res = await oakClientApi.promoteDraft(relPosixPath);
       applyIncomingSnapshot(res.snapshot);
+      if (selectedNotePath === relPosixPath) {
+        setSelectedNotePath(res.promoted.toRelPosixPath);
+        setNotePreview(null);
+      }
       setBanner({
         kind: "ok",
         text: `已转正归档至 ${res.promoted.toRelPosixPath}`,
@@ -535,6 +584,8 @@ export function ObsidianPanel({
       setNotePreview({
         relPosixPath: res.relPosixPath,
         title: res.title,
+        status: res.status,
+        domain: res.domain,
         content: res.content,
         writable: res.writable,
         obsidianUri: res.obsidianUri,
@@ -556,7 +607,48 @@ export function ObsidianPanel({
     }
   }, [tab, selectedNotePath, notePreview, loadReviewNote]);
 
+  // 全库标题 + 标签 + 正文防抖检索（无 80 篇上限）
+  useEffect(() => {
+    const q = noteSearchQuery.trim();
+    if (!q) {
+      setRemoteSearchNotes(null);
+      setRemoteSearchTotal(0);
+      setSearchLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchLoading(true);
+    const timer = setTimeout(() => {
+      void oakClientApi
+        .searchNotes({
+          query: q,
+          folder: navFolderFilter || undefined,
+          limit: 300,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          setRemoteSearchNotes(res.notes);
+          setRemoteSearchTotal(res.totalMatched);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setRemoteSearchNotes(null);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setSearchLoading(false);
+        });
+    }, 220);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [noteSearchQuery, navFolderFilter]);
+
   const jumpToReviewNote = (relPosixPath: string) => {
+    setNavSmartFilter("all");
+    setNavFolderFilter("");
+    setNoteSearchQuery("");
     setSelectedNotePath(relPosixPath);
     setTab("review");
     void loadReviewNote(relPosixPath);
@@ -710,23 +802,21 @@ export function ObsidianPanel({
         scope: fbScope,
         comment,
         promoteToSpec: fbPromoteSpec,
-        customRule: fbPromoteSpec && fbCustomRule.trim() ? fbCustomRule.trim() : undefined,
         runNow,
       });
       syncFeedbackState(res.feedback, res.conventions);
       setFbComment("");
-      setFbCustomRule("");
       if (runNow) {
         setBanner({
           kind: res.dispatched?.scheduled ? "ok" : "err",
           text: res.dispatched?.scheduled
-            ? `已拉起 DSH 后台会话按建议修改《${res.item.targetTitle || target}》，可在左侧会话栏查看进度`
+            ? `已拉起 DSH 后台会话按建议修改《${res.item.targetTitle || target}》${fbPromoteSpec ? "（并自动提炼候选规范供你确认）" : ""}，完成后点「刷新」查看`
             : res.dispatched?.error || "批注已保存，将在下次复盘中处理",
         });
       } else {
         setBanner({
           kind: "ok",
-          text: `修改建议 [${res.item.id}] 已加入待改队列${fbPromoteSpec ? "（含沉淀规范标记）" : ""}`,
+          text: `修改建议 [${res.item.id}] 已加入待改队列${fbPromoteSpec ? "（改稿时将同步提炼候选规范）" : ""}`,
         });
       }
     } catch (err) {
@@ -770,25 +860,15 @@ export function ObsidianPanel({
     }
   };
 
-  const handlePromoteFeedbackToSpecNow = async (item: OakDocFeedbackItem) => {
-    const cat: WritingConventionCategory =
-      item.scope === "tone" || item.scope === "format" || item.scope === "content"
-        ? item.scope
-        : "tone";
+  const handleExtractSpecFromFeedback = async (item: OakDocFeedbackItem) => {
     setBusy(true);
     setBanner(null);
     try {
-      const res = await oakClientApi.addConvention({
-        category: cat,
-        rule: item.comment,
-        source: `feedback:${item.id}`,
-      });
-      syncConventionsState(res.conventions);
+      const res = await oakClientApi.extractSpecFromFeedback(item.id);
+      syncFeedbackState(res.feedback);
       setBanner({
         kind: "ok",
-        text: res.deduplicated
-          ? "《编写规范》中已存在相同规则，无需重复添加"
-          : `已将建议沉淀进长期《编写规范》[${res.item.id}]，所有会话立即生效`,
+        text: `已拉起 DSH 从批注 [${item.id}] 提炼脱离上下文的通用「候选规范」，完成后点击右上角「刷新」即可在候选区审核启用`,
       });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -810,6 +890,37 @@ export function ObsidianPanel({
     }
   };
 
+  const handleApproveCandidateConvention = async (conv: OakWritingConvention) => {
+    const draft = candidateDrafts[conv.id];
+    const finalCat = draft?.category ?? conv.category;
+    const finalRule = (draft?.rule ?? conv.rule).trim();
+    if (!finalRule) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.updateConvention({
+        id: conv.id,
+        category: finalCat,
+        rule: finalRule,
+        status: "active",
+      });
+      syncConventionsState(res.conventions);
+      setCandidateDrafts((prev) => {
+        const next = { ...prev };
+        delete next[conv.id];
+        return next;
+      });
+      setBanner({
+        kind: "ok",
+        text: `已确认启用规范 [${conv.id}]，已实时注入全局系统提示词`,
+      });
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAddConvention = async () => {
     const rule = newSpecRule.trim();
     if (!rule) return;
@@ -818,6 +929,7 @@ export function ObsidianPanel({
     try {
       const res = await oakClientApi.addConvention({
         category: newSpecCategory,
+        status: "active",
         rule,
         source: "manual",
       });
@@ -826,7 +938,7 @@ export function ObsidianPanel({
       setBanner({
         kind: "ok",
         text: res.deduplicated
-          ? "该条规范已存在"
+          ? "该条规范已存在（若原为候选状态已直接升级为正式生效）"
           : `已写入《编写规范》[${res.item.id}]，下一轮对话立即生效`,
       });
     } catch (err) {
@@ -884,6 +996,224 @@ export function ObsidianPanel({
   const uncheckedTodosCount = snapshot
     ? snapshot.daily.todos.filter((t) => !t.checked).length
     : 0;
+
+  const candidateConventions = useMemo(
+    () =>
+      snapshot
+        ? snapshot.collaboration.conventions.filter((c) => c.status === "candidate")
+        : [],
+    [snapshot]
+  );
+  const activeConventions = useMemo(
+    () =>
+      snapshot
+        ? snapshot.collaboration.conventions.filter((c) => c.status !== "candidate")
+        : [],
+    [snapshot]
+  );
+
+  // Pending feedback count map by note path
+  const pendingFbByPath = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!snapshot) return map;
+    for (const fb of snapshot.collaboration.feedback) {
+      if (fb.status === "pending") {
+        map.set(fb.targetPath, (map.get(fb.targetPath) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [snapshot]);
+
+  // Folder tree with top-level & second-level counts
+  const folderTree = useMemo(() => {
+    if (!snapshot) return [];
+    const topMap = new Map<
+      string,
+      { folder: string; count: number; children: Map<string, number> }
+    >();
+    for (const note of snapshot.collaboration.reviewableNotes) {
+      const top = note.folder || "根目录";
+      let entry = topMap.get(top);
+      if (!entry) {
+        entry = { folder: top, count: 0, children: new Map() };
+        topMap.set(top, entry);
+      }
+      entry.count += 1;
+      if (note.subFolder && note.subFolder !== top && note.subFolder.startsWith(`${top}/`)) {
+        const twoLevel = note.subFolder.split("/").slice(0, 2).join("/");
+        entry.children.set(twoLevel, (entry.children.get(twoLevel) ?? 0) + 1);
+      }
+    }
+    return Array.from(topMap.values()).sort((a, b) => a.folder.localeCompare(b.folder));
+  }, [snapshot]);
+
+  const navCounts = useMemo(() => {
+    const allNotes = snapshot?.collaboration.reviewableNotes ?? [];
+    const cutoff48h = Date.now() - 48 * 3600 * 1000;
+    const draftsPrefix = snapshot
+      ? snapshot.config.vault.dirs.devNotes.split("/")[0] || "40_AI_Drafts"
+      : "40_AI_Drafts";
+    let recent48h = 0;
+    let drafts = 0;
+    let pendingFb = 0;
+    for (const n of allNotes) {
+      if (n.mtimeMs >= cutoff48h) recent48h += 1;
+      if (n.status === "draft" || n.folder === draftsPrefix) drafts += 1;
+      if ((pendingFbByPath.get(n.relPosixPath) ?? 0) > 0) pendingFb += 1;
+    }
+    return {
+      all: allNotes.length,
+      recent48h,
+      drafts,
+      pendingFb,
+    };
+  }, [snapshot, pendingFbByPath]);
+
+  const filteredReviewNotes = useMemo(() => {
+    if (!snapshot) return [];
+    const q = noteSearchQuery.trim().toLowerCase();
+    // 若用户输入了搜索词：优先使用服务端全库正文检索结果；返回前先用本地标题/路径即时兜底
+    const baseList: OakReviewableNoteItem[] = q
+      ? (remoteSearchNotes ??
+        snapshot.collaboration.reviewableNotes.filter(
+          (n) =>
+            n.title.toLowerCase().includes(q) ||
+            n.relPosixPath.toLowerCase().includes(q) ||
+            (n.tags ?? []).some((t) => t.toLowerCase().includes(q))
+        ))
+      : snapshot.collaboration.reviewableNotes;
+
+    const cutoff48h = Date.now() - 48 * 3600 * 1000;
+    const draftsPrefix = snapshot.config.vault.dirs.devNotes.split("/")[0] || "40_AI_Drafts";
+
+    return baseList.filter((n) => {
+      if (
+        navFolderFilter &&
+        n.relPosixPath !== navFolderFilter &&
+        !n.relPosixPath.startsWith(`${navFolderFilter}/`) &&
+        n.folder !== navFolderFilter
+      ) {
+        return false;
+      }
+      // 搜索关键词激活时默认跨所有智能时间范围检索，除非切了待审草稿/待改批注
+      if (!q) {
+        if (navSmartFilter === "recent48h" && n.mtimeMs < cutoff48h) return false;
+      }
+      if (navSmartFilter === "drafts" && n.status !== "draft" && n.folder !== draftsPrefix) {
+        return false;
+      }
+      if (navSmartFilter === "pending_fb" && (pendingFbByPath.get(n.relPosixPath) ?? 0) === 0) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    snapshot,
+    noteSearchQuery,
+    remoteSearchNotes,
+    navFolderFilter,
+    navSmartFilter,
+    pendingFbByPath,
+  ]);
+
+  const renderCandidateConventionsCard = (): ReactNode => {
+    if (candidateConventions.length === 0) return null;
+    return (
+      <div className="oak-ui-card oak-ui-candidate-card">
+        <div className="oak-ui-card-head">
+          <div className="oak-ui-card-title">
+            <span>待确认的候选编写规范（AI 提炼）</span>
+            <span className="oak-ui-badge oak-ui-badge-warn">
+              待审核 {candidateConventions.length}
+            </span>
+          </div>
+          <span className="oak-ui-card-desc">
+            以下通用规则由 DSH 从你的修改建议或对话习惯中提取，可直接微调措辞并点击「确认启用」后正式生效
+          </span>
+        </div>
+
+        <div className="oak-ui-note-list">
+          {candidateConventions.map((conv) => {
+            const draft = candidateDrafts[conv.id] ?? {
+              category: conv.category,
+              rule: conv.rule,
+            };
+            return (
+              <div key={conv.id} className="oak-ui-q-card">
+                <div className="oak-ui-row">
+                  <select
+                    className="oak-ui-select"
+                    value={draft.category}
+                    disabled={busy}
+                    onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                      setCandidateDrafts((prev) => ({
+                        ...prev,
+                        [conv.id]: {
+                          category: e.target.value as WritingConventionCategory,
+                          rule: draft.rule,
+                        },
+                      }))
+                    }
+                  >
+                    {(["tone", "format", "content", "ban"] as WritingConventionCategory[]).map(
+                      (cat) => (
+                        <option key={cat} value={cat}>
+                          {SPEC_CATEGORY_LABELS[cat]}
+                        </option>
+                      )
+                    )}
+                  </select>
+                  <input
+                    type="text"
+                    className="oak-ui-input"
+                    style={{ flex: 1, minWidth: 220 }}
+                    value={draft.rule}
+                    disabled={busy}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                      setCandidateDrafts((prev) => ({
+                        ...prev,
+                        [conv.id]: {
+                          category: draft.category,
+                          rule: e.target.value,
+                        },
+                      }))
+                    }
+                    onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                      if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
+                        e.preventDefault();
+                        void handleApproveCandidateConvention(conv);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                    disabled={busy || !draft.rule.trim()}
+                    onClick={() => void handleApproveCandidateConvention(conv)}
+                  >
+                    ✓ 确认启用
+                  </button>
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    disabled={busy}
+                    onClick={() => void handleRemoveConvention(conv.id)}
+                  >
+                    驳回
+                  </button>
+                </div>
+                {conv.reason || conv.source ? (
+                  <div className="oak-ui-subtitle">
+                    提炼依据：{conv.reason || conv.source}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   const rootClass =
     mode === "sidebar"
@@ -968,7 +1298,9 @@ export function ObsidianPanel({
             onClick={() => setTab("review")}
           >
             审阅与规范
-            {pendingFeedbackCount > 0 ? ` (${pendingFeedbackCount})` : ""}
+            {pendingFeedbackCount + candidateConventions.length > 0
+              ? ` (${pendingFeedbackCount + candidateConventions.length})`
+              : ""}
           </button>
           <button
             type="button"
@@ -1029,7 +1361,10 @@ export function ObsidianPanel({
                 <span className="oak-ui-stat-label">待改文章批注</span>
               </div>
               <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">{snapshot.collaboration.conventions.length}</span>
+                <span className="oak-ui-stat-num">
+                  {activeConventions.length}
+                  {candidateConventions.length > 0 ? ` (+${candidateConventions.length} 待确认)` : ""}
+                </span>
                 <span className="oak-ui-stat-label">生效编写规范</span>
               </div>
             </div>
@@ -1248,6 +1583,8 @@ export function ObsidianPanel({
               })()}
             </div>
 
+            {renderCandidateConventionsCard()}
+
             <div className="oak-ui-card">
               <div className="oak-ui-card-head">
                 <div className="oak-ui-card-title">
@@ -1445,214 +1782,502 @@ export function ObsidianPanel({
         {/* ==================== TAB 2: ARTICLE REVIEW & WRITING CONVENTIONS ==================== */}
         {snapshot && tab === "review" ? (
           <>
-            {/* Card 1: Article Reader + Inline Feedback Submission */}
+            {/* Top Priority: Candidate Conventions Awaiting Confirmation */}
+            {renderCandidateConventionsCard()}
+
+            {/* Card 1: Master-Detail Split View (Left Folder/Search Navigator + Right Reader & Feedback) */}
             <div className="oak-ui-card">
               <div className="oak-ui-card-head">
                 <div className="oak-ui-card-title">
-                  <span>文章审阅与修改建议</span>
-                  {notePreview ? (
-                    <span
-                      className={`oak-ui-badge ${notePreview.writable ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
-                    >
-                      {notePreview.writable ? "AI 可直接改稿" : "只读保护区（改稿另存草稿）"}
-                    </span>
-                  ) : null}
+                  <span>文章审阅与批注工作台</span>
+                  <span className="oak-ui-badge">
+                    共 {snapshot.collaboration.reviewableNotes.length} 篇可审阅笔记
+                  </span>
                 </div>
-                <div className="oak-ui-row">
-                  {notePreview && notePreview.writable ? (
-                    <button
-                      type="button"
-                      className="oak-ui-btn oak-ui-btn-sm"
-                      disabled={busy}
-                      onClick={() => setEditingNoteRaw((v) => !v)}
-                    >
-                      {editingNoteRaw ? "取消手改" : "直接微调原文"}
-                    </button>
-                  ) : null}
-                  {selectedNotePath ? (
-                    <button
-                      type="button"
-                      className="oak-ui-btn oak-ui-btn-sm"
-                      disabled={noteLoading || busy}
-                      onClick={() => void loadReviewNote(selectedNotePath)}
-                    >
-                      {noteLoading ? "读取中..." : "刷新全文"}
-                    </button>
-                  ) : null}
-                  {notePreview ? (
-                    <a className="oak-ui-btn oak-ui-btn-sm" href={notePreview.obsidianUri}>
-                      在 Obsidian 打开
-                    </a>
-                  ) : null}
-                </div>
+                <span className="oak-ui-card-desc">
+                  左侧按智能视图、目录树或全库正文关键词定位文章，右侧直接阅读全文并提修改建议
+                </span>
               </div>
 
-              {/* Note Picker */}
-              <div className="oak-ui-row">
-                <input
-                  type="text"
-                  className="oak-ui-input"
-                  style={{ width: 160 }}
-                  placeholder="搜标题或目录筛选..."
-                  value={noteFilter}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNoteFilter(e.target.value)}
-                />
-                <select
-                  className="oak-ui-select"
-                  style={{ flex: 1, minWidth: 200 }}
-                  value={selectedNotePath}
-                  onChange={(e: ChangeEvent<HTMLSelectElement>) => {
-                    const next = e.target.value;
-                    setSelectedNotePath(next);
-                    void loadReviewNote(next);
-                  }}
-                >
-                  <option value="">-- 选择要查看或提修改意见的文章 --</option>
-                  {snapshot.collaboration.reviewableNotes
-                    .filter((n) => {
-                      const kw = noteFilter.trim().toLowerCase();
-                      if (!kw) return true;
-                      return (
-                        n.title.toLowerCase().includes(kw) ||
-                        n.relPosixPath.toLowerCase().includes(kw)
-                      );
-                    })
-                    .map((n) => (
-                      <option key={n.relPosixPath} value={n.relPosixPath}>
-                        [{n.folder}] {n.title} ({n.relPosixPath})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              {/* Note Markdown Preview or Direct Edit */}
-              {noteLoading ? (
-                <div className="oak-ui-card-desc">正在读取文章内容...</div>
-              ) : notePreview ? (
-                editingNoteRaw ? (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <textarea
-                      className="oak-ui-textarea oak-ui-mono"
-                      style={{ minHeight: 240 }}
-                      value={noteRawDraft}
-                      onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setNoteRawDraft(e.target.value)}
+              <div className="oak-ui-split">
+                {/* LEFT COLUMN: Search + Smart Views + Folder Tree + Note List */}
+                <div className="oak-ui-split-left">
+                  {/* Search Input */}
+                  <div className="oak-ui-row" style={{ gap: 4 }}>
+                    <input
+                      type="text"
+                      className="oak-ui-input"
+                      style={{ flex: 1, minWidth: 0 }}
+                      placeholder="搜全库标题、标签或正文关键词..."
+                      value={noteSearchQuery}
+                      onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                        setNoteSearchQuery(e.target.value);
+                        setNavPageLimit(80);
+                      }}
                     />
-                    <div className="oak-ui-row">
-                      <button
-                        type="button"
-                        className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
-                        disabled={busy}
-                        onClick={() => void handleSaveRawNote()}
-                      >
-                        保存原文修改
-                      </button>
+                    {noteSearchQuery ? (
                       <button
                         type="button"
                         className="oak-ui-btn oak-ui-btn-sm"
                         onClick={() => {
-                          setNoteRawDraft(notePreview.content);
-                          setEditingNoteRaw(false);
+                          setNoteSearchQuery("");
+                          setNavPageLimit(80);
+                        }}
+                        title="清空搜索"
+                      >
+                        清空
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {/* Smart Filter Pills */}
+                  <div className="oak-ui-pill-bar">
+                    {(
+                      [
+                        { key: "recent48h", label: `近 48h (${navCounts.recent48h})` },
+                        { key: "drafts", label: `待审草稿 (${navCounts.drafts})` },
+                        { key: "pending_fb", label: `待改批注 (${navCounts.pendingFb})` },
+                        { key: "all", label: `全部 (${navCounts.all})` },
+                      ] as Array<{ key: NavSmartFilter; label: string }>
+                    ).map((f) => (
+                      <button
+                        key={f.key}
+                        type="button"
+                        className={`oak-ui-pill ${navSmartFilter === f.key ? "oak-ui-pill-active" : ""}`}
+                        onClick={() => {
+                          setNavSmartFilter(f.key);
+                          setNavPageLimit(80);
                         }}
                       >
-                        放弃修改
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="oak-ui-preview-box">{notePreview.content}</div>
-                )
-              ) : (
-                <div className="oak-ui-card-desc">
-                  在上方下拉框选择一篇卡片、项目文档或日记，即可直接阅读全文并提修改意见。
-                </div>
-              )}
-
-              {/* Submit Feedback Form */}
-              <div
-                style={{
-                  borderTop: "0.5px solid var(--oak-border)",
-                  paddingTop: 10,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
-              >
-                <div className="oak-ui-row" style={{ justifyContent: "space-between" }}>
-                  <span className="oak-ui-label">对当前选中文章提修改建议：</span>
-                  <div className="oak-ui-row">
-                    {(["general", "tone", "format", "content"] as FeedbackScope[]).map((sc) => (
-                      <button
-                        key={sc}
-                        type="button"
-                        className={`oak-ui-btn oak-ui-btn-sm ${fbScope === sc ? "oak-ui-btn-primary" : ""}`}
-                        onClick={() => setFbScope(sc)}
-                      >
-                        {SCOPE_LABELS[sc]}
+                        {f.label}
                       </button>
                     ))}
                   </div>
+
+                  {/* Folder Tree */}
+                  <div className="oak-ui-folder-tree">
+                    <button
+                      type="button"
+                      className={`oak-ui-folder-item ${navFolderFilter === "" ? "oak-ui-folder-item-active" : ""}`}
+                      onClick={() => {
+                        setNavFolderFilter("");
+                        setNavPageLimit(80);
+                      }}
+                    >
+                      <span>全部目录</span>
+                      <span style={{ opacity: 0.7 }}>{navCounts.all}</span>
+                    </button>
+                    {folderTree.map((group) => {
+                      const isTopActive = navFolderFilter === group.folder;
+                      const showSubs =
+                        group.children.size > 0 &&
+                        (isTopActive || navFolderFilter.startsWith(`${group.folder}/`));
+                      return (
+                        <div key={group.folder} style={{ display: "flex", flexDirection: "column" }}>
+                          <button
+                            type="button"
+                            className={`oak-ui-folder-item ${isTopActive ? "oak-ui-folder-item-active" : ""}`}
+                            onClick={() => {
+                              setNavFolderFilter(isTopActive ? "" : group.folder);
+                              setNavPageLimit(80);
+                            }}
+                          >
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                              {group.folder}
+                            </span>
+                            <span style={{ opacity: 0.7 }}>{group.count}</span>
+                          </button>
+                          {showSubs
+                            ? Array.from(group.children.entries())
+                                .sort((a, b) => a[0].localeCompare(b[0]))
+                                .map(([subPath, subCount]) => {
+                                  const subName = subPath.slice(group.folder.length + 1);
+                                  const isSubActive = navFolderFilter === subPath;
+                                  return (
+                                    <button
+                                      key={subPath}
+                                      type="button"
+                                      className={`oak-ui-folder-item oak-ui-folder-sub ${isSubActive ? "oak-ui-folder-item-active" : ""}`}
+                                      onClick={() => {
+                                        setNavFolderFilter(isSubActive ? group.folder : subPath);
+                                        setNavPageLimit(80);
+                                      }}
+                                    >
+                                      <span>↳ {subName}</span>
+                                      <span style={{ opacity: 0.7 }}>{subCount}</span>
+                                    </button>
+                                  );
+                                })
+                            : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Match Count Caption */}
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      fontSize: 11,
+                      opacity: 0.72,
+                      padding: "0 2px",
+                    }}
+                  >
+                    <span>
+                      {searchLoading
+                        ? "正在检索全库正文..."
+                        : noteSearchQuery.trim()
+                          ? `检索命中 ${remoteSearchNotes ? remoteSearchTotal : filteredReviewNotes.length} 篇`
+                          : `当前列表 ${filteredReviewNotes.length} 篇`}
+                    </span>
+                    {navFolderFilter ? (
+                      <span className="oak-ui-mono">{navFolderFilter}</span>
+                    ) : null}
+                  </div>
+
+                  {/* Scrollable Note List */}
+                  <div className="oak-ui-nav-list">
+                    {filteredReviewNotes.length === 0 ? (
+                      <div className="oak-ui-card-desc" style={{ padding: "8px 4px" }}>
+                        {navSmartFilter === "recent48h" && navCounts.all > 0
+                          ? "近 48 小时暂无更新文章，可点上方「全部」或左侧目录查看历史文章。"
+                          : "当前筛选条件下没有匹配的文章。"}
+                      </div>
+                    ) : (
+                      <>
+                        {filteredReviewNotes.slice(0, navPageLimit).map((n) => {
+                          const isSelected = selectedNotePath === n.relPosixPath;
+                          const fbCnt = pendingFbByPath.get(n.relPosixPath) ?? 0;
+                          return (
+                            <button
+                              key={n.relPosixPath}
+                              type="button"
+                              className={`oak-ui-nav-item ${isSelected ? "oak-ui-nav-item-active" : ""}`}
+                              onClick={() => {
+                                setSelectedNotePath(n.relPosixPath);
+                                void loadReviewNote(n.relPosixPath);
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 6,
+                                  width: "100%",
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontWeight: isSelected ? 600 : 500,
+                                    fontSize: 12.5,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                  title={n.title}
+                                >
+                                  {n.title}
+                                </span>
+                                <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                                  {fbCnt > 0 ? (
+                                    <span className="oak-ui-badge oak-ui-badge-warn">
+                                      {fbCnt} 待改
+                                    </span>
+                                  ) : null}
+                                  {n.status === "draft" ? (
+                                    <span className="oak-ui-badge">draft</span>
+                                  ) : null}
+                                </div>
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  fontSize: 11,
+                                  opacity: 0.65,
+                                  width: "100%",
+                                }}
+                              >
+                                <span className="oak-ui-mono">{n.subFolder || n.folder}</span>
+                                <span>{formatShortNoteTime(n.mtimeMs)}</span>
+                              </div>
+                              {n.snippet ? (
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    opacity: 0.8,
+                                    marginTop: 2,
+                                    lineHeight: 1.35,
+                                    display: "-webkit-box",
+                                    WebkitLineClamp: 2,
+                                    WebkitBoxOrient: "vertical",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  {n.snippet}
+                                </div>
+                              ) : null}
+                            </button>
+                          );
+                        })}
+                        {filteredReviewNotes.length > navPageLimit ? (
+                          <button
+                            type="button"
+                            className="oak-ui-btn oak-ui-btn-sm"
+                            onClick={() => setNavPageLimit((prev) => prev + 100)}
+                          >
+                            显示更多（剩余 {filteredReviewNotes.length - navPageLimit} 篇）
+                          </button>
+                        ) : null}
+                      </>
+                    )}
+                  </div>
                 </div>
 
-                <textarea
-                  className="oak-ui-textarea"
-                  placeholder="写下你的修改意见（格式、语气、内容删减或补充细节，例如：把第 2 节代码压缩到 10 行以内；去掉书面套话；补上超时边界说明）"
-                  value={fbComment}
-                  disabled={busy || !selectedNotePath}
-                  onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setFbComment(e.target.value)}
-                />
+                {/* RIGHT COLUMN: Full-Text Reader + Inline Note Feedback History + Feedback Composer */}
+                <div className="oak-ui-split-right">
+                  {noteLoading ? (
+                    <div className="oak-ui-card-desc">正在读取文章内容...</div>
+                  ) : notePreview ? (
+                    <>
+                      {/* Reader Header */}
+                      <div className="oak-ui-card-head">
+                        <div style={{ display: "flex", flexDirection: "column", minWidth: 0, gap: 2 }}>
+                          <div className="oak-ui-row">
+                            <strong style={{ fontSize: 14 }}>{notePreview.title}</strong>
+                            {notePreview.status ? (
+                              <span
+                                className={`oak-ui-badge ${notePreview.status === "verified" ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
+                              >
+                                {notePreview.status}
+                              </span>
+                            ) : null}
+                            <span
+                              className={`oak-ui-badge ${notePreview.writable ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
+                            >
+                              {notePreview.writable ? "AI 可直接改稿" : "只读保护区（改稿另存草稿）"}
+                            </span>
+                          </div>
+                          <span className="oak-ui-subtitle oak-ui-mono">{notePreview.relPosixPath}</span>
+                        </div>
 
-                <label className="oak-ui-row" style={{ cursor: "pointer", fontSize: 12 }}>
-                  <input
-                    type="checkbox"
-                    className="oak-ui-todo-check"
-                    style={{ marginTop: 0 }}
-                    checked={fbPromoteSpec}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                      setFbPromoteSpec(Boolean(e.target.checked))
-                    }
-                  />
-                  <span>
-                    同时将这条偏好沉淀进长期《编写规范》，以后写其他文档也不再犯同类问题
-                  </span>
-                </label>
+                        <div className="oak-ui-row">
+                          {notePreview.status === "draft" ? (
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => void handlePromoteDraft(notePreview.relPosixPath)}
+                              title="审阅通过，一键移入 20_Permanent 永久卡片目录并标记为 verified"
+                            >
+                              ✓ 草稿转正
+                            </button>
+                          ) : null}
+                          {notePreview.writable ? (
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => setEditingNoteRaw((v) => !v)}
+                            >
+                              {editingNoteRaw ? "取消手改" : "直接微调原文"}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="oak-ui-btn oak-ui-btn-sm"
+                            disabled={noteLoading || busy}
+                            onClick={() => void loadReviewNote(notePreview.relPosixPath)}
+                          >
+                            刷新全文
+                          </button>
+                          <a className="oak-ui-btn oak-ui-btn-sm" href={notePreview.obsidianUri}>
+                            在 Obsidian 打开
+                          </a>
+                        </div>
+                      </div>
 
-                {fbPromoteSpec ? (
-                  <input
-                    type="text"
-                    className="oak-ui-input"
-                    placeholder="可选：直接写一句通用规范立即入库（留空则由 DSH 在改稿/复盘时自动提炼）"
-                    value={fbCustomRule}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) => setFbCustomRule(e.target.value)}
-                  />
-                ) : null}
+                      {/* Note Body or Raw Editor */}
+                      {editingNoteRaw ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          <textarea
+                            className="oak-ui-textarea oak-ui-mono"
+                            style={{ minHeight: 300 }}
+                            value={noteRawDraft}
+                            onChange={(e: ChangeEvent<HTMLTextAreaElement>) =>
+                              setNoteRawDraft(e.target.value)
+                            }
+                          />
+                          <div className="oak-ui-row">
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => void handleSaveRawNote()}
+                            >
+                              保存原文修改
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              onClick={() => {
+                                setNoteRawDraft(notePreview.content);
+                                setEditingNoteRaw(false);
+                              }}
+                            >
+                              放弃修改
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="oak-ui-preview-box">{notePreview.content}</div>
+                      )}
 
-                <div className="oak-ui-row">
-                  <button
-                    type="button"
-                    className="oak-ui-btn oak-ui-btn-primary"
-                    disabled={busy || !selectedNotePath || !fbComment.trim()}
-                    onClick={() => void handleSubmitFeedback(true)}
+                      {/* Existing Feedback on This Note */}
+                      {(() => {
+                        const noteFeedbacks = snapshot.collaboration.feedback.filter(
+                          (f) => f.targetPath === notePreview.relPosixPath
+                        );
+                        if (noteFeedbacks.length === 0) return null;
+                        return (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                              padding: "8px 10px",
+                              borderRadius: 7,
+                              border: "0.5px solid var(--oak-border)",
+                            }}
+                          >
+                            <div className="oak-ui-label">
+                              本文关联批注记录 ({noteFeedbacks.length})
+                            </div>
+                            {noteFeedbacks.map((fb) => (
+                              <div
+                                key={fb.id}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  fontSize: 12,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <div className="oak-ui-row" style={{ flex: 1, minWidth: 180 }}>
+                                  <span
+                                    className={`oak-ui-badge ${fb.status === "applied" ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
+                                  >
+                                    {fb.status === "applied" ? "已改稿" : "待处理"}
+                                  </span>
+                                  <span className="oak-ui-badge">{SCOPE_LABELS[fb.scope]}</span>
+                                  <span>{fb.comment}</span>
+                                </div>
+                                {fb.status === "pending" ? (
+                                  <button
+                                    type="button"
+                                    className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                                    disabled={busy}
+                                    onClick={() => void handleDispatchCollaboration("feedback", fb.id)}
+                                  >
+                                    立即改稿
+                                  </button>
+                                ) : null}
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })()}
+                    </>
+                  ) : (
+                    <div className="oak-ui-card-desc" style={{ padding: "24px 8px" }}>
+                      请在左侧文章列表点击任意一篇草稿、知识卡片、项目文档或工作日记，右侧将直接展示全文并可提交批注。
+                    </div>
+                  )}
+
+                  {/* Feedback Submission Composer */}
+                  <div
+                    style={{
+                      borderTop: "0.5px solid var(--oak-border)",
+                      paddingTop: 10,
+                      marginTop: "auto",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
                   >
-                    立即让 DSH 按意见改稿
-                  </button>
-                  <button
-                    type="button"
-                    className="oak-ui-btn"
-                    disabled={busy || !selectedNotePath || !fbComment.trim()}
-                    onClick={() => void handleSubmitFeedback(false)}
-                    title="先记入待改队列，方便连续看完多篇后批量处理或等凌晨自动处理"
-                  >
-                    加入待改队列
-                  </button>
+                    <div className="oak-ui-row" style={{ justifyContent: "space-between" }}>
+                      <span className="oak-ui-label">对当前选中文章提修改建议：</span>
+                      <div className="oak-ui-row">
+                        {(["general", "tone", "format", "content"] as FeedbackScope[]).map((sc) => (
+                          <button
+                            key={sc}
+                            type="button"
+                            className={`oak-ui-btn oak-ui-btn-sm ${fbScope === sc ? "oak-ui-btn-primary" : ""}`}
+                            onClick={() => setFbScope(sc)}
+                          >
+                            {SCOPE_LABELS[sc]}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <textarea
+                      className="oak-ui-textarea"
+                      placeholder="写下你的修改意见（格式、语气、内容删减或补充细节，例如：把第 2 节代码压缩到 10 行以内；去掉铺垫套话直接给结论；补上超时边界说明）"
+                      value={fbComment}
+                      disabled={busy || !selectedNotePath}
+                      onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setFbComment(e.target.value)}
+                    />
+
+                    <label className="oak-ui-row" style={{ cursor: "pointer", fontSize: 12 }}>
+                      <input
+                        type="checkbox"
+                        className="oak-ui-todo-check"
+                        style={{ marginTop: 0 }}
+                        checked={fbPromoteSpec}
+                        onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                          setFbPromoteSpec(Boolean(e.target.checked))
+                        }
+                      />
+                      <span>
+                        让 DSH 从这条修改意见中抽象提炼一条通用规则，生成「候选规范」待我确认后长期生效（不会照搬单篇原话）
+                      </span>
+                    </label>
+
+                    <div className="oak-ui-row">
+                      <button
+                        type="button"
+                        className="oak-ui-btn oak-ui-btn-primary"
+                        disabled={busy || !selectedNotePath || !fbComment.trim()}
+                        onClick={() => void handleSubmitFeedback(true)}
+                      >
+                        立即让 DSH 按意见改稿
+                      </button>
+                      <button
+                        type="button"
+                        className="oak-ui-btn"
+                        disabled={busy || !selectedNotePath || !fbComment.trim()}
+                        onClick={() => void handleSubmitFeedback(false)}
+                        title="先记入待改队列，方便连续审阅完多篇后一键批量处理或等凌晨自动处理"
+                      >
+                        加入待改队列
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
 
-            {/* Card 2: Pending / Historical Feedback Queue */}
+            {/* Card 2: Pending / Historical Feedback Queue across all notes */}
             <div className="oak-ui-card">
               <div className="oak-ui-card-head">
                 <div className="oak-ui-card-title">
-                  <span>文章修改建议队列</span>
+                  <span>跨文章待改批注总队列</span>
                   <span className="oak-ui-badge">待处理 {pendingFeedbackCount}</span>
                 </div>
                 <div className="oak-ui-row">
@@ -1697,12 +2322,13 @@ export function ObsidianPanel({
                             <span className="oak-ui-badge oak-ui-mono">{fb.id}</span>
                             <span className="oak-ui-badge">{SCOPE_LABELS[fb.scope]}</span>
                             {fb.promoteToSpec ? (
-                              <span className="oak-ui-badge oak-ui-badge-warn">需沉淀规范</span>
+                              <span className="oak-ui-badge oak-ui-badge-warn">含规范提炼</span>
                             ) : null}
                             <button
                               type="button"
                               className="oak-ui-btn oak-ui-btn-sm oak-ui-mono"
                               onClick={() => jumpToReviewNote(fb.targetPath)}
+                              title="在上方阅读器中定位并打开该文章"
                             >
                               {fb.targetTitle || fb.targetPath}
                             </button>
@@ -1722,10 +2348,10 @@ export function ObsidianPanel({
                               type="button"
                               className="oak-ui-btn oak-ui-btn-sm"
                               disabled={busy}
-                              onClick={() => void handlePromoteFeedbackToSpecNow(fb)}
-                              title="直接把这条建议加入长期《编写规范》"
+                              onClick={() => void handleExtractSpecFromFeedback(fb)}
+                              title="让 DSH 从本条批注中抽象提炼通用规则存入「候选规范」，不会原样复制批注原文"
                             >
-                              沉淀进规范
+                              AI 提炼候选规范
                             </button>
                             <button
                               type="button"
@@ -1756,12 +2382,14 @@ export function ObsidianPanel({
               })()}
             </div>
 
-            {/* Card 3: Persistent Writing Conventions & User Preferences */}
+            {/* Card 3: Confirmed Active Persistent Writing Conventions */}
             <div className="oak-ui-card">
               <div className="oak-ui-card-head">
                 <div className="oak-ui-card-title">
-                  <span>长期《文档编写规范与用户偏好》</span>
-                  <span className="oak-ui-badge oak-ui-badge-ok">实时注入系统提示词</span>
+                  <span>已生效《文档编写规范与用户偏好》</span>
+                  <span className="oak-ui-badge oak-ui-badge-ok">
+                    已注入系统提示词 ({activeConventions.length})
+                  </span>
                 </div>
                 <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.writingSpec}>
                   在 Obsidian 打开 Writing_Spec.md
@@ -1769,11 +2397,11 @@ export function ObsidianPanel({
               </div>
 
               <div className="oak-ui-card-desc">
-                这里沉淀你的语气偏好、排版习惯和多次强调过的写作边界。修改后无需重启，下一轮对话与凌晨复盘立即生效；平时对话里你纠正过的习惯也会由 DSH 自动归入此处。
+                仅下方已确认启用的规范会实时注入 DSH 全局系统提示词（下一轮对话与凌晨复盘立即生效）。你在此处手动新增的规范直接生效；AI 自动提炼的规则一律先进入上方「候选规范」等你确认。
               </div>
 
               <div className="oak-ui-note-list">
-                {snapshot.collaboration.conventions.map((conv) => (
+                {activeConventions.map((conv) => (
                   <div key={conv.id} className="oak-ui-note-row">
                     {editingSpecId === conv.id ? (
                       <div style={{ display: "flex", flex: 1, gap: 6, flexWrap: "wrap" }}>
@@ -1874,7 +2502,7 @@ export function ObsidianPanel({
                   type="text"
                   className="oak-ui-input"
                   style={{ flex: 1, minWidth: 200 }}
-                  placeholder="+ 新增一条长期写作规范（例如：代码示例不超过 15 行；不写反问句）"
+                  placeholder="+ 手动新增一条立即生效的写作规范（例如：代码示例不超过 15 行；不写反问句）"
                   value={newSpecRule}
                   disabled={busy}
                   onChange={(e: ChangeEvent<HTMLInputElement>) => setNewSpecRule(e.target.value)}
@@ -1891,7 +2519,7 @@ export function ObsidianPanel({
                   disabled={busy || !newSpecRule.trim()}
                   onClick={() => void handleAddConvention()}
                 >
-                  添加规范
+                  添加并启用
                 </button>
               </div>
             </div>

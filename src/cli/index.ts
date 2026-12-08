@@ -39,11 +39,13 @@ import {
   removeWritingConvention,
   updateDocFeedback,
   updateQuestion,
+  updateWritingConvention,
   type FeedbackScope,
   type FeedbackStatus,
   type QuestionSource,
   type QuestionStatus,
   type WritingConventionCategory,
+  type WritingConventionStatus,
 } from "../core/collaboration.js";
 import {
   loadOrBootstrapConfig,
@@ -1088,9 +1090,12 @@ async function cmdSpec(sub: string | undefined, rawArgs: string[]): Promise<void
     args: rawArgs,
     options: {
       config: { type: "string" },
-      category: { type: "string", default: "tone" },
+      status: { type: "string" },
+      category: { type: "string" },
       rule: { type: "string" },
+      reason: { type: "string" },
       source: { type: "string" },
+      candidate: { type: "boolean", default: false },
       id: { type: "string" },
       json: { type: "boolean", default: false },
     },
@@ -1102,16 +1107,38 @@ async function cmdSpec(sub: string | undefined, rawArgs: string[]): Promise<void
   const op = sub ?? "list";
 
   if (op === "list") {
-    const items = await listWritingConventions(loaded.config, guard, backend);
+    const statusFilter =
+      values.status === "active" || values.status === "candidate"
+        ? (values.status as WritingConventionStatus)
+        : undefined;
+    const items = await listWritingConventions(
+      loaded.config,
+      guard,
+      backend,
+      statusFilter ? { status: statusFilter } : undefined
+    );
     process.stdout.write(`${JSON.stringify(items, null, 2)}\n`);
     return;
   }
   if (op === "add") {
     if (!values.rule) throw new Error("oak spec add 需传入 --rule");
     const res = await addWritingConvention(loaded.config, guard, backend, {
-      category: (values.category as WritingConventionCategory) ?? "tone",
+      category: (values.category as WritingConventionCategory | undefined) ?? "tone",
+      status: values.candidate ? "candidate" : "active",
       rule: values.rule,
+      reason: values.reason,
       source: values.source ?? "cli",
+    });
+    process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
+    return;
+  }
+  if (op === "approve") {
+    if (!values.id) throw new Error("oak spec approve 需传入 --id");
+    const res = await updateWritingConvention(loaded.config, guard, backend, {
+      id: values.id,
+      status: "active",
+      ...(values.category ? { category: values.category as WritingConventionCategory } : {}),
+      ...(values.rule ? { rule: values.rule } : {}),
     });
     process.stdout.write(`${JSON.stringify(res.item, null, 2)}\n`);
     return;

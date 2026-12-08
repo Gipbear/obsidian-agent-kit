@@ -54,6 +54,7 @@ import {
   type QuestionSource,
   type QuestionStatus,
   type WritingConventionCategory,
+  type WritingConventionStatus,
 } from "../core/collaboration.js";
 import {
   loadOrBootstrapConfig,
@@ -66,7 +67,7 @@ export const OAK_API_PATH = "/api/obsidian-agent-kit";
 
 export const NIGHTLY_SCHEDULE_MARKER = "[OAK-NIGHTLY-REVIEW]";
 export const NIGHTLY_SCHEDULE_TITLE = "每日工作会话复盘与今日待办生成";
-export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：读取长期编写规范、处理用户已回复的决策与待改文章批注，调用 oak_sessions_digest 汇总昨日全部会话，沉淀知识卡片、待用户拍板的问题及新发现的写作习惯，收尾昨日工作日记并预生成今日晨间日记（严守终态直述原则）。`;
+export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：读取已确认生效的长期编写规范、处理用户已回复的决策与待改文章批注，调用 oak_sessions_digest 汇总昨日全部会话，沉淀知识卡片、待用户拍板的问题及通用候选写作规范（严禁照搬单篇批注原文），收尾昨日工作日记并预生成今日晨间日记（严守终态直述原则）。`;
 
 export const OAK_DISPATCH_MARKER = "[OAK-DISPATCH]";
 
@@ -74,6 +75,11 @@ export interface OakReviewableNoteItem {
   relPosixPath: string;
   title: string;
   folder: string;
+  subFolder: string;
+  domain?: string;
+  status?: string;
+  tags?: string[];
+  snippet?: string;
   writable: boolean;
   mtimeMs: number;
   obsidianUri: string;
@@ -325,13 +331,97 @@ async function dispatchOneShotAgentTask(
   }
 }
 
+interface CachedNoteMeta {
+  mtimeMs: number;
+  title: string;
+  domain?: string;
+  status?: string;
+  tags?: string[];
+}
+
+const noteMetaCache = new Map<string, CachedNoteMeta>();
+
+function readCachedNoteMeta(absPath: string, relPosixPath: string, mtimeMs: number): CachedNoteMeta {
+  const cached = noteMetaCache.get(absPath);
+  if (cached && cached.mtimeMs === mtimeMs) {
+    return cached;
+  }
+  if (noteMetaCache.size > 10000) {
+    noteMetaCache.clear();
+  }
+  let title = path.posix.basename(relPosixPath, ".md");
+  let domain: string | undefined;
+  let status: string | undefined;
+  let tags: string[] | undefined;
+  try {
+    const raw = fs.readFileSync(absPath, "utf8");
+    const parsed = parseMarkdownNote(raw);
+    const h1 = parsed.body.match(/^#\s+(.+)$/m)?.[1]?.trim();
+    if (typeof parsed.frontmatter.title === "string" && parsed.frontmatter.title.trim()) {
+      title = parsed.frontmatter.title.trim();
+    } else if (h1) {
+      title = h1;
+    }
+    if (typeof parsed.frontmatter.domain === "string" && parsed.frontmatter.domain.trim()) {
+      domain = parsed.frontmatter.domain.trim();
+    }
+    if (typeof parsed.frontmatter.status === "string" && parsed.frontmatter.status.trim()) {
+      status = parsed.frontmatter.status.trim();
+    }
+    if (Array.isArray(parsed.frontmatter.tags)) {
+      const cleanTags = parsed.frontmatter.tags
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .map((t) => t.trim());
+      if (cleanTags.length > 0) tags = cleanTags;
+    }
+  } catch {
+    // ignore read race
+  }
+  const entry: CachedNoteMeta = {
+    mtimeMs,
+    title,
+    ...(domain ? { domain } : {}),
+    ...(status ? { status } : {}),
+    ...(tags ? { tags } : {}),
+  };
+  noteMetaCache.set(absPath, entry);
+  return entry;
+}
+
+function buildReviewableNoteItem(
+  vaultAbsPath: string,
+  guard: VaultSecurityGuard,
+  relPosixPath: string,
+  absPath: string,
+  mtimeMs: number,
+  snippet?: string
+): OakReviewableNoteItem {
+  const meta = readCachedNoteMeta(absPath, relPosixPath, mtimeMs);
+  const folder = relPosixPath.split("/")[0] ?? "";
+  const dirName = path.posix.dirname(relPosixPath);
+  const subFolder = dirName === "." ? "" : dirName;
+  return {
+    relPosixPath,
+    title: meta.title,
+    folder,
+    subFolder,
+    ...(meta.domain ? { domain: meta.domain } : {}),
+    ...(meta.status ? { status: meta.status } : {}),
+    ...(meta.tags ? { tags: meta.tags } : {}),
+    ...(snippet ? { snippet } : {}),
+    writable: guard.isWritableRelPath(relPosixPath),
+    mtimeMs,
+    obsidianUri: buildObsidianOpenUri(vaultAbsPath, relPosixPath),
+  };
+}
+
 async function computeVaultStats(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
   backend: ObsidianBackend,
   vaultAbsPath: string
 ): Promise<{ stats: OakVaultStats; reviewableNotes: OakReviewableNoteItem[] }> {
-  const listed = await listVaultNotes(guard, backend, { limit: 2000 });
+  const listed = await listVaultNotes(guard, backend, { limit: 20000 });
 
   const normDir = (d: string) => d.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   const dirs = {
@@ -401,33 +491,8 @@ async function computeVaultStats(
   candidatePaths.sort((a, b) => b.mtimeMs - a.mtimeMs);
   reviewCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  const readTitleMeta = (item: { relPosixPath: string; absPath: string }) => {
-    let title = path.posix.basename(item.relPosixPath, ".md");
-    let domain: string | undefined;
-    let status: string | undefined;
-    try {
-      const raw = fs.readFileSync(item.absPath, "utf8");
-      const parsed = parseMarkdownNote(raw);
-      const h1 = parsed.body.match(/^#\s+(.+)$/m)?.[1]?.trim();
-      if (typeof parsed.frontmatter.title === "string" && parsed.frontmatter.title.trim()) {
-        title = parsed.frontmatter.title.trim();
-      } else if (h1) {
-        title = h1;
-      }
-      if (typeof parsed.frontmatter.domain === "string") {
-        domain = parsed.frontmatter.domain;
-      }
-      if (typeof parsed.frontmatter.status === "string") {
-        status = parsed.frontmatter.status;
-      }
-    } catch {
-      // ignore read race
-    }
-    return { title, domain, status };
-  };
-
   const recentNotes: OakRecentNoteSummary[] = candidatePaths.slice(0, 10).map((item) => {
-    const meta = readTitleMeta(item);
+    const meta = readCachedNoteMeta(item.absPath, item.relPosixPath, item.mtimeMs);
     const folder = item.relPosixPath.split("/")[0] ?? "";
     return {
       relPosixPath: item.relPosixPath,
@@ -440,18 +505,12 @@ async function computeVaultStats(
     };
   });
 
-  const reviewableNotes: OakReviewableNoteItem[] = reviewCandidates.slice(0, 80).map((item) => {
-    const meta = readTitleMeta(item);
-    const folder = item.relPosixPath.split("/")[0] ?? "";
-    return {
-      relPosixPath: item.relPosixPath,
-      title: meta.title,
-      folder,
-      writable: guard.isWritableRelPath(item.relPosixPath),
-      mtimeMs: item.mtimeMs,
-      obsidianUri: buildObsidianOpenUri(vaultAbsPath, item.relPosixPath),
-    };
-  });
+  // 全量目录笔记元数据索引（基于 mtime 内存缓存，不再限制 80 篇）
+  const reviewableNotes: OakReviewableNoteItem[] = reviewCandidates
+    .slice(0, 5000)
+    .map((item) =>
+      buildReviewableNoteItem(vaultAbsPath, guard, item.relPosixPath, item.absPath, item.mtimeMs)
+    );
 
   return {
     stats: {
@@ -460,6 +519,137 @@ async function computeVaultStats(
       recentNotes,
     },
     reviewableNotes,
+  };
+}
+
+async function searchReviewableVaultNotes(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  vaultAbsPath: string,
+  options: { query: string; folder?: string; limit?: number }
+): Promise<{ totalMatched: number; notes: OakReviewableNoteItem[] }> {
+  const terms = options.query
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const folderPrefix = options.folder
+    ? options.folder.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
+    : "";
+  const limit = Math.min(Math.max(options.limit ?? 200, 1), 1000);
+
+  const listed = await listVaultNotes(guard, backend, { limit: 20000 });
+  const normDir = (d: string) => d.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const templatesDir = normDir(config.vault.dirs.templates);
+  const archiveDir = normDir(config.vault.dirs.archive);
+
+  const scored: Array<{ score: number; mtimeMs: number; item: OakReviewableNoteItem }> = [];
+
+  for (const note of listed.notes) {
+    const rel = note.relPosixPath;
+    if (isCollaborationLedgerPath(config, rel)) continue;
+    if (rel.startsWith(`${templatesDir}/`) || rel.startsWith(`${archiveDir}/`)) continue;
+    if (folderPrefix && rel !== folderPrefix && !rel.startsWith(`${folderPrefix}/`)) continue;
+
+    const absPath = path.join(vaultAbsPath, ...rel.split("/"));
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(absPath);
+    } catch {
+      continue;
+    }
+
+    const meta = readCachedNoteMeta(absPath, rel, st.mtimeMs);
+    if (terms.length === 0) {
+      scored.push({
+        score: 1,
+        mtimeMs: st.mtimeMs,
+        item: buildReviewableNoteItem(vaultAbsPath, guard, rel, absPath, st.mtimeMs),
+      });
+      continue;
+    }
+
+    const titleLower = meta.title.toLowerCase();
+    const pathLower = rel.toLowerCase();
+    const tagsLower = (meta.tags ?? []).join(" ").toLowerCase();
+
+    let rawBody = "";
+    let needBodyRead = false;
+    for (const term of terms) {
+      if (!titleLower.includes(term) && !pathLower.includes(term) && !tagsLower.includes(term)) {
+        needBodyRead = true;
+        break;
+      }
+    }
+
+    if (needBodyRead) {
+      try {
+        rawBody = fs.readFileSync(absPath, "utf8");
+      } catch {
+        continue;
+      }
+    }
+    const bodyLower = rawBody ? rawBody.toLowerCase() : "";
+
+    let allMatched = true;
+    let score = 0;
+    for (const term of terms) {
+      const inTitle = titleLower.includes(term);
+      const inPath = pathLower.includes(term);
+      const inTags = tagsLower.includes(term);
+      const inBody = bodyLower ? bodyLower.includes(term) : false;
+      if (!inTitle && !inPath && !inTags && !inBody) {
+        allMatched = false;
+        break;
+      }
+      if (inTitle) score += 12;
+      if (inTags) score += 7;
+      if (inPath) score += 5;
+      if (inBody) score += 3;
+    }
+
+    if (!allMatched) continue;
+
+    let snippet: string | undefined;
+    if (!rawBody) {
+      try {
+        rawBody = fs.readFileSync(absPath, "utf8");
+      } catch {
+        rawBody = "";
+      }
+    }
+    if (rawBody) {
+      const parsedBody = parseMarkdownNote(rawBody).body.replace(/\r\n/g, "\n");
+      const lowerClean = parsedBody.toLowerCase();
+      for (const term of terms) {
+        const idx = lowerClean.indexOf(term);
+        if (idx >= 0) {
+          const start = Math.max(0, idx - 24);
+          const end = Math.min(parsedBody.length, idx + term.length + 52);
+          const rawSnippet = parsedBody
+            .slice(start, end)
+            .replace(/\s+/g, " ")
+            .trim();
+          if (rawSnippet) {
+            snippet = `${start > 0 ? "…" : ""}${rawSnippet}${end < parsedBody.length ? "…" : ""}`;
+            break;
+          }
+        }
+      }
+    }
+
+    scored.push({
+      score,
+      mtimeMs: st.mtimeMs,
+      item: buildReviewableNoteItem(vaultAbsPath, guard, rel, absPath, st.mtimeMs, snippet),
+    });
+  }
+
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.mtimeMs - a.mtimeMs));
+  return {
+    totalMatched: scored.length,
+    notes: scored.slice(0, limit).map((s) => s.item),
   };
 }
 
@@ -494,7 +684,12 @@ export async function buildOakPanelSnapshot(
   let collaboration: OakCollaborationSnapshot = {
     questions: [],
     feedback: [],
-    conventions: DEFAULT_WRITING_CONVENTIONS.map((c) => ({ ...c, source: "builtin", createdAt: "" })),
+    conventions: DEFAULT_WRITING_CONVENTIONS.map((c) => ({
+      ...c,
+      status: "active" as const,
+      source: "builtin",
+      createdAt: "",
+    })),
     reviewableNotes: [],
     uris: {
       questions: buildObsidianOpenUri(resolvedVaultPath, ledgerPaths.questionsRelPath),
@@ -729,17 +924,48 @@ export async function dispatchOakPanelAction(
           (typeof parsed.frontmatter.title === "string" && parsed.frontmatter.title.trim()) ||
           h1 ||
           path.posix.basename(resolved.relPosixPath, ".md");
+        const status =
+          typeof parsed.frontmatter.status === "string" && parsed.frontmatter.status.trim()
+            ? parsed.frontmatter.status.trim()
+            : undefined;
+        const domain =
+          typeof parsed.frontmatter.domain === "string" && parsed.frontmatter.domain.trim()
+            ? parsed.frontmatter.domain.trim()
+            : undefined;
         return {
           status: 200,
           body: {
             ok: true,
             relPosixPath: resolved.relPosixPath,
             title,
+            ...(status ? { status } : {}),
+            ...(domain ? { domain } : {}),
             content,
             writable: guard.isWritableRelPath(resolved.relPosixPath),
             obsidianUri: buildObsidianOpenUri(loaded.resolvedVaultPath, resolved.relPosixPath),
           },
         };
+      }
+
+      case "noteSearch": {
+        const query = typeof payload.query === "string" ? payload.query : "";
+        const folder = typeof payload.folder === "string" ? payload.folder : undefined;
+        const limit =
+          typeof payload.limit === "number" && Number.isFinite(payload.limit) ? payload.limit : 200;
+        const loaded = loadOrBootstrapConfig(configPath);
+        if (!fs.existsSync(loaded.resolvedVaultPath)) {
+          return { status: 200, body: { ok: true, totalMatched: 0, notes: [] } };
+        }
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const res = await searchReviewableVaultNotes(
+          loaded.config,
+          guard,
+          backend,
+          loaded.resolvedVaultPath,
+          { query, folder, limit }
+        );
+        return { status: 200, body: { ok: true, ...res } };
       }
 
       case "noteSaveContent": {
@@ -848,6 +1074,7 @@ export async function dispatchOakPanelAction(
           const specRes = await addWritingConvention(loaded.config, guard, backend, {
             category: cat,
             rule: customRule,
+            status: "active",
             source: `feedback:${added.item.id}`,
           });
           conventions = specRes.all;
@@ -857,7 +1084,11 @@ export async function dispatchOakPanelAction(
           | { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }
           | undefined;
         if (runNow) {
-          const prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，立即处理文章批注 ${added.item.id}（目标文档：\`${added.item.targetPath}\`，维度：${added.item.scope}，修改建议：${added.item.comment}，沉淀规范：${added.item.promoteToSpec ? "是" : "否"}）：先调用 oak_conventions 读取长期编写规范，再用 oak_note_read 读取全文并按建议修改落盘；若需沉淀规范且尚未写入则调用 oak_conventions add 补充一条通用规则；最后调用 oak_feedback mark_applied 标记 ${added.item.id} 已完成。`;
+          const specHint =
+            added.item.promoteToSpec && !customRule
+              ? `；并从本条修改意见中抽象提炼一条脱离单篇具体段落/名词的通用写作规则（切勿照搬单篇批注原文），调用 oak_conventions（action="add", source="feedback:${added.item.id}", reason="提炼自对《${added.item.targetTitle || added.item.targetPath}》的修改批注"）存入候选规范供用户审核确认`
+              : "";
+          const prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，立即处理文章批注 ${added.item.id}（目标文档：\`${added.item.targetPath}\`，维度：${added.item.scope}，修改建议：${added.item.comment}，提炼候选规范：${added.item.promoteToSpec ? "是" : "否"}）：先调用 oak_conventions 读取已生效的长期编写规范，再用 oak_note_read 读取全文并按建议修改落盘${specHint}；最后调用 oak_feedback mark_applied 标记 ${added.item.id} 已完成。`;
           dispatched = await dispatchOneShotAgentTask(
             ctx,
             `按批注改稿：${added.item.targetTitle || added.item.targetPath}`,
@@ -875,6 +1106,31 @@ export async function dispatchOakPanelAction(
             ...(dispatched ? { dispatched } : {}),
           },
         };
+      }
+
+      case "feedbackExtractSpec": {
+        const id = typeof payload.id === "string" ? payload.id.trim() : "";
+        if (!id) {
+          return { status: 400, body: { error: "id 不能为空" } };
+        }
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const updated = await updateDocFeedback(loaded.config, guard, backend, {
+          id,
+          promoteToSpec: true,
+        });
+        const item = updated.item;
+        const prompt = `${OAK_DISPATCH_MARKER} 请根据用户在文档《${item.targetTitle || item.targetPath}》（路径：\`${item.targetPath}\`，维度：${item.scope}）中提出的修改意见：「${item.comment}」，先调用 oak_conventions（action="list"）检查是否已有同类规则，必要时调用 oak_note_read 了解上下文，理解用户背后的通用写作偏好并抽象提炼为一句**脱离单篇具体段落号或业务细节、可跨文档复用的通用写作规则**（严禁直接照搬原话，也不要将纯单篇事实纠错强行泛化），然后调用 oak_conventions（action="add", category=..., rule=..., source="feedback:${item.id}", reason="提炼自《${item.targetTitle || item.targetPath}》批注 ${item.id}"）存入候选规范供用户审核确认。`;
+        const dispatched = await dispatchOneShotAgentTask(
+          ctx,
+          `提炼候选编写规范：${item.id}`,
+          prompt
+        );
+        if (!dispatched.scheduled) {
+          return { status: 503, body: { error: dispatched.error ?? "无法创建后台规范提炼会话" } };
+        }
+        return { status: 200, body: { ok: true, item, feedback: updated.all, dispatched } };
       }
 
       case "feedbackUpdate": {
@@ -921,15 +1177,20 @@ export async function dispatchOakPanelAction(
           payload.category === "format" || payload.category === "content" || payload.category === "ban"
             ? payload.category
             : "tone";
+        const status: WritingConventionStatus =
+          payload.status === "candidate" ? "candidate" : "active";
         const rule = typeof payload.rule === "string" ? payload.rule : "";
         const source = typeof payload.source === "string" ? payload.source : "manual";
+        const reason = typeof payload.reason === "string" ? payload.reason : undefined;
         const loaded = loadOrBootstrapConfig(configPath);
         const guard = new VaultSecurityGuard(loaded.config);
         const { backend } = await resolveBackend(loaded.config, guard);
         const res = await addWritingConvention(loaded.config, guard, backend, {
           category,
+          status,
           rule,
           source,
+          reason,
         });
         return {
           status: 200,
@@ -949,11 +1210,22 @@ export async function dispatchOakPanelAction(
           payload.category === "ban"
             ? (payload.category as WritingConventionCategory)
             : undefined;
+        const status =
+          payload.status === "active" || payload.status === "candidate"
+            ? (payload.status as WritingConventionStatus)
+            : undefined;
         const rule = typeof payload.rule === "string" ? payload.rule : undefined;
+        const reason = typeof payload.reason === "string" ? payload.reason : undefined;
         const loaded = loadOrBootstrapConfig(configPath);
         const guard = new VaultSecurityGuard(loaded.config);
         const { backend } = await resolveBackend(loaded.config, guard);
-        const res = await updateWritingConvention(loaded.config, guard, backend, { id, category, rule });
+        const res = await updateWritingConvention(loaded.config, guard, backend, {
+          id,
+          category,
+          status,
+          rule,
+          reason,
+        });
         return { status: 200, body: { ok: true, item: res.item, conventions: res.all } };
       }
 
@@ -975,17 +1247,17 @@ export async function dispatchOakPanelAction(
         const feedbackId = typeof payload.feedbackId === "string" ? payload.feedbackId.trim() : "";
 
         let title = "处理工作台决策与文章修改意见";
-        let prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，立即读取并处理工作台中所有待处理的文章批注（oak_feedback status=pending）与用户已回复待落地的决策问题（oak_questions status=unhandled_resolved），遵循《文档编写规范》完成改稿、沉淀需长期保留的规范，并分别标记 mark_applied / mark_handled。`;
+        let prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，立即读取并处理工作台中所有待处理的文章批注（oak_feedback status=pending）与用户已回复待落地的决策问题（oak_questions status=unhandled_resolved），遵循已生效《文档编写规范》完成改稿，对标记 promoteToSpec 的意见抽象提炼脱离上下文的通用规则写入候选规范（oak_conventions add，禁止照搬原话），并分别标记 mark_applied / mark_handled。`;
 
         if (feedbackId) {
           title = `处理文章批注 ${feedbackId}`;
-          prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，读取并处理文章批注 ${feedbackId}（调用 oak_feedback list 查看详情），按用户建议与长期《文档编写规范》修改对应文档落盘，如需沉淀规范则调用 oak_conventions add，完成后调用 oak_feedback mark_applied。`;
+          prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，读取并处理文章批注 ${feedbackId}（调用 oak_feedback list 查看详情），按用户建议与已生效《文档编写规范》修改对应文档落盘；若需沉淀规范，请抽象提炼脱离具体文章细节的通用规则调用 oak_conventions add 存入候选规范（禁止照搬原话），完成后调用 oak_feedback mark_applied。`;
         } else if (mode === "questions") {
           title = "落地工作台已回复决策";
           prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_questions（action="list", status="unhandled_resolved"）读取用户刚刚回复拍板的全部问题，将决策同步更新到关联文档和今日工作日记，最后逐条调用 oak_questions（action="mark_handled"）标记闭环。`;
         } else if (mode === "feedback") {
           title = "批量处理待改文章批注";
-          prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_feedback（action="list", status="pending"）读取全部待改文章批注，逐篇读取并按建议修改落盘，将勾选了 promoteToSpec 的偏好提炼进 oak_conventions，完成后逐条调用 oak_feedback（action="mark_applied"）。`;
+          prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_feedback（action="list", status="pending"）读取全部待改文章批注，逐篇读取并按建议修改落盘；对勾选了 promoteToSpec 的意见抽象提炼脱离单篇上下文的通用规则写入候选规范（oak_conventions add，禁止照搬原话），完成后逐条调用 oak_feedback（action="mark_applied"）。`;
         }
 
         const dispatched = await dispatchOneShotAgentTask(ctx, title, prompt);

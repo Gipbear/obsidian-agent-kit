@@ -1285,21 +1285,32 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       expect(livePrompt1).toContain("超过 5 万行一律走异步任务并推飞书通知");
       expect(livePrompt1).toContain("终态直述");
 
-      // 2. User reads the card in the panel & submits revision feedback with promoteToSpec + customRule + runNow
+      // 2. Full-text noteSearch finds articles by body content & returns snippet + subFolder without 80-note cap
+      const searchRes = await dispatchOakPanelAction(mockCtx, "noteSearch", {
+        configPath: cfgFile,
+        query: "proxy_read_timeout",
+      });
+      expect(searchRes.status).toBe(200);
+      expect((searchRes.body as any).totalMatched).toBe(1);
+      expect((searchRes.body as any).notes[0].relPosixPath).toBe(card.relPosixPath);
+      expect((searchRes.body as any).notes[0].subFolder).toBe("40_AI_Drafts/Dev");
+      expect((searchRes.body as any).notes[0].snippet).toContain("proxy_read_timeout");
+
+      // 3. User reads the card in the panel & submits revision feedback with promoteToSpec + runNow
       const readRes = await dispatchOakPanelAction(mockCtx, "noteRead", {
         configPath: cfgFile,
         relPosixPath: card.relPosixPath,
       });
       expect(readRes.status).toBe(200);
+      expect((readRes.body as any).status).toBe("draft");
       expect((readRes.body as any).content).toContain("## 做法 / 要点");
 
       const fbRes = await dispatchOakPanelAction(mockCtx, "feedbackAdd", {
         configPath: cfgFile,
         targetPath: card.relPosixPath,
         scope: "format",
-        comment: "代码块控制在 10 行以内，并写明 Nginx 具体配置项名称",
+        comment: "把第 3 段代码压缩到 10 行以内，并写明 Nginx 具体配置项名称",
         promoteToSpec: true,
-        customRule: "卡片中的代码示例一律控制在 10 行以内，只保留关键配置行。",
         runNow: true,
       });
       expect(fbRes.status).toBe(200);
@@ -1308,7 +1319,35 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       expect(createdTasks).toHaveLength(1);
       expect(createdTasks[0].prompt).toContain("[OAK-DISPATCH]");
 
-      // 3. The new custom writing convention is deduplicated on repeat add and immediately reflected in live systemPrompt!
+      // 4. AI distills a generalized candidate rule via oak_conventions -> lands in status="candidate" (NOT injected yet!)
+      const aiSpecRaw = await registeredTools.get("oak_conventions")!.execute({
+        action: "add",
+        category: "format",
+        rule: "技术卡片中的配置与代码示例控制在 10 行以内，只保留关键行。",
+        source: `feedback:${fbBody.item.id}`,
+        reason: `提炼自《网关超时排查》批注 ${fbBody.item.id}`,
+        configPath: cfgFile,
+      });
+      const aiSpec = JSON.parse(aiSpecRaw);
+      expect(aiSpec.pendingUserApproval).toBe(true);
+      expect(aiSpec.item.status).toBe("candidate");
+
+      // Candidate rule MUST NOT be injected into live systemPrompt before user confirmation!
+      const livePromptBeforeApprove = registeredPromptSection.text();
+      expect(livePromptBeforeApprove).not.toContain("技术卡片中的配置与代码示例控制在 10 行以内");
+
+      // User reviews & tweaks wording slightly, then clicks "确认启用" (conventionUpdate status="active")
+      const approveRes = await dispatchOakPanelAction(mockCtx, "conventionUpdate", {
+        configPath: cfgFile,
+        id: aiSpec.item.id,
+        category: "format",
+        rule: "卡片中的代码示例一律控制在 10 行以内，只保留关键配置行。",
+        status: "active",
+      });
+      expect(approveRes.status).toBe(200);
+      expect((approveRes.body as any).item.status).toBe("active");
+
+      // Deduplicated on repeat add and now immediately reflected in live systemPrompt!
       const dupSpec = await dispatchOakPanelAction(mockCtx, "conventionAdd", {
         configPath: cfgFile,
         category: "format",
@@ -1318,6 +1357,15 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
 
       const livePrompt2 = registeredPromptSection.text();
       expect(livePrompt2).toContain("卡片中的代码示例一律控制在 10 行以内");
+
+      // feedbackExtractSpec dispatches AI extraction task without copying raw comment into conventions
+      const extractRes = await dispatchOakPanelAction(mockCtx, "feedbackExtractSpec", {
+        configPath: cfgFile,
+        id: fbBody.item.id,
+      });
+      expect(extractRes.status).toBe(200);
+      expect((extractRes.body as any).dispatched?.scheduled).toBe(true);
+      expect(registeredPromptSection.text()).not.toContain("把第 3 段代码压缩到 10 行以内");
 
       // Mark question handled & feedback applied via native tools -> unhandled decision disappears from prompt
       await registeredTools.get("oak_questions")!.execute({

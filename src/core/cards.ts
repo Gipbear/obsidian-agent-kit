@@ -147,6 +147,7 @@ export function renderStructuredCardMarkdown(
     created: createdDate,
     domain: input.domain,
     kind: input.kind,
+    status: "draft",
     ...(input.domain === "dev" && input.stack && input.stack.length > 0
       ? { stack: input.stack }
       : {}),
@@ -273,6 +274,10 @@ export async function saveValidatedRawCard(
         : input.domain === "dev"
           ? "troubleshooting"
           : "sop",
+    status:
+      typeof frontmatter.status === "string" && frontmatter.status.trim().length > 0
+        ? frontmatter.status
+        : "draft",
     ...frontmatter,
     ai_assisted: true,
   };

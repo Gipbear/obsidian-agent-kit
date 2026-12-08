@@ -1,6 +1,7 @@
 import type {
   OakNightlyScheduleState,
   OakPanelSnapshot,
+  OakReviewableNoteItem,
 } from "../adapters/dsh-api.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import type {
@@ -12,6 +13,7 @@ import type {
   QuestionSource,
   QuestionStatus,
   WritingConventionCategory,
+  WritingConventionStatus,
 } from "../core/collaboration.js";
 import type { DailyNoteSnapshot } from "../core/daily.js";
 
@@ -141,11 +143,25 @@ export const oakClientApi = {
     ok: boolean;
     relPosixPath: string;
     title: string;
+    status?: string;
+    domain?: string;
     content: string;
     writable: boolean;
     obsidianUri: string;
   }> {
     return callOakAction("noteRead", { relPosixPath });
+  },
+
+  searchNotes(params: {
+    query: string;
+    folder?: string;
+    limit?: number;
+  }): Promise<{
+    ok: boolean;
+    totalMatched: number;
+    notes: OakReviewableNoteItem[];
+  }> {
+    return callOakAction("noteSearch", params);
   },
 
   saveNoteContent(params: {
@@ -196,6 +212,15 @@ export const oakClientApi = {
     return callOakAction("feedbackAdd", params);
   },
 
+  extractSpecFromFeedback(id: string): Promise<{
+    ok: boolean;
+    item: OakDocFeedbackItem;
+    feedback: OakDocFeedbackItem[];
+    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+  }> {
+    return callOakAction("feedbackExtractSpec", { id });
+  },
+
   updateFeedback(params: {
     id: string;
     status?: FeedbackStatus;
@@ -212,7 +237,9 @@ export const oakClientApi = {
 
   addConvention(params: {
     category: WritingConventionCategory;
+    status?: WritingConventionStatus;
     rule: string;
+    reason?: string;
     source?: string;
   }): Promise<{
     ok: boolean;
@@ -226,7 +253,9 @@ export const oakClientApi = {
   updateConvention(params: {
     id: string;
     category?: WritingConventionCategory;
+    status?: WritingConventionStatus;
     rule?: string;
+    reason?: string;
   }): Promise<{ ok: boolean; item: OakWritingConvention; conventions: OakWritingConvention[] }> {
     return callOakAction("conventionUpdate", params);
   },

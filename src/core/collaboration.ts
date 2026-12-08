@@ -47,12 +47,15 @@ export interface OakDocFeedbackItem {
 }
 
 export type WritingConventionCategory = "tone" | "format" | "content" | "ban";
+export type WritingConventionStatus = "active" | "candidate";
 
 export interface OakWritingConvention {
   id: string;
   category: WritingConventionCategory;
+  status: WritingConventionStatus;
   rule: string;
   source: string;
+  reason?: string;
   createdAt: string;
 }
 
@@ -727,13 +730,19 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   const items: OakWritingConvention[] = [];
   let currentCat: WritingConventionCategory = "tone";
+  let sectionIsCandidate = false;
   let autoIdx = 1;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith("## ")) {
-      const cat = classifySpecHeading(trimmed);
-      if (cat) currentCat = cat;
+      if (/候选规范|待确认|candidate/i.test(trimmed)) {
+        sectionIsCandidate = true;
+      } else {
+        sectionIsCandidate = false;
+        const cat = classifySpecHeading(trimmed);
+        if (cat) currentCat = cat;
+      }
       continue;
     }
     if (!trimmed.startsWith("- ") && !trimmed.startsWith("* ")) continue;
@@ -742,7 +751,7 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
     const rest = trimmed.slice(2).trim();
     if (!rest) continue;
 
-    // Supports `- [S-20261207-01] 规则正文 <!-- source:manual | created:2026-12-07 18:00 -->`
+    // Supports `- [S-20261207-01] 规则正文 <!-- status:active | category:tone | source:manual | reason:... | created:... -->`
     // and also plain hand-edited bullets `- 我手写的一条新规矩` in Obsidian!
     let id = "";
     let bodyText = rest;
@@ -754,24 +763,46 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
       id = `S-MANUAL-${String(autoIdx++).padStart(2, "0")}`;
     }
 
+    let status: WritingConventionStatus = sectionIsCandidate ? "candidate" : "active";
+    let itemCat: WritingConventionCategory = currentCat;
     let source = "manual";
+    let reason: string | undefined;
     let createdAt = "";
     const metaMatch = /\s*<!--\s*([^>]+?)\s*-->$/.exec(bodyText);
     if (metaMatch) {
       bodyText = bodyText.slice(0, metaMatch.index).trim();
       const parts = metaMatch[1]!.split("|").map((p) => p.trim());
       for (const part of parts) {
-        if (part.startsWith("source:")) source = part.slice("source:".length).trim() || "manual";
-        if (part.startsWith("created:")) createdAt = part.slice("created:".length).trim();
+        if (part.startsWith("status:")) {
+          const st = part.slice("status:".length).trim();
+          if (st === "candidate" || st === "active") status = st;
+        } else if (part.startsWith("category:")) {
+          const catVal = part.slice("category:".length).trim();
+          if (catVal === "tone" || catVal === "format" || catVal === "content" || catVal === "ban") {
+            itemCat = catVal;
+          }
+        } else if (part.startsWith("source:")) {
+          source = part.slice("source:".length).trim() || "manual";
+        } else if (part.startsWith("reason:")) {
+          const r = part.slice("reason:".length).trim();
+          if (r) reason = r;
+        } else if (part.startsWith("created:")) {
+          createdAt = part.slice("created:".length).trim();
+        }
       }
     }
+
+    // Strip optional visual prefix `[待确认]` if user or serializer added it
+    bodyText = bodyText.replace(/^\[待确认\]\s*/, "").trim();
 
     if (bodyText) {
       items.push({
         id,
-        category: currentCat,
+        category: itemCat,
+        status,
         rule: bodyText,
         source,
+        ...(reason ? { reason } : {}),
         createdAt,
       });
     }
@@ -781,17 +812,48 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
 }
 
 export function serializeWritingSpecMarkdown(items: OakWritingConvention[]): string {
+  const candidates = items.filter((i) => i.status === "candidate");
+  const activeItems = items.filter((i) => i.status !== "candidate");
   const categories: WritingConventionCategory[] = ["tone", "format", "content", "ban"];
   const sections: string[] = [];
 
+  const sanitizeMetaVal = (val: string): string => singleLine(val).replace(/\|/g, "/").replace(/-->/g, "");
+
+  const candidateRendered =
+    candidates.length > 0
+      ? candidates
+          .map((item) => {
+            const metaParts = [
+              "status:candidate",
+              `category:${item.category}`,
+              `source:${sanitizeMetaVal(item.source || "agent")}`,
+            ];
+            if (item.reason) metaParts.push(`reason:${sanitizeMetaVal(item.reason)}`);
+            if (item.createdAt) metaParts.push(`created:${sanitizeMetaVal(item.createdAt)}`);
+            return `- [${item.id}] ${singleLine(item.rule)} <!-- ${metaParts.join(" | ")} -->`;
+          })
+          .join("\n")
+      : "- _暂无待确认候选规范_";
+
+  sections.push(
+    [
+      "## 候选规范（待确认启用）",
+      "",
+      "> 以下规则由 DSH 从你的文章批注或对话纠正中提炼，**在你点击「确认启用」前不会注入全局系统提示词**。",
+      "",
+      candidateRendered,
+    ].join("\n")
+  );
+
   for (const cat of categories) {
-    const group = items.filter((i) => i.category === cat);
+    const group = activeItems.filter((i) => i.category === cat);
     const rendered =
       group.length > 0
         ? group
             .map((item) => {
-              const metaParts = [`source:${item.source || "manual"}`];
-              if (item.createdAt) metaParts.push(`created:${item.createdAt}`);
+              const metaParts = ["status:active", `source:${sanitizeMetaVal(item.source || "manual")}`];
+              if (item.reason) metaParts.push(`reason:${sanitizeMetaVal(item.reason)}`);
+              if (item.createdAt) metaParts.push(`created:${sanitizeMetaVal(item.createdAt)}`);
               return `- [${item.id}] ${singleLine(item.rule)} <!-- ${metaParts.join(" | ")} -->`;
             })
             .join("\n")
@@ -802,7 +864,7 @@ export function serializeWritingSpecMarkdown(items: OakWritingConvention[]): str
   const body = [
     "# 文档编写规范与用户偏好",
     "",
-    "> 本文件沉淀你日常强调的语气、排版、事实核验习惯与高频踩坑禁忌。DSH 会在每次对话组装系统提示词与凌晨复盘时实时读取本规范，在面板或 Obsidian 中直接增删立即可生效。",
+    "> 本文件沉淀你日常强调的语气、排版、事实核验习惯与高频踩坑禁忌。仅下方正式分类中的生效规范（`status:active`）会实时注入 DSH 系统提示词；AI 自动提炼的规则先进入「候选规范」，经你在面板确认后再正式生效。",
     "",
     sections.join("\n\n"),
   ].join("\n");
@@ -821,6 +883,7 @@ export function buildDefaultWritingSpecMarkdown(): string {
   return serializeWritingSpecMarkdown(
     DEFAULT_WRITING_CONVENTIONS.map((item) => ({
       ...item,
+      status: "active" as const,
       source: "builtin",
       createdAt,
     }))
@@ -830,22 +893,30 @@ export function buildDefaultWritingSpecMarkdown(): string {
 export async function listWritingConventions(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
-  backend: ObsidianBackend
+  backend: ObsidianBackend,
+  options?: { status?: WritingConventionStatus }
 ): Promise<OakWritingConvention[]> {
   const { writingSpecRelPath } = getLedgerRelPaths(config);
+  let all: OakWritingConvention[];
   if (!(await backend.exists(writingSpecRelPath))) {
-    const seeded = DEFAULT_WRITING_CONVENTIONS.map((c) => ({
+    const seeded: OakWritingConvention[] = DEFAULT_WRITING_CONVENTIONS.map((c) => ({
       ...c,
+      status: "active",
       source: "builtin",
       createdAt: nowReadableTime(),
     }));
     const md = serializeWritingSpecMarkdown(seeded);
     guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
     await backend.writeNote(writingSpecRelPath, md);
-    return seeded;
+    all = seeded;
+  } else {
+    const raw = await backend.readNote(writingSpecRelPath);
+    all = parseWritingSpecMarkdown(raw);
   }
-  const raw = await backend.readNote(writingSpecRelPath);
-  return parseWritingSpecMarkdown(raw);
+  if (options?.status) {
+    return all.filter((item) => item.status === options.status);
+  }
+  return all;
 }
 
 async function saveWritingConventions(
@@ -873,26 +944,43 @@ export async function addWritingConvention(
   input: {
     category: WritingConventionCategory;
     rule: string;
+    status?: WritingConventionStatus;
     source?: string;
+    reason?: string;
   }
 ): Promise<{ item: OakWritingConvention; all: OakWritingConvention[]; deduplicated: boolean }> {
   const cleanRule = singleLine(input.rule);
   if (!cleanRule) {
     throw new Error("编写规范内容不能为空");
   }
+  const desiredStatus: WritingConventionStatus = input.status ?? "active";
   const all = await listWritingConventions(config, guard, backend);
   const targetNorm = normalizeRuleForDedup(cleanRule);
 
-  const duplicate = all.find((existing) => normalizeRuleForDedup(existing.rule) === targetNorm);
-  if (duplicate) {
-    return { item: duplicate, all, deduplicated: true };
+  const dupIdx = all.findIndex((existing) => normalizeRuleForDedup(existing.rule) === targetNorm);
+  if (dupIdx >= 0) {
+    const existing = all[dupIdx]!;
+    // 若已存在候选规范，而用户手动以 active 添加了相同规则，则直接升级为正式生效
+    if (existing.status === "candidate" && desiredStatus === "active") {
+      const promoted: OakWritingConvention = {
+        ...existing,
+        status: "active",
+        category: input.category || existing.category,
+      };
+      all[dupIdx] = promoted;
+      await saveWritingConventions(config, guard, backend, all);
+      return { item: promoted, all, deduplicated: true };
+    }
+    return { item: existing, all, deduplicated: true };
   }
 
   const item: OakWritingConvention = {
     id: allocateNextId("S", all.map((x) => x.id)),
     category: input.category,
+    status: desiredStatus,
     rule: cleanRule,
     source: input.source?.trim() || "manual",
+    ...(input.reason?.trim() ? { reason: singleLine(input.reason) } : {}),
     createdAt: nowReadableTime(),
   };
 
@@ -908,7 +996,9 @@ export async function updateWritingConvention(
   input: {
     id: string;
     category?: WritingConventionCategory;
+    status?: WritingConventionStatus;
     rule?: string;
+    reason?: string;
   }
 ): Promise<{ item: OakWritingConvention; all: OakWritingConvention[] }> {
   const all = await listWritingConventions(config, guard, backend);
@@ -916,11 +1006,18 @@ export async function updateWritingConvention(
   if (idx < 0) {
     throw new Error(`未找到编写规范条目: ${input.id}`);
   }
+  const current = all[idx]!;
   const updated: OakWritingConvention = {
-    ...all[idx]!,
+    ...current,
     ...(input.category ? { category: input.category } : {}),
+    ...(input.status ? { status: input.status } : {}),
     ...(input.rule !== undefined && singleLine(input.rule) ? { rule: singleLine(input.rule) } : {}),
   };
+  if (input.reason !== undefined) {
+    const cleanReason = singleLine(input.reason);
+    if (cleanReason) updated.reason = cleanReason;
+    else delete updated.reason;
+  }
   all[idx] = updated;
   await saveWritingConventions(config, guard, backend, all);
   return { item: updated, all };
@@ -945,12 +1042,13 @@ export function renderPromptConventionsBlock(
   conventions: OakWritingConvention[],
   unhandledResolvedQuestions: OakQuestionItem[] = []
 ): string {
+  const activeConventions = conventions.filter((c) => c.status !== "candidate");
   const lines: string[] = [
-    "# Obsidian 知识沉淀与文档编写规范（用户长期偏好，必须遵守）",
+    "# Obsidian 知识沉淀与文档编写规范（用户已确认偏好，必须遵守）",
     "",
   ];
 
-  if (conventions.length > 0) {
+  if (activeConventions.length > 0) {
     const groups: Array<{ key: WritingConventionCategory; label: string }> = [
       { key: "tone", label: "语气与表达" },
       { key: "format", label: "格式与排版" },
@@ -958,7 +1056,7 @@ export function renderPromptConventionsBlock(
       { key: "ban", label: "明确禁止" },
     ];
     for (const g of groups) {
-      const items = conventions.filter((c) => c.category === g.key);
+      const items = activeConventions.filter((c) => c.category === g.key);
       if (items.length === 0) continue;
       lines.push(`**${g.label}**：`);
       for (const item of items) {
@@ -979,8 +1077,8 @@ export function renderPromptConventionsBlock(
 
   lines.push(
     "**协同闭环规则**：",
-    "- 当遇到需要用户拍板的方案分叉或待确认业务口径（且不阻塞当前手头推进）时，调用 `oak_questions`（`action: \"add\"`）记入待决策台账，方便用户在工作台统一拍板。",
-    "- 当用户在对话或审阅中纠正文档语气、格式结构，或第二次强调某类写作习惯时，主动调用 `oak_conventions`（`action: \"add\"`）将其沉淀为长期编写规范，避免下次重复犯错。"
+    "- 当遇到需要用户拍板的方案分叉或待确认口径（且不阻塞当前推进）时，调用 `oak_questions`（`action: \"add\"`）记入待决策台账，方便用户在工作台统一拍板。",
+    "- 当用户在审阅批注中要求沉淀规范，或在对话中反复强调某类语气/格式习惯时，将其抽象提炼为**脱离具体文章上下文的通用规则**（切勿原样照搬单篇批注原话，也不要把单篇事实修改过度泛化），调用 `oak_conventions`（`action: \"add\"`）存入「候选规范」，待用户在面板确认后正式生效。"
   );
 
   return lines.join("\n");

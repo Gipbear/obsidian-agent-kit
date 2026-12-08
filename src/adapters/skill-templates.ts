@@ -320,17 +320,17 @@ ${oakCmd} init --vault "~/Documents/Obsidian Vault"
 ## 模式 B：执行复盘（凌晨定时触发或用户手动执行 \`/nightly-review\`）
 
 ### 第 0 步：先对齐规范并消化用户在工作台留下的反馈
-1. 调用 \`oak_conventions\`（\`action: "list"\`）读取用户长期《文档编写规范》，后续所有日记与卡片**必须逐条遵守**。
-2. 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）：若存在用户提交的待处理文章修改建议，逐条读取目标笔记（\`oak_note_read\`），按建议修改后落盘（可写目录直接 \`oak_note_write\`/\`oak_note_update\`；只读保护目录另存到 \`40_AI_Drafts/\`），若 \`promoteToSpec === true\` 则提炼一条通用规则写入 \`oak_conventions\`（\`action: "add"\`），最后调用 \`oak_feedback\`（\`action: "mark_applied"\`）标记完成。
+1. 调用 \`oak_conventions\`（\`action: "list"\`）读取用户已确认生效的 \`activeItems\`，后续所有日记与卡片**必须逐条遵守**（同时查看 \`candidateItems\` 避免重复提议相同候选规范）。
+2. 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）：若存在用户提交的待处理文章修改建议，逐条读取目标笔记（\`oak_note_read\`），按建议修改后落盘（可写目录直接 \`oak_note_write\`/\`oak_note_update\`；只读保护目录另存到 \`40_AI_Drafts/\`）。若 \`promoteToSpec === true\`，将该具体意见**抽象提炼为一条脱离单篇上下文的通用写作规则**（绝不照搬带段落号/具体名词的批注原话，也不把单篇事实纠错过度泛化），调用 \`oak_conventions\`（\`action: "add"\`，附上 \`reason\` 说明提炼自哪条批注）存入「候选规范」待用户早上确认，最后调用 \`oak_feedback\`（\`action: "mark_applied"\`）标记完成。
 3. 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）：若用户已在工作台回复拍板了问题，将拍板结论同步到关联文档或今日待办/备忘中，并调用 \`oak_questions\`（\`action: "mark_handled"\`）标记已落地。
 
 ### 第 1 步：拉取跨工作区会话摘要
 调用 \`oak_sessions_digest\`（凌晨运行时不传 \`date\` 默认自动汇总昨天 \`04:00\` 至今天 \`04:00\` 窗口内的本机 + 远程 \`dsh-remote\` 全部活跃会话；若用户在白天手动说“复盘今天”，则传当天 \`date\`）。
 - 若 \`activeSessionsCount === 0\`（昨天无任何实质对话）：在完成第 0 步的批注/决策消化后直接简短回复“昨日无活跃研发会话，跳过自动日记写入”即可结束。
 
-### 第 2 步：沉淀知识卡片、用户写作习惯与待决策问题
-1. **沉淀知识卡片**：若昨日会话真正定位解决了有复用价值的 Bug、技术机制或工作打法，先 \`oak_vault_search\` 查重，再调用 \`oak_card_create\` 按 6 节固定模板与《文档编写规范》落盘。
-2. **沉淀写作规范**：若用户在昨日会话中对文档语气、排版、结构或措辞提出了纠正或多次强调某习惯，调用 \`oak_conventions\`（\`action: "add"\`）沉淀进长期规范，避免日后重犯。
+### 第 2 步：沉淀知识卡片、候选写作规范与待决策问题
+1. **沉淀知识卡片**：若昨日会话真正定位解决了有复用价值的 Bug、技术机制或工作打法，先 \`oak_vault_search\` 查重，再调用 \`oak_card_create\` 按 6 节固定模板与已生效《文档编写规范》落盘。
+2. **提炼候选写作规范**：若用户在昨日会话中对文档语气、排版、结构或措辞多次提出通用性纠正，将其提炼为简洁可执行的通用规则，调用 \`oak_conventions\`（\`action: "add"\`，传入 \`reason\` 说明依据）生成「候选规范」，供用户早上在面板一键确认启用。
 3. **汇总待用户决策的问题**：若昨日会话遗留了需要用户早上拍板的方案分叉、阈值取舍或待确认口径，调用 \`oak_questions\`（\`action: "add"\`）写入待决策台账（写清 \`question\`、简短 \`context\` 和 \`relatedPath\`），让用户早上打开工作台第一眼就能直接回复。
 
 ### 第 3 步：收尾更新【昨天】的工作日记（\`date = digest.targetDate\`）
@@ -363,14 +363,14 @@ ${oakCmd} init --vault "~/Documents/Obsidian Vault"
 
 当收到 \`[OAK-DISPATCH]\` 任务或用户要求处理文章批注/决策时，按以下步骤确定性执行：
 
-1. **先读长期规范**：调用 \`oak_conventions\`（\`action: "list"\`）获取全部生效的《文档编写规范》。
+1. **先读长期规范**：调用 \`oak_conventions\`（\`action: "list"\`）获取全部已确认生效的 \`activeItems\`。
 2. **处理待改文章批注**（若存在待处理项或指定了 \`feedbackId\`）：
    - 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）查看批注详情；
    - 调用 \`oak_note_read\` 精读 \`targetPath\` 原文；
-   - 严格按照用户的 \`comment\`（修改建议）与长期《文档编写规范》改写全文：
+   - 严格按照用户的 \`comment\`（修改建议）与已生效《文档编写规范》改写全文：
      - 若目标位于可写目录（如 \`40_AI_Drafts/\`、\`30_Projects/\`、\`50_Daily/\`、\`00_Inbox/\`），调用 \`oak_note_write\`（\`overwrite: true\`）或 \`oak_note_update\` 直接更新原文件；若为知识卡片，确保保留 6 个固定二级标题；
      - 若目标位于只读保护目录（如 \`10_Sources/\`、\`20_Permanent/\`），不要强行覆盖，将修订稿写入 \`40_AI_Drafts/\` 并在 \`resolution\` 中注明新路径；
-   - 若该条批注标记了 \`promoteToSpec: true\`（或明显属于跨文档通用的语气/格式/内容偏好），将其提炼为一句简洁、可执行的通用规则，调用 \`oak_conventions\`（\`action: "add"\`）写入对应分类（\`tone\` / \`format\` / \`content\` / \`ban\`）；
+   - **提炼通用候选规范（禁止原样复制批注原话）**：若该条批注标记了 \`promoteToSpec: true\`，请理解用户修改意图背后的通用偏好，将其抽象提炼为一句**脱离当前文章具体段落号/业务细节、适用于后续同类文档的通用规则**（切勿把仅适用于单篇文档的事实纠错或临时字数删减强行过度泛化），调用 \`oak_conventions\`（\`action: "add"\`，填写 \`category\`、通用 \`rule\`、\`source: "feedback:<id>"\` 以及 \`reason\` 说明提炼依据），存入候选区等待用户点击「确认启用」；
    - 调用 \`oak_feedback\`（\`action: "mark_applied"\`）标记该条建议已处理，并附上简短 \`resolution\` 说明改了什么。
 3. **落地已回复的待决策问题**（若存在 \`unhandled_resolved\` 问题）：
    - 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）；
