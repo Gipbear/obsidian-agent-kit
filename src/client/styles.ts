@@ -680,6 +680,24 @@ export const OAK_PANEL_CSS = `
   color: var(--oak-danger);
 }
 
+.oak-ui-banner-warn {
+  background: rgba(217, 119, 6, 0.12);
+  border: 0.5px solid rgba(217, 119, 6, 0.35);
+  color: #d97706;
+}
+
+.oak-ui-banner-muted {
+  background: var(--oak-bg-card);
+  border: 0.5px solid var(--oak-border);
+  color: var(--oak-text-sec);
+}
+
+.oak-ui-nightly-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .oak-ui-note-list {
   display: flex;
   flex-direction: column;

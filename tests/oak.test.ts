@@ -4,19 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  addWritingConvention,
   appendDailyLog,
   createOakFetchHandler,
   dispatchOakPanelAction,
   DshAdapter,
   FilesystemBackend,
   getAdapter,
+  listWritingConventions,
   loadConfig,
   NIGHTLY_SCHEDULE_MARKER,
+  parseWritingSpecMarkdown,
   resolveBackend,
   saveStructuredCard,
   saveValidatedRawCard,
   scaffoldVaultDirectories,
   searchVaultNotes,
+  updateWritingConvention,
   VaultSecurityGuard,
   writeConfigFile,
 } from "../src/index.js";
@@ -1438,4 +1442,372 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       else process.env.OAK_CONFIG = prevOakCfg;
     }
   });
+
+  it("detects stale vault files, previews refresh by default, and archives before --apply overwrite", async () => {
+    const { detectStaleVaultFiles } = await import("../src/core/vault.js");
+    const { runCli } = await import("../src/cli/index.js");
+
+    const root = makeTempDir("oak-stale-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+    const { config } = writeConfigFile(cfgFile, { vault: { path: vaultDir } });
+    const guard = new VaultSecurityGuard(config);
+    scaffoldVaultDirectories(config, guard);
+
+    const statusOf = (rel: string) => detectStaleVaultFiles(config).files.find((f) => f.relPath === rel)?.status;
+    const agentsPath = path.join(vaultDir, "AGENTS.md");
+    const basePath = path.join(vaultDir, "WorkOS.base");
+
+    // Fresh scaffold is entirely up-to-date; no hint
+    const fresh = detectStaleVaultFiles(config);
+    expect(fresh.files.every((f) => f.status === "up-to-date")).toBe(true);
+    expect(fresh.hint).toBeUndefined();
+
+    // Windows-style CRLF + trailing whitespace of the same content is still up-to-date
+    const builtinAgents = fs.readFileSync(agentsPath, "utf8");
+    fs.writeFileSync(agentsPath, `${builtinAgents.replace(/\n/g, "\r\n")}\r\n\r\n  `, "utf8");
+    expect(statusOf("AGENTS.md")).toBe("up-to-date");
+
+    // Legacy AGENTS.md ("5 段式") is outdated; missing file is reported as missing
+    const legacyAgents = builtinAgents.replace("固定 6 节结构校验", "5 段式结构校验");
+    expect(legacyAgents).not.toBe(builtinAgents);
+    fs.writeFileSync(agentsPath, legacyAgents, "utf8");
+    fs.rmSync(basePath);
+    const stale = detectStaleVaultFiles(config);
+    expect(stale.files.find((f) => f.relPath === "AGENTS.md")?.status).toBe("outdated");
+    expect(stale.files.find((f) => f.relPath === "WorkOS.base")?.status).toBe("missing");
+    expect(stale.files.filter((f) => f.kind === "template").length).toBeGreaterThanOrEqual(3);
+    expect(stale.hint).toContain("--include-vault-files");
+    expect(stale.hint).toContain("--apply");
+    // Restore the base view so the apply scenario only concerns AGENTS.md
+    scaffoldVaultDirectories(config, guard);
+    expect(statusOf("WorkOS.base")).toBe("up-to-date");
+
+    // Plain refreshTemplates keeps its old behaviour: never touches AGENTS.md
+    const plain = scaffoldVaultDirectories(config, guard, { refreshTemplates: true });
+    expect(plain.vaultFileRefresh).toBeUndefined();
+    expect(fs.readFileSync(agentsPath, "utf8")).toBe(legacyAgents);
+
+    // Preview mode: reports a diff but writes nothing and archives nothing
+    const archiveRoot = path.join(vaultDir, config.vault.dirs.archive, "vault-files-legacy");
+    const preview = scaffoldVaultDirectories(config, guard, { refreshTemplates: true, includeVaultFiles: true });
+    expect(preview.vaultFileRefresh?.mode).toBe("preview");
+    expect(preview.vaultFileRefresh?.files.map((f) => f.relPath)).toEqual(["AGENTS.md"]);
+    const previewEntry = preview.vaultFileRefresh!.files[0]!;
+    expect(previewEntry.diffLines.some((l) => l.startsWith("- ") && l.includes("5 段式"))).toBe(true);
+    expect(previewEntry.diffLines.some((l) => l.startsWith("+ ") && l.includes("固定 6 节"))).toBe(true);
+    expect(previewEntry.diffLines.length).toBeLessThanOrEqual(40);
+    expect(fs.readFileSync(agentsPath, "utf8")).toBe(legacyAgents);
+    expect(fs.existsSync(archiveRoot)).toBe(false);
+    expect(preview.writtenFiles).not.toContain("AGENTS.md");
+
+    // CLI preview (no --apply) also leaves the file alone
+    await runCli(["--config", cfgFile, "init", "--refresh-templates", "--include-vault-files", "--json"]);
+    expect(fs.readFileSync(agentsPath, "utf8")).toBe(legacyAgents);
+    // --apply without --include-vault-files is rejected
+    await expect(runCli(["--config", cfgFile, "init", "--refresh-templates", "--apply"])).rejects.toThrow(/--apply/);
+
+    // Diff summary is capped at 40 lines per file
+    fs.writeFileSync(agentsPath, Array.from({ length: 200 }, (_, i) => `旧行 ${i}`).join("\n"), "utf8");
+    const bigPreview = scaffoldVaultDirectories(config, guard, { refreshTemplates: true, includeVaultFiles: true });
+    expect(bigPreview.vaultFileRefresh?.files[0]?.diffLines.length).toBe(40);
+    expect(bigPreview.vaultFileRefresh?.files[0]?.truncated).toBe(true);
+    fs.writeFileSync(agentsPath, legacyAgents, "utf8");
+
+    // --apply: overwrites with the built-in version and archives the old file first
+    const applied = scaffoldVaultDirectories(config, guard, {
+      refreshTemplates: true,
+      includeVaultFiles: true,
+      apply: true,
+    });
+    expect(applied.vaultFileRefresh?.mode).toBe("apply");
+    expect(fs.readFileSync(agentsPath, "utf8")).toBe(builtinAgents);
+    expect(applied.writtenFiles).toContain("AGENTS.md");
+    const archivedTo = applied.vaultFileRefresh!.files[0]!.archivedTo!;
+    expect(archivedTo).toMatch(/^90_Archive\/vault-files-legacy\/\d{4}-\d{2}-\d{2}\/AGENTS\.md$/);
+    expect(fs.readFileSync(path.join(vaultDir, archivedTo), "utf8")).toBe(legacyAgents);
+    expect(statusOf("AGENTS.md")).toBe("up-to-date");
+
+    // A second apply is a no-op (nothing outdated, nothing new archived)
+    const again = scaffoldVaultDirectories(config, guard, {
+      refreshTemplates: true,
+      includeVaultFiles: true,
+      apply: true,
+    });
+    expect(again.vaultFileRefresh?.files).toEqual([]);
+
+    // doctor --json exposes the section
+    fs.writeFileSync(agentsPath, legacyAgents, "utf8");
+    const chunks: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    (process.stdout as any).write = (chunk: any) => {
+      chunks.push(String(chunk));
+      return true;
+    };
+    try {
+      await runCli(["--config", cfgFile, "doctor", "--json"]);
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    const report = JSON.parse(chunks.join(""));
+    expect(report.vaultFiles.files.find((f: any) => f.relPath === "AGENTS.md").status).toBe("outdated");
+    expect(report.vaultFiles.hint).toContain("--refresh-templates --include-vault-files");
+  });
+
+  it("exposes nightlyReview status (missing/active/paused) and records nightlyCompleted write-back", async () => {
+    const dshPlugin = await import("../src/adapters/dsh-plugin.js");
+    const root = makeTempDir("oak-nightly-review-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+    writeConfigFile(cfgFile, { version: 1, vault: { path: vaultDir } });
+    const { config } = loadConfig(cfgFile);
+    scaffoldVaultDirectories(config, new VaultSecurityGuard(config));
+
+    const storedTasks = new Map<string, Record<string, any>>();
+    const mockScheduleSvc = {
+      async catalog() {
+        return [...storedTasks.values()];
+      },
+      async create(req: Record<string, any>) {
+        const id = `schedule-${storedTasks.size + 1}`;
+        const entry = {
+          id,
+          kind: req.timing.kind,
+          title: req.title,
+          prompt: req.prompt,
+          time: `${req.timing.daily.time}.000`,
+          timeZone: req.timing.daily.time_zone,
+          scheduledAt: "2026-12-08T19:30:00.000Z",
+          target: req.target,
+          involvedSessionIds: [],
+          status: "active",
+        };
+        storedTasks.set(id, entry);
+        return entry;
+      },
+      async edit(req: Record<string, any>) {
+        const cur = storedTasks.get(req.id);
+        if (!cur) return { id: req.id, code: "schedule_not_found" };
+        if (req.patch.active !== undefined) cur.status = req.patch.active ? "active" : "paused";
+        return cur;
+      },
+    };
+    const mockCtx = {
+      get(serviceName: string) {
+        return serviceName === "schedule" ? mockScheduleSvc : undefined;
+      },
+    };
+    const snapshotOf = async () =>
+      (await dispatchOakPanelAction(mockCtx, "status", { configPath: cfgFile, date: "2026-12-07" }))
+        .body as any;
+
+    // missing: 尚未创建任务
+    const missingSnap = await snapshotOf();
+    expect(missingSnap.nightlyReview.status).toBe("missing");
+    expect(missingSnap.nightlyReview.available).toBe(true);
+    expect(missingSnap.nightlyReview.nextRunAt).toBeUndefined();
+    expect(missingSnap.nightlyReview.lastCompletedAt).toBeUndefined();
+
+    // 宿主未挂载 schedule 服务同样视为 missing（但 available=false）
+    const noSchedSnap = (
+      await dispatchOakPanelAction({ get: () => undefined }, "status", {
+        configPath: cfgFile,
+        date: "2026-12-07",
+      })
+    ).body as any;
+    expect(noSchedSnap.nightlyReview.status).toBe("missing");
+    expect(noSchedSnap.nightlyReview.available).toBe(false);
+
+    // active
+    await dispatchOakPanelAction(mockCtx, "scheduleConfigure", {
+      configPath: cfgFile,
+      active: true,
+      time: "03:30",
+      timeZone: "Asia/Shanghai",
+    });
+    const activeSnap = await snapshotOf();
+    expect(activeSnap.nightlyReview.status).toBe("active");
+    expect(activeSnap.nightlyReview.nextRunAt).toBe("2026-12-08T19:30:00.000Z");
+
+    // delivery 信息透传 + lastError 可选
+    storedTasks.get("schedule-1")!.lastDelivery = {
+      scheduledAt: "2026-12-08T19:30:00.000Z",
+      deliveredAt: "2026-12-08T19:30:05.000Z",
+      targetSessionId: "session-review-9",
+      error: "model timeout",
+    };
+    const deliveredSnap = await snapshotOf();
+    expect(deliveredSnap.nightlyReview.lastDeliveredAt).toBe("2026-12-08T19:30:05.000Z");
+    expect(deliveredSnap.nightlyReview.lastError).toBe("model timeout");
+    expect(deliveredSnap.nightlyReview.lastCompletedAt).toBeUndefined();
+
+    // paused（并校验 scheduleConfigure 响应同步携带 nightlyReview）
+    const pausedRes = await dispatchOakPanelAction(mockCtx, "scheduleConfigure", {
+      configPath: cfgFile,
+      active: false,
+      time: "03:30",
+      timeZone: "Asia/Shanghai",
+    });
+    expect((pausedRes.body as any).nightlyReview.status).toBe("paused");
+    const pausedSnap = await snapshotOf();
+    expect(pausedSnap.nightlyReview.status).toBe("paused");
+    expect(pausedSnap.nightlyReview.nextRunAt).toBeUndefined();
+
+    // nightlyCompleted: true -> 状态文件写入 lastCompletedAt（位于 Vault 之外，配置文件同目录）
+    const registeredTools = new Map<string, any>();
+    const prevOakCfg = process.env.OAK_CONFIG;
+    process.env.OAK_CONFIG = cfgFile;
+    try {
+      dshPlugin.apply({
+        effect: (fn: () => void) => fn(),
+        skills: { register: () => undefined },
+        tools: { register: (t: any) => registeredTools.set(t.name, t) },
+      });
+    } finally {
+      if (prevOakCfg === undefined) delete process.env.OAK_CONFIG;
+      else process.env.OAK_CONFIG = prevOakCfg;
+    }
+
+    // 不带 nightlyCompleted 的普通追加不会写入完成时间
+    await registeredTools.get("oak_daily_append").execute({
+      configPath: cfgFile,
+      date: "2026-12-07",
+      progress: ["普通追加"],
+    });
+    expect((await snapshotOf()).nightlyReview.lastCompletedAt).toBeUndefined();
+    expect(fs.existsSync(path.join(root, "nightly-state.json"))).toBe(false);
+
+    const before = Date.now();
+    const appendOut = JSON.parse(
+      await registeredTools.get("oak_daily_append").execute({
+        configPath: cfgFile,
+        date: "2026-12-07",
+        progress: ["完成每晚复盘"],
+        nightlyCompleted: true,
+      })
+    );
+    expect(typeof appendOut.nightlyCompletedAt).toBe("string");
+
+    const stateFile = path.join(root, "nightly-state.json");
+    expect(fs.existsSync(stateFile)).toBe(true);
+    expect(path.relative(vaultDir, stateFile).startsWith("..")).toBe(true);
+    const persisted = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    expect(persisted.lastCompletedAt).toBe(appendOut.nightlyCompletedAt);
+
+    const doneSnap = await snapshotOf();
+    expect(doneSnap.nightlyReview.lastCompletedAt).toBe(appendOut.nightlyCompletedAt);
+    expect(Date.parse(doneSnap.nightlyReview.lastCompletedAt)).toBeGreaterThanOrEqual(before - 1000);
+    // 完成回写不影响 schedule 状态
+    expect(doneSnap.nightlyReview.status).toBe("paused");
+  });
+
+  it("records updatedAt / activatedAt for writing conventions with legacy fallback", async () => {
+    // 旧条目只有 created 时，修改与生效时间都回退到创建时间
+    const legacy = parseWritingSpecMarkdown(
+      [
+        "# 文档编写规范与用户偏好",
+        "",
+        "## 语气与表达习惯",
+        "",
+        "- [S-DEFAULT-01] 平实直接。 <!-- source:builtin | created:2026-12-07 18:42 -->",
+      ].join("\n")
+    );
+    expect(legacy).toHaveLength(1);
+    expect(legacy[0]!.updatedAt).toBe("2026-12-07 18:42");
+    expect(legacy[0]!.activatedAt).toBe("2026-12-07 18:42");
+
+    const root = makeTempDir("oak-spec-times-");
+    const cfgFile = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+    const { config } = writeConfigFile(cfgFile, { vault: { path: vaultDir } });
+    const guard = new VaultSecurityGuard(config);
+    scaffoldVaultDirectories(config, guard);
+    const backend = new FilesystemBackend(guard);
+    const timeRe = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+
+    // 候选规范：有创建时间与修改时间，无生效时间
+    const added = await addWritingConvention(config, guard, backend, {
+      category: "format",
+      status: "candidate",
+      rule: "代码示例只保留关键行。",
+      source: "agent",
+    });
+    expect(added.item.createdAt).toMatch(timeRe);
+    expect(added.item.updatedAt).toBe(added.item.createdAt);
+    expect(added.item.activatedAt).toBeUndefined();
+
+    // 确认启用：写入生效时间
+    const approved = await updateWritingConvention(config, guard, backend, {
+      id: added.item.id,
+      status: "active",
+    });
+    expect(approved.item.activatedAt).toMatch(timeRe);
+    expect(approved.item.updatedAt).toMatch(timeRe);
+
+    // 已生效条目编辑正文：只更新修改时间，不重置生效时间
+    const edited = await updateWritingConvention(config, guard, backend, {
+      id: added.item.id,
+      rule: "代码示例只保留关键行，不贴整段文件。",
+    });
+    expect(edited.item.rule).toContain("不贴整段文件");
+    expect(edited.item.activatedAt).toBe(approved.item.activatedAt);
+    expect(edited.item.updatedAt).toMatch(timeRe);
+
+    // 落盘元数据包含 updated / activated，且重新读取能还原
+    const raw = fs.readFileSync(path.join(vaultDir, "Writing_Spec.md"), "utf8");
+    expect(raw).toContain("updated:");
+    expect(raw).toContain("activated:");
+    const listed = await listWritingConventions(config, guard, backend);
+    const persisted = listed.find((c) => c.id === added.item.id)!;
+    expect(persisted.updatedAt).toBe(edited.item.updatedAt);
+    expect(persisted.activatedAt).toBe(edited.item.activatedAt);
+  });
+
+  it.each(["list", "scaffold"] as const)(
+    "migrates a legacy writing spec without overwriting user rules (%s)",
+    async (entryPoint) => {
+      const root = makeTempDir("oak-spec-migration-");
+      const vaultDir = path.join(root, "Vault");
+      const { config } = writeConfigFile(path.join(root, "config.yaml"), { vault: { path: vaultDir } });
+      const guard = new VaultSecurityGuard(config);
+      const backend = new FilesystemBackend(guard);
+      const specPath = path.join(vaultDir, "Writing_Spec.md");
+      const legacyPath = path.join(vaultDir, config.vault.dirs.inbox, "Writing_Spec.md");
+      const legacyRule = "故障复盘先写影响范围，再写处置经过。";
+      const legacyMarkdown = [
+        "# 文档编写规范与用户偏好",
+        "",
+        "## 内容与事实要求",
+        "",
+        `- [S-CUSTOM-01] ${legacyRule} <!-- source:manual | created:2026-12-07 18:42 -->`,
+        "",
+      ].join("\n");
+      fs.mkdirSync(path.dirname(legacyPath), { recursive: true });
+      fs.writeFileSync(legacyPath, legacyMarkdown, "utf8");
+
+      const triggerMigration = async () => {
+        if (entryPoint === "list") return listWritingConventions(config, guard, backend);
+        scaffoldVaultDirectories(config, guard, { configureObsidian: false });
+      };
+
+      const migrated = await triggerMigration();
+      expect(fs.readFileSync(specPath, "utf8")).toBe(legacyMarkdown);
+      expect(fs.existsSync(legacyPath)).toBe(false);
+      expect(migrated ?? (await listWritingConventions(config, guard, backend))).toMatchObject([
+        { id: "S-CUSTOM-01", rule: legacyRule, source: "manual", status: "active", category: "content" },
+      ]);
+
+      // 根目录已有手改内容时，即使旧文件仍存在也以根目录为准。
+      const editedRule = "每份复盘用简短列表列出后续行动。";
+      const editedMarkdown = `# 文档编写规范与用户偏好\n\n## 格式与排版规范\n\n- ${editedRule}\n`;
+      fs.writeFileSync(specPath, editedMarkdown, "utf8");
+      fs.writeFileSync(legacyPath, legacyMarkdown, "utf8");
+
+      const current = await triggerMigration();
+      expect(fs.readFileSync(specPath, "utf8")).toBe(editedMarkdown);
+      expect(current ?? (await listWritingConventions(config, guard, backend))).toMatchObject([
+        { rule: editedRule, source: "manual", status: "active", category: "format" },
+      ]);
+    }
+  );
 });

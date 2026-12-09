@@ -54,6 +54,7 @@ import {
 import { buildCrossWorkspaceSessionsDigest } from "../core/session-digest.js";
 import {
   configureObsidianVaultSettings,
+  detectStaleVaultFiles,
   loadOrBootstrapConfig,
   scaffoldVaultDirectories,
   searchVaultNotes,
@@ -62,6 +63,7 @@ import { buildCanonicalSkills } from "./skill-templates.js";
 import {
   createOakFetchHandler,
   createOakHttpHandler,
+  markNightlyCompleted,
   NIGHTLY_SCHEDULE_MARKER,
   NIGHTLY_SCHEDULE_PROMPT,
   OAK_API_PATH,
@@ -225,7 +227,7 @@ export function apply(ctx: any): void {
   ctx.tools.register({
     name: "oak_card_create",
     description:
-      "校验固定 6 节结构（一句话结论 / 适用场景 / 做法 / 边界与坑 / 来源与验证 / 相关）、拦截官腔与泄露密钥、自动发现库内 [[双链]]，并将技术经验卡 (dev) 或工作 SOP 卡 (work) 直接写入本机 Obsidian Vault。必须遵循终态直述原则：只写最终落地的定稿方案，严禁带入同日试错过程或“相比之前方案改进”等防御性描述。",
+      "校验固定 6 个二级标题（`一句话结论`、`适用场景`、`做法 / 要点`、`边界与坑`、`来源与验证`、`相关`）、拦截官腔与泄露密钥、自动发现库内 [[双链]]，并将技术经验卡 (dev) 或工作 SOP 卡 (work) 直接写入本机 Obsidian Vault。必须遵循终态直述原则：只写最终落地的定稿方案，严禁带入同日试错过程或“相比之前方案改进”等防御性描述。",
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -328,6 +330,10 @@ export function apply(ctx: any): void {
         insights: { type: "array", items: { type: "string" }, description: "今日踩坑或方案转向留痕列表（一句话客观简记取舍）" },
         memos: { type: "array", items: { type: "string" }, description: "会议决策结论或备忘列表" },
         strict: { type: "boolean", description: "是否启用严格反套话拦截" },
+        nightlyCompleted: {
+          type: "boolean",
+          description: "仅每晚复盘（nightly-review）收尾时传 true：写入成功后回写“复盘完成时间”，供面板首页显示上次复盘是否完成",
+        },
         configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
@@ -349,6 +355,10 @@ export function apply(ctx: any): void {
         memos: asOptionalStringArray(rawArgs.memos),
         strictStyle: Boolean(rawArgs.strict),
       });
+      if (rawArgs.nightlyCompleted === true) {
+        const nightlyCompletedAt = markNightlyCompleted(loaded.configPath);
+        return JSON.stringify({ ...result, nightlyCompletedAt }, null, 2);
+      }
       return JSON.stringify(result, null, 2);
     },
   });
@@ -669,6 +679,7 @@ export function apply(ctx: any): void {
           vaultExists: fs.existsSync(loaded.resolvedVaultPath),
           activeBackend: backend.kind,
           backendProbes: statuses,
+          vaultFiles: detectStaleVaultFiles(loaded.config, guard),
         },
         null,
         2
@@ -852,7 +863,7 @@ export function apply(ctx: any): void {
   ctx.tools.register({
     name: "oak_conventions",
     description:
-      "读取已生效的《文档编写规范与用户偏好》，或从用户的修改意见/对话纠正中提炼通用规则存入「候选规范」（00_Inbox/Writing_Spec.md）。注意：add 提炼的规则必须是脱离单篇文章上下文的通用规范（切勿原样复制单篇批注原话），写入后处于 candidate 待确认状态，经用户在面板点击「确认启用」后正式生效。",
+      "读取已生效的《文档编写规范与用户偏好》，或从用户的修改意见/对话纠正中提炼通用规则存入「候选规范」（Vault 根目录 Writing_Spec.md）。注意：add 提炼的规则必须是脱离单篇文章上下文的通用规范（切勿原样复制单篇批注原话），写入后处于 candidate 待确认状态，经用户在面板点击「确认启用」后正式生效。",
     parameters: {
       type: "object",
       additionalProperties: false,

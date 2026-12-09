@@ -57,6 +57,10 @@ export interface OakWritingConvention {
   source: string;
   reason?: string;
   createdAt: string;
+  /** 最近一次修改（新增 / 编辑 / 状态变更）时间，格式 YYYY-MM-DD HH:mm；旧条目缺失时回退到 createdAt */
+  updatedAt?: string;
+  /** 正式生效（status 变为 active）时间，格式 YYYY-MM-DD HH:mm；候选规范无此字段，旧条目回退到 createdAt */
+  activatedAt?: string;
 }
 
 export const CATEGORY_TITLES: Record<WritingConventionCategory, string> = {
@@ -84,7 +88,7 @@ export const DEFAULT_WRITING_CONVENTIONS: Array<{
   {
     id: "S-DEFAULT-03",
     category: "format",
-    rule: "知识卡片统一采用 6 个无编号二级标题（一句话结论 / 适用场景 / 做法 / 要点 / 边界与坑 / 来源与验证 / 相关），技术卡与工作卡通过 frontmatter 的 domain 区分。",
+    rule: "知识卡片统一采用 6 个无编号二级标题（`一句话结论`、`适用场景`、`做法 / 要点`、`边界与坑`、`来源与验证`、`相关`，其中“做法 / 要点”是同一个标题），技术卡与工作卡通过 frontmatter 的 domain 区分。",
   },
   {
     id: "S-DEFAULT-04",
@@ -144,8 +148,15 @@ export function getLedgerRelPaths(config: ObsidianKitConfig): {
   return {
     questionsRelPath: `${inbox}/${PENDING_QUESTIONS_FILENAME}`,
     feedbackRelPath: `${inbox}/${DOC_FEEDBACK_FILENAME}`,
-    writingSpecRelPath: `${inbox}/${WRITING_SPEC_FILENAME}`,
+    // 长期规范是与 AGENTS.md / WorkOS.base 并列的 Vault 元文件，放根目录而非临时收集箱 00_Inbox
+    writingSpecRelPath: WRITING_SPEC_FILENAME,
   };
+}
+
+/** v0.8.6 及更早版本把 Writing_Spec.md 放在 00_Inbox，读取时自动迁移到根目录 */
+export function getLegacyWritingSpecRelPath(config: ObsidianKitConfig): string {
+  const inbox = config.vault.dirs.inbox.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  return `${inbox}/${WRITING_SPEC_FILENAME}`;
 }
 
 export function isCollaborationLedgerPath(config: ObsidianKitConfig, relPosixPath: string): boolean {
@@ -768,6 +779,8 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
     let source = "manual";
     let reason: string | undefined;
     let createdAt = "";
+    let updatedAt = "";
+    let activatedAt = "";
     const metaMatch = /\s*<!--\s*([^>]+?)\s*-->$/.exec(bodyText);
     if (metaMatch) {
       bodyText = bodyText.slice(0, metaMatch.index).trim();
@@ -788,6 +801,10 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
           if (r) reason = r;
         } else if (part.startsWith("created:")) {
           createdAt = part.slice("created:".length).trim();
+        } else if (part.startsWith("updated:")) {
+          updatedAt = part.slice("updated:".length).trim();
+        } else if (part.startsWith("activated:") || part.startsWith("effective:")) {
+          activatedAt = part.slice(part.indexOf(":") + 1).trim();
         }
       }
     }
@@ -804,6 +821,13 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
         source,
         ...(reason ? { reason } : {}),
         createdAt,
+        // 旧条目只有 created 时：修改时间回退到创建时间；已生效条目的生效时间同样回退
+        updatedAt: updatedAt || createdAt,
+        ...(status !== "candidate"
+          ? { activatedAt: activatedAt || createdAt }
+          : activatedAt
+            ? { activatedAt }
+            : {}),
       });
     }
   }
@@ -819,20 +843,28 @@ export function serializeWritingSpecMarkdown(items: OakWritingConvention[]): str
 
   const sanitizeMetaVal = (val: string): string => singleLine(val).replace(/\|/g, "/").replace(/-->/g, "");
 
+  const renderItem = (item: OakWritingConvention, status: WritingConventionStatus): string => {
+    const metaParts = [
+      `status:${status}`,
+      ...(status === "candidate" ? [`category:${item.category}`] : []),
+      `source:${sanitizeMetaVal(item.source || (status === "candidate" ? "agent" : "manual"))}`,
+    ];
+    if (item.reason) metaParts.push(`reason:${sanitizeMetaVal(item.reason)}`);
+    if (item.createdAt) metaParts.push(`created:${sanitizeMetaVal(item.createdAt)}`);
+    const updatedAt = item.updatedAt || item.createdAt;
+    if (updatedAt) metaParts.push(`updated:${sanitizeMetaVal(updatedAt)}`);
+    if (status !== "candidate") {
+      const activatedAt = item.activatedAt || item.createdAt;
+      if (activatedAt) metaParts.push(`activated:${sanitizeMetaVal(activatedAt)}`);
+    } else if (item.activatedAt) {
+      metaParts.push(`activated:${sanitizeMetaVal(item.activatedAt)}`);
+    }
+    return `- [${item.id}] ${singleLine(item.rule)} <!-- ${metaParts.join(" | ")} -->`;
+  };
+
   const candidateRendered =
     candidates.length > 0
-      ? candidates
-          .map((item) => {
-            const metaParts = [
-              "status:candidate",
-              `category:${item.category}`,
-              `source:${sanitizeMetaVal(item.source || "agent")}`,
-            ];
-            if (item.reason) metaParts.push(`reason:${sanitizeMetaVal(item.reason)}`);
-            if (item.createdAt) metaParts.push(`created:${sanitizeMetaVal(item.createdAt)}`);
-            return `- [${item.id}] ${singleLine(item.rule)} <!-- ${metaParts.join(" | ")} -->`;
-          })
-          .join("\n")
+      ? candidates.map((item) => renderItem(item, "candidate")).join("\n")
       : "- _暂无待确认候选规范_";
 
   sections.push(
@@ -848,16 +880,7 @@ export function serializeWritingSpecMarkdown(items: OakWritingConvention[]): str
   for (const cat of categories) {
     const group = activeItems.filter((i) => i.category === cat);
     const rendered =
-      group.length > 0
-        ? group
-            .map((item) => {
-              const metaParts = ["status:active", `source:${sanitizeMetaVal(item.source || "manual")}`];
-              if (item.reason) metaParts.push(`reason:${sanitizeMetaVal(item.reason)}`);
-              if (item.createdAt) metaParts.push(`created:${sanitizeMetaVal(item.createdAt)}`);
-              return `- [${item.id}] ${singleLine(item.rule)} <!-- ${metaParts.join(" | ")} -->`;
-            })
-            .join("\n")
-        : "- _暂无条目_";
+      group.length > 0 ? group.map((item) => renderItem(item, "active")).join("\n") : "- _暂无条目_";
     sections.push(`${CATEGORY_TITLES[cat]}\n\n${rendered}`);
   }
 
@@ -886,6 +909,8 @@ export function buildDefaultWritingSpecMarkdown(): string {
       status: "active" as const,
       source: "builtin",
       createdAt,
+      updatedAt: createdAt,
+      activatedAt: createdAt,
     }))
   );
 }
@@ -899,11 +924,31 @@ export async function listWritingConventions(
   const { writingSpecRelPath } = getLedgerRelPaths(config);
   let all: OakWritingConvention[];
   if (!(await backend.exists(writingSpecRelPath))) {
+    // 旧位置（00_Inbox/Writing_Spec.md）存在时先迁移到根目录，避免老用户偏好被默认规范覆盖
+    const legacyRelPath = getLegacyWritingSpecRelPath(config);
+    if (await backend.exists(legacyRelPath)) {
+      const legacyRaw = await backend.readNote(legacyRelPath);
+      guard.assertContentSafeForWrite(legacyRaw, { allowProcessNotes: true });
+      await backend.writeNote(writingSpecRelPath, legacyRaw);
+      try {
+        await backend.deleteNote(legacyRelPath);
+      } catch {
+        // 新文件已落盘，旧文件删不掉不影响使用
+      }
+      all = parseWritingSpecMarkdown(legacyRaw);
+      if (options?.status) {
+        return all.filter((item) => item.status === options.status);
+      }
+      return all;
+    }
+    const seededAt = nowReadableTime();
     const seeded: OakWritingConvention[] = DEFAULT_WRITING_CONVENTIONS.map((c) => ({
       ...c,
       status: "active",
       source: "builtin",
-      createdAt: nowReadableTime(),
+      createdAt: seededAt,
+      updatedAt: seededAt,
+      activatedAt: seededAt,
     }));
     const md = serializeWritingSpecMarkdown(seeded);
     guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
@@ -962,10 +1007,13 @@ export async function addWritingConvention(
     const existing = all[dupIdx]!;
     // 若已存在候选规范，而用户手动以 active 添加了相同规则，则直接升级为正式生效
     if (existing.status === "candidate" && desiredStatus === "active") {
+      const now = nowReadableTime();
       const promoted: OakWritingConvention = {
         ...existing,
         status: "active",
         category: input.category || existing.category,
+        updatedAt: now,
+        activatedAt: now,
       };
       all[dupIdx] = promoted;
       await saveWritingConventions(config, guard, backend, all);
@@ -974,6 +1022,7 @@ export async function addWritingConvention(
     return { item: existing, all, deduplicated: true };
   }
 
+  const now = nowReadableTime();
   const item: OakWritingConvention = {
     id: allocateNextId("S", all.map((x) => x.id)),
     category: input.category,
@@ -981,7 +1030,9 @@ export async function addWritingConvention(
     rule: cleanRule,
     source: input.source?.trim() || "manual",
     ...(input.reason?.trim() ? { reason: singleLine(input.reason) } : {}),
-    createdAt: nowReadableTime(),
+    createdAt: now,
+    updatedAt: now,
+    ...(desiredStatus === "active" ? { activatedAt: now } : {}),
   };
 
   const next = [...all, item];
@@ -1007,12 +1058,19 @@ export async function updateWritingConvention(
     throw new Error(`未找到编写规范条目: ${input.id}`);
   }
   const current = all[idx]!;
+  const now = nowReadableTime();
   const updated: OakWritingConvention = {
     ...current,
     ...(input.category ? { category: input.category } : {}),
     ...(input.status ? { status: input.status } : {}),
     ...(input.rule !== undefined && singleLine(input.rule) ? { rule: singleLine(input.rule) } : {}),
+    updatedAt: now,
+    // 候选首次确认启用时记生效时间；已生效条目编辑正文不重置生效时间
+    ...(input.status === "active" && current.status === "candidate" ? { activatedAt: now } : {}),
   };
+  if (input.status === "candidate") {
+    delete updated.activatedAt;
+  }
   if (input.reason !== undefined) {
     const cleanReason = singleLine(input.reason);
     if (cleanReason) updated.reason = cleanReason;

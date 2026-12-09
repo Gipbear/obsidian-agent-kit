@@ -1,4 +1,5 @@
 import type {
+  OakNightlyReviewState,
   OakNightlyScheduleState,
   OakPanelSnapshot,
   OakReviewableNoteItem,
@@ -128,14 +129,19 @@ export const oakClientApi = {
     active: boolean;
     time: string;
     timeZone: string;
-  }): Promise<{ ok: boolean; nightlySchedule: OakNightlyScheduleState }> {
+  }): Promise<{ ok: boolean; nightlySchedule: OakNightlyScheduleState; nightlyReview: OakNightlyReviewState }> {
     return callOakAction("scheduleConfigure", params);
   },
 
   runScheduleNow(params?: {
     time?: string;
     timeZone?: string;
-  }): Promise<{ ok: boolean; runResult: Record<string, any>; nightlySchedule: OakNightlyScheduleState }> {
+  }): Promise<{
+    ok: boolean;
+    runResult: Record<string, any>;
+    nightlySchedule: OakNightlyScheduleState;
+    nightlyReview: OakNightlyReviewState;
+  }> {
     return callOakAction("scheduleRunNow", params ?? {});
   },
 

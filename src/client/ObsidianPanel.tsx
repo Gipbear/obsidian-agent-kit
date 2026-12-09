@@ -176,6 +176,102 @@ function TagListEditor({
   );
 }
 
+const NIGHTLY_UNCONFIRMED_GAP_MS = 6 * 60 * 60 * 1000;
+/** 触发后给复盘 agent 的执行宽限期，避免运行中误报 */
+const NIGHTLY_RUN_GRACE_MS = 2 * 60 * 60 * 1000;
+
+function formatRelativeTime(iso: string | undefined, nowMs: number = Date.now()): string {
+  if (!iso) return "暂无记录";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diff = Math.max(0, nowMs - ts);
+  const minutes = Math.floor(diff / 60000);
+  if (minutes < 1) return "刚刚";
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  return `${Math.floor(hours / 24)} 天前`;
+}
+
+/** 上次触发后超过 6 小时仍未检测到完成回写（且已过执行宽限期、当前未在执行） */
+function isNightlyCompletionMissing(review: OakPanelSnapshot["nightlyReview"], nowMs: number = Date.now()): boolean {
+  if (review.executionActive || !review.lastDeliveredAt) return false;
+  const delivered = Date.parse(review.lastDeliveredAt);
+  if (Number.isNaN(delivered) || nowMs - delivered < NIGHTLY_RUN_GRACE_MS) return false;
+  const completed = review.lastCompletedAt ? Date.parse(review.lastCompletedAt) : 0;
+  return delivered - (Number.isNaN(completed) ? 0 : completed) > NIGHTLY_UNCONFIRMED_GAP_MS;
+}
+
+function NightlyReviewBar({
+  review,
+  schedule,
+  time,
+  busy,
+  onEnable,
+}: {
+  review?: OakPanelSnapshot["nightlyReview"];
+  schedule: OakPanelSnapshot["nightlySchedule"];
+  time: string;
+  busy: boolean;
+  onEnable: () => void;
+}) {
+  const effective: OakPanelSnapshot["nightlyReview"] = review ?? {
+    status: schedule?.available && schedule?.configured
+      ? schedule.status === "active"
+        ? "active"
+        : "paused"
+      : "missing",
+    available: Boolean(schedule?.available),
+    nextRunAt: schedule?.scheduledAt,
+    lastDeliveredAt: schedule?.lastDeliveredAt,
+    executionActive: schedule?.executionActive,
+  };
+  if (effective.status === "missing") {
+    return (
+      <div className="oak-ui-banner oak-ui-banner-muted">
+        <span>尚未创建每晚复盘任务</span>
+        <button
+          type="button"
+          className="oak-ui-btn oak-ui-btn-sm"
+          disabled={busy || !effective.available}
+          title={effective.available ? undefined : "当前宿主未启用 Schedule 服务"}
+          onClick={onEnable}
+        >
+          创建
+        </button>
+      </div>
+    );
+  }
+  if (effective.status === "paused") {
+    return (
+      <div className="oak-ui-banner oak-ui-banner-warn">
+        <span>每晚复盘已暂停</span>
+        <button type="button" className="oak-ui-btn oak-ui-btn-sm" disabled={busy} onClick={onEnable}>
+          恢复
+        </button>
+      </div>
+    );
+  }
+  const unconfirmed = isNightlyCompletionMissing(effective);
+  return (
+    <>
+      <div className="oak-ui-banner oak-ui-banner-muted">
+        <span>
+          下次 {time} 运行 · 上次完成 {formatRelativeTime(effective.lastCompletedAt)}
+        </span>
+      </div>
+      {unconfirmed || effective.lastError ? (
+        <div className="oak-ui-banner oak-ui-banner-warn">
+          <span>
+            {unconfirmed ? "上次触发后未检测到完成回写" : "上次复盘出错"}
+            {effective.lastError ? `：${effective.lastError}` : ""}
+          </span>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 function formatLocalTimestamp(iso?: string): string {
   if (!iso) return "—";
   try {
@@ -460,7 +556,9 @@ export function ObsidianPanel({
         timeZone: schedTz,
       });
       setSchedActive(res.nightlySchedule.status === "active");
-      setSnapshot((prev) => (prev ? { ...prev, nightlySchedule: res.nightlySchedule } : prev));
+      setSnapshot((prev) =>
+        prev ? { ...prev, nightlySchedule: res.nightlySchedule, nightlyReview: res.nightlyReview } : prev
+      );
       setBanner({
         kind: "ok",
         text: nextActive
@@ -482,7 +580,9 @@ export function ObsidianPanel({
         time: schedTime,
         timeZone: schedTz,
       });
-      setSnapshot((prev) => (prev ? { ...prev, nightlySchedule: res.nightlySchedule } : prev));
+      setSnapshot((prev) =>
+        prev ? { ...prev, nightlySchedule: res.nightlySchedule, nightlyReview: res.nightlyReview } : prev
+      );
       if (res.runResult?.code === "schedule_execution_pending") {
         setBanner({
           kind: "ok",
@@ -1478,6 +1578,16 @@ export function ObsidianPanel({
         {/* ==================== TAB 1: TODAY WORKBENCH ==================== */}
         {snapshot && tab === "today" ? (
           <>
+            <div className="oak-ui-nightly-bar">
+              <NightlyReviewBar
+                review={snapshot.nightlyReview}
+                schedule={snapshot.nightlySchedule}
+                time={snapshot.nightlySchedule.time || "03:30"}
+                busy={busy}
+                onEnable={() => void handleSaveSchedule(true)}
+              />
+            </div>
+
             <div className="oak-ui-stats-grid">
               <div className="oak-ui-stat-box">
                 <span className="oak-ui-stat-num">{openQuestionsCount}</span>
@@ -2616,147 +2726,6 @@ export function ObsidianPanel({
               })()}
             </div>
 
-            {/* Card 3: Confirmed Active Persistent Writing Conventions */}
-            <div className="oak-ui-card">
-              <div className="oak-ui-card-head">
-                <div className="oak-ui-card-title">
-                  <span>已生效《文档编写规范与用户偏好》</span>
-                  <span className="oak-ui-badge oak-ui-badge-ok">
-                    已注入系统提示词 ({activeConventions.length})
-                  </span>
-                </div>
-                <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.writingSpec}>
-                  在 Obsidian 打开 Writing_Spec.md
-                </a>
-              </div>
-
-              <div className="oak-ui-card-desc">
-                仅下方已确认启用的规范会实时注入 DSH 全局系统提示词（下一轮对话与凌晨复盘立即生效）。你在此处手动新增的规范直接生效；AI 自动提炼的规则一律先进入上方「候选规范」等你确认。
-              </div>
-
-              <div className="oak-ui-note-list">
-                {activeConventions.map((conv) => (
-                  <div key={conv.id} className="oak-ui-note-row">
-                    {editingSpecId === conv.id ? (
-                      <div style={{ display: "flex", flex: 1, gap: 6, flexWrap: "wrap" }}>
-                        <select
-                          className="oak-ui-select"
-                          value={editingSpecCat}
-                          onChange={(e: ChangeEvent<HTMLSelectElement>) =>
-                            setEditingSpecCat(e.target.value as WritingConventionCategory)
-                          }
-                        >
-                          {(["tone", "format", "content", "ban"] as WritingConventionCategory[]).map(
-                            (cat) => (
-                              <option key={cat} value={cat}>
-                                {SPEC_CATEGORY_LABELS[cat]}
-                              </option>
-                            )
-                          )}
-                        </select>
-                        <input
-                          type="text"
-                          className="oak-ui-input"
-                          style={{ flex: 1, minWidth: 200 }}
-                          value={editingSpecRule}
-                          onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                            setEditingSpecRule(e.target.value)
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
-                          disabled={busy}
-                          onClick={() => void handleSaveEditConvention(conv.id)}
-                        >
-                          保存
-                        </button>
-                        <button
-                          type="button"
-                          className="oak-ui-btn oak-ui-btn-sm"
-                          onClick={() => setEditingSpecId("")}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
-                      <>
-                        <div className="oak-ui-row" style={{ flex: 1, minWidth: 0 }}>
-                          <span className="oak-ui-badge">
-                            {SPEC_CATEGORY_LABELS[conv.category]}
-                          </span>
-                          <span style={{ fontSize: 12.5, flex: 1 }}>{conv.rule}</span>
-                        </div>
-                        <div className="oak-ui-row">
-                          <button
-                            type="button"
-                            className="oak-ui-btn oak-ui-btn-sm"
-                            disabled={busy}
-                            onClick={() => {
-                              setEditingSpecId(conv.id);
-                              setEditingSpecCat(conv.category);
-                              setEditingSpecRule(conv.rule);
-                            }}
-                          >
-                            编辑
-                          </button>
-                          <button
-                            type="button"
-                            className="oak-ui-chip-del"
-                            disabled={busy}
-                            title="删除该条规范"
-                            onClick={() => void handleRemoveConvention(conv.id)}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                ))}
-              </div>
-
-              <div className="oak-ui-row">
-                <select
-                  className="oak-ui-select"
-                  value={newSpecCategory}
-                  onChange={(e: ChangeEvent<HTMLSelectElement>) =>
-                    setNewSpecCategory(e.target.value as WritingConventionCategory)
-                  }
-                >
-                  {(["tone", "format", "content", "ban"] as WritingConventionCategory[]).map(
-                    (cat) => (
-                      <option key={cat} value={cat}>
-                        {SPEC_CATEGORY_LABELS[cat]}
-                      </option>
-                    )
-                  )}
-                </select>
-                <input
-                  type="text"
-                  className="oak-ui-input"
-                  style={{ flex: 1, minWidth: 200 }}
-                  placeholder="+ 手动新增一条立即生效的写作规范（例如：代码示例不超过 15 行；不写反问句）"
-                  value={newSpecRule}
-                  disabled={busy}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNewSpecRule(e.target.value)}
-                  onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-                    if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
-                      e.preventDefault();
-                      void handleAddConvention();
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
-                  disabled={busy || !newSpecRule.trim()}
-                  onClick={() => void handleAddConvention()}
-                >
-                  添加并启用
-                </button>
-              </div>
-            </div>
           </>
         ) : null}
 
@@ -3092,9 +3061,159 @@ export function ObsidianPanel({
               </div>
             </div>
 
+            {/* 4. Confirmed Active Persistent Writing Conventions */}
+            <div className="oak-ui-card">
+              <div className="oak-ui-card-head">
+                <div className="oak-ui-card-title">
+                  <span>4. 已生效《文档编写规范与用户偏好》</span>
+                  <span className="oak-ui-badge oak-ui-badge-ok">
+                    已注入系统提示词 ({activeConventions.length})
+                  </span>
+                </div>
+                <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.writingSpec}>
+                  在 Obsidian 打开 Writing_Spec.md
+                </a>
+              </div>
+
+              <div className="oak-ui-card-desc">
+                仅下方已确认启用的规范会实时注入 DSH 全局系统提示词（下一轮对话与凌晨复盘立即生效）。你在此处手动新增的规范直接生效；AI 自动提炼的规则一律先进入「审阅与规范」页的「候选规范」等你确认。
+              </div>
+
+              <div className="oak-ui-note-list">
+                {activeConventions.map((conv) => (
+                  <div key={conv.id} className="oak-ui-note-row">
+                    {editingSpecId === conv.id ? (
+                      <div style={{ display: "flex", flex: 1, gap: 6, flexWrap: "wrap" }}>
+                        <select
+                          className="oak-ui-select"
+                          value={editingSpecCat}
+                          onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                            setEditingSpecCat(e.target.value as WritingConventionCategory)
+                          }
+                        >
+                          {(["tone", "format", "content", "ban"] as WritingConventionCategory[]).map(
+                            (cat) => (
+                              <option key={cat} value={cat}>
+                                {SPEC_CATEGORY_LABELS[cat]}
+                              </option>
+                            )
+                          )}
+                        </select>
+                        <input
+                          type="text"
+                          className="oak-ui-input"
+                          style={{ flex: 1, minWidth: 200 }}
+                          value={editingSpecRule}
+                          onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                            setEditingSpecRule(e.target.value)
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleSaveEditConvention(conv.id)}
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          className="oak-ui-btn oak-ui-btn-sm"
+                          onClick={() => setEditingSpecId("")}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div
+                          style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 2 }}
+                        >
+                          <div className="oak-ui-row">
+                            <span className="oak-ui-badge">
+                              {SPEC_CATEGORY_LABELS[conv.category]}
+                            </span>
+                            <span style={{ fontSize: 12.5, flex: 1 }}>{conv.rule}</span>
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--oak-text-sec)" }}>
+                            修改时间：{conv.updatedAt || conv.createdAt || "—"} · 生效时间：
+                            {conv.activatedAt || conv.createdAt || "—"}
+                          </div>
+                        </div>
+                        <div className="oak-ui-row">
+                          <button
+                            type="button"
+                            className="oak-ui-btn oak-ui-btn-sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setEditingSpecId(conv.id);
+                              setEditingSpecCat(conv.category);
+                              setEditingSpecRule(conv.rule);
+                            }}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="oak-ui-chip-del"
+                            disabled={busy}
+                            title="删除该条规范"
+                            onClick={() => void handleRemoveConvention(conv.id)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="oak-ui-row">
+                <select
+                  className="oak-ui-select"
+                  value={newSpecCategory}
+                  onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                    setNewSpecCategory(e.target.value as WritingConventionCategory)
+                  }
+                >
+                  {(["tone", "format", "content", "ban"] as WritingConventionCategory[]).map(
+                    (cat) => (
+                      <option key={cat} value={cat}>
+                        {SPEC_CATEGORY_LABELS[cat]}
+                      </option>
+                    )
+                  )}
+                </select>
+                <input
+                  type="text"
+                  className="oak-ui-input"
+                  style={{ flex: 1, minWidth: 200 }}
+                  placeholder="+ 手动新增一条立即生效的写作规范（例如：代码示例不超过 15 行；不写反问句）"
+                  value={newSpecRule}
+                  disabled={busy}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNewSpecRule(e.target.value)}
+                  onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                    if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
+                      e.preventDefault();
+                      void handleAddConvention();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                  disabled={busy || !newSpecRule.trim()}
+                  onClick={() => void handleAddConvention()}
+                >
+                  添加并启用
+                </button>
+              </div>
+            </div>
+
             {/* 4. Anti-buzzword & Anti-defensive Writing Guard */}
             <div className="oak-ui-card">
-              <div className="oak-ui-card-title">4. 文风禁用词与「终态直述」防流水账词库</div>
+              <div className="oak-ui-card-title">5. 文风禁用词与「终态直述」防流水账词库</div>
               <div className="oak-ui-card-desc">
                 正式知识卡片与 SOP 写入时会扫描以下词组：严禁把多轮对话试错过程、防御性解释或周报空话写进正式文档。
               </div>

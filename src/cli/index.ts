@@ -48,9 +48,11 @@ import {
   type WritingConventionStatus,
 } from "../core/collaboration.js";
 import {
+  detectStaleVaultFiles,
   loadOrBootstrapConfig,
   scaffoldVaultDirectories,
   searchVaultNotes,
+  type VaultFileRefreshReport,
 } from "../core/vault.js";
 import { getAdapter, listAdapters } from "../adapters/index.js";
 
@@ -108,6 +110,35 @@ function printHelp(): void {
   process.stdout.write(help);
 }
 
+function printVaultFileRefresh(report: VaultFileRefreshReport | undefined): void {
+  if (!report) return;
+  if (report.files.length === 0) {
+    process.stdout.write(`Vault 文件版本: AGENTS.md 与 WorkOS.base 均与内置版本一致，无需刷新。\n`);
+    return;
+  }
+  const apply = report.mode === "apply";
+  process.stdout.write(
+    apply
+      ? `\n已用内置版本覆盖以下 Vault 文件（旧文件已归档）:\n`
+      : `\n[预览模式] 以下 Vault 文件与内置版本不同（- 为 Vault 当前内容，+ 为内置新版），未写入任何文件:\n`
+  );
+  for (const file of report.files) {
+    process.stdout.write(`\n  ${file.relPath}  (+${file.added} / -${file.removed})\n`);
+    for (const line of file.diffLines) {
+      process.stdout.write(`    ${line}\n`);
+    }
+    if (file.truncated) {
+      process.stdout.write(`    ... 其余差异已省略（每文件最多显示 40 行）\n`);
+    }
+    if (file.archivedTo) {
+      process.stdout.write(`    旧文件已归档至: ${file.archivedTo}\n`);
+    }
+  }
+  if (!apply) {
+    process.stdout.write(`\n确认覆盖请追加 --apply（覆盖前旧文件会归档到归档目录的 vault-files-legacy/<日期>/）。\n`);
+  }
+}
+
 async function cmdInit(rawArgs: string[]): Promise<void> {
   const { values } = parseArgs({
     args: rawArgs,
@@ -118,10 +149,19 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
       "dsh-home": { type: "string" },
       force: { type: "boolean", default: false },
       "refresh-templates": { type: "boolean", default: false },
+      "include-vault-files": { type: "boolean", default: false },
+      apply: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
     },
     allowPositionals: true,
   });
+
+  if (values["include-vault-files"] && !values["refresh-templates"]) {
+    throw new Error("--include-vault-files 需与 --refresh-templates 一起使用");
+  }
+  if (values.apply && !values["include-vault-files"]) {
+    throw new Error("--apply 需与 --refresh-templates --include-vault-files 一起使用（默认仅预览 diff，不写文件）");
+  }
 
   const targetConfigPath =
     values.config ??
@@ -135,6 +175,8 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     const scaffolded = scaffoldVaultDirectories(loaded.config, guard, {
       force: false,
       refreshTemplates: values["refresh-templates"],
+      includeVaultFiles: values["include-vault-files"],
+      apply: values.apply,
     });
     if (values.json) {
       process.stdout.write(
@@ -148,6 +190,7 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     if (scaffolded.configuredObsidianFiles.length > 0) {
       process.stdout.write(`对齐 Obsidian 配置: ${scaffolded.configuredObsidianFiles.join(", ")}\n`);
     }
+    printVaultFileRefresh(scaffolded.vaultFileRefresh);
     return;
   }
 
@@ -175,6 +218,8 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     const scaffolded = scaffoldVaultDirectories(loaded.config, guard, {
       force: false,
       refreshTemplates: values["refresh-templates"],
+      includeVaultFiles: values["include-vault-files"],
+      apply: values.apply,
     });
     if (values.json) {
       process.stdout.write(
@@ -188,6 +233,7 @@ async function cmdInit(rawArgs: string[]): Promise<void> {
     if (scaffolded.configuredObsidianFiles.length > 0) {
       process.stdout.write(`对齐 Obsidian 配置: ${scaffolded.configuredObsidianFiles.join(", ")}\n`);
     }
+    printVaultFileRefresh(scaffolded.vaultFileRefresh);
     return;
   }
 
@@ -323,6 +369,7 @@ async function cmdDoctor(rawArgs: string[]): Promise<void> {
       blockSecretsOnWrite: loaded.config.security.blockSecretsOnWrite,
     },
     adapters: adapterChecks,
+    vaultFiles: detectStaleVaultFiles(loaded.config, guard),
   };
 
   if (values.json) {
@@ -341,6 +388,13 @@ async function cmdDoctor(rawArgs: string[]): Promise<void> {
   process.stdout.write(`\n[安全读写边界]\n`);
   process.stdout.write(`  - 只读保护区: ${report.security.readOnlyDirs.join(", ")}\n`);
   process.stdout.write(`  - 私密禁区  : ${report.security.denyDirs.join(", ")}\n`);
+  process.stdout.write(`\n[Vault 文件版本]\n`);
+  for (const f of report.vaultFiles.files) {
+    process.stdout.write(`  - ${f.relPath}: ${f.status}\n`);
+  }
+  if (report.vaultFiles.hint) {
+    process.stdout.write(`  提示: ${report.vaultFiles.hint}\n`);
+  }
   process.stdout.write(`\n[多 Agent 适配器状态]\n`);
   for (const ad of adapterChecks) {
     process.stdout.write(

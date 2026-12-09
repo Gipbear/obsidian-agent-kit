@@ -90,7 +90,7 @@ export class DshAdapter implements AgentAdapter {
         "  4. 每日凌晨自动总结昨日全工作区会话并预生成今日晨间待办（或配置定时任务） -> 调用 `skill` 加载 `nightly-review`，配合 `oak_sessions_digest`、`oak_daily_append` 与 `schedule_create`。",
         "  5. 检索过往踩坑记录或工作打法 -> 调用 `skill` 加载 `vault-search`，通过 `oak_vault_search` 或 `oak search` 查询。",
         "  6. 通用笔记增删改查（浏览目录、按路径精读、新建/局部编辑/重命名移动可写区笔记、归档或物理删除） -> 优先调用 `oak_note_list`、`oak_note_read`、`oak_note_write`、`oak_note_update`、`oak_note_move`、`oak_note_delete`（或 `oak note <list|read|write|update|move|delete>`）；删除默认软删除归档至 `90_Archive/Deleted/`，仅在用户明确要求彻底删除时传 `permanent: true`。",
-        "  7. 待决策问题、文章审阅批注与长期《文档编写规范》闭环 -> 调用 `oak_questions`（记录待用户拍板问题 / 读取已回复决策）、`oak_feedback`（读取并应用文章修改建议）、`oak_conventions`（读取或沉淀用户强调的语气/格式/内容规范，文件位于 `00_Inbox/Writing_Spec.md`）；收到改稿或落地请求时可加载 skill `doc-review`。",
+        "  7. 待决策问题、文章审阅批注与长期《文档编写规范》闭环 -> 调用 `oak_questions`（记录待用户拍板问题 / 读取已回复决策）、`oak_feedback`（读取并应用文章修改建议）、`oak_conventions`（读取或沉淀用户强调的语气/格式/内容规范，文件位于 Vault 根目录 `Writing_Spec.md`）；收到改稿或落地请求时可加载 skill `doc-review`。",
         "- **用户偏好自动沉淀规则**：当用户在对话中纠正文档语气、格式结构，或第二次强调某类写作要求时，主动调用 `oak_conventions`（`action: \"add\"`）写入长期规范；所有新建或修改的卡片、文档、日记必须先遵守 `Writing_Spec.md`。",
         "- **全局文档与笔记文风铁律（终态直述，禁带过程包袱与防御性描述）**：",
         "  - 写任何方案文档、技术卡片或总结时，**只直接描述最终敲定落地的方案本身**。如果同一天讨论中途推翻了方案一改用方案二，或当场修掉了初版问题，严禁把未想好的初版细节写进定稿，禁止反复渲染“相比之前方案改进/优化”、“注意这里已不再采用…”、“为避免再次出现刚才的…”等防御性补丁话术。",

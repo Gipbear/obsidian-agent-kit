@@ -134,6 +134,85 @@ export interface OakNightlyScheduleState {
   lastDeliveredAt?: string;
   lastTargetSessionId?: string;
   executionActive?: boolean;
+  lastError?: string;
+}
+
+export type OakNightlyReviewStatus = "active" | "paused" | "missing";
+
+/** 面板首页状态条使用的每晚复盘紧凑状态（由 schedule 记录 + 插件状态文件合成） */
+export interface OakNightlyReviewState {
+  status: OakNightlyReviewStatus;
+  /** schedule 服务是否可用（不可用时 status 为 missing，且无法创建/恢复） */
+  available: boolean;
+  nextRunAt?: string;
+  lastDeliveredAt?: string;
+  /** 复盘 agent 调用 oak_daily_append(nightlyCompleted: true) 回写的时间（ISO） */
+  lastCompletedAt?: string;
+  lastError?: string;
+  executionActive?: boolean;
+}
+
+export interface OakNightlyPluginState {
+  lastCompletedAt?: string;
+  lastError?: string;
+}
+
+const NIGHTLY_STATE_FILE_NAME = "nightly-state.json";
+
+/** 插件状态文件放在配置文件同目录（默认 ~/.config/obsidian-agent-kit/），位于 Vault 之外 */
+export function getNightlyStatePath(configPath: string): string {
+  return path.join(path.dirname(path.resolve(configPath)), NIGHTLY_STATE_FILE_NAME);
+}
+
+export function readNightlyPluginState(configPath: string): OakNightlyPluginState {
+  const filePath = getNightlyStatePath(configPath);
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const rec = raw as Record<string, unknown>;
+    return {
+      ...(typeof rec.lastCompletedAt === "string" ? { lastCompletedAt: rec.lastCompletedAt } : {}),
+      ...(typeof rec.lastError === "string" && rec.lastError ? { lastError: rec.lastError } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/** 记录每晚复盘完成时间（同时清除 lastError），返回写入的时间戳 */
+export function markNightlyCompleted(configPath: string, now: Date = new Date()): string {
+  const filePath = getNightlyStatePath(configPath);
+  const prev = readNightlyPluginState(configPath);
+  const lastCompletedAt = now.toISOString();
+  const next: OakNightlyPluginState = { ...prev, lastCompletedAt };
+  delete next.lastError;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  return lastCompletedAt;
+}
+
+export function buildNightlyReviewState(
+  schedule: OakNightlyScheduleState,
+  pluginState: OakNightlyPluginState,
+  scheduleError?: string
+): OakNightlyReviewState {
+  const status: OakNightlyReviewStatus =
+    schedule.available && schedule.configured
+      ? schedule.status === "active"
+        ? "active"
+        : "paused"
+      : "missing";
+  const lastError = scheduleError ?? pluginState.lastError;
+  return {
+    status,
+    available: schedule.available,
+    ...(status === "active" && schedule.scheduledAt ? { nextRunAt: schedule.scheduledAt } : {}),
+    ...(schedule.lastDeliveredAt ? { lastDeliveredAt: schedule.lastDeliveredAt } : {}),
+    ...(pluginState.lastCompletedAt ? { lastCompletedAt: pluginState.lastCompletedAt } : {}),
+    ...(lastError ? { lastError } : {}),
+    ...(schedule.executionActive ? { executionActive: true } : {}),
+  };
 }
 
 export interface OakDiscoveredVaultItem extends DiscoveredObsidianVault {
@@ -159,6 +238,7 @@ export interface OakPanelSnapshot {
   vaultStats: OakVaultStats;
   daily: DailyNoteSnapshot;
   nightlySchedule: OakNightlyScheduleState;
+  nightlyReview: OakNightlyReviewState;
   collaboration: OakCollaborationSnapshot;
 }
 
@@ -286,6 +366,11 @@ async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState
       ? { lastTargetSessionId: matched.lastDelivery.targetSessionId }
       : {}),
     ...(matched.executionActive ? { executionActive: true } : {}),
+    ...(() => {
+      const err = matched.lastDelivery?.error ?? matched.lastError;
+      const text = typeof err === "string" ? err : typeof err?.message === "string" ? err.message : "";
+      return text ? { lastError: text } : {};
+    })(),
   };
 }
 
@@ -806,6 +891,11 @@ export async function buildOakPanelSnapshot(
     vaultStats,
     daily,
     nightlySchedule,
+    nightlyReview: buildNightlyReviewState(
+      nightlySchedule,
+      readNightlyPluginState(configPath),
+      nightlySchedule.lastError
+    ),
     collaboration,
   };
 }
@@ -1521,7 +1611,12 @@ export async function dispatchOakPanelAction(
         }
 
         const nightlySchedule = await inspectNightlySchedule(ctx);
-        return { status: 200, body: { ok: true, nightlySchedule } };
+        const nightlyReview = buildNightlyReviewState(
+          nightlySchedule,
+          readNightlyPluginState(loadOrBootstrapConfig(configPath).configPath),
+          nightlySchedule.lastError
+        );
+        return { status: 200, body: { ok: true, nightlySchedule, nightlyReview } };
       }
 
       case "scheduleRunNow": {
@@ -1557,7 +1652,12 @@ export async function dispatchOakPanelAction(
 
         const runResult = await scheduleSvc.run({ id: target!.id });
         const nightlySchedule = await inspectNightlySchedule(ctx);
-        return { status: 200, body: { ok: true, runResult, nightlySchedule } };
+        const nightlyReview = buildNightlyReviewState(
+          nightlySchedule,
+          readNightlyPluginState(loadOrBootstrapConfig(configPath).configPath),
+          nightlySchedule.lastError
+        );
+        return { status: 200, body: { ok: true, runResult, nightlySchedule, nightlyReview } };
       }
 
       default:

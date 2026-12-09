@@ -13,7 +13,11 @@ import {
 import type { ObsidianBackend } from "../backends/index.js";
 import { VaultSecurityGuard } from "../security/guard.js";
 import { parseMarkdownNote } from "./markdown.js";
-import { buildDefaultWritingSpecMarkdown, getLedgerRelPaths } from "./collaboration.js";
+import {
+  buildDefaultWritingSpecMarkdown,
+  getLedgerRelPaths,
+  getLegacyWritingSpecRelPath,
+} from "./collaboration.js";
 
 export interface VaultSearchHit {
   relPosixPath: string;
@@ -293,10 +297,49 @@ tags:
 - 
 `;
 
+export type VaultFileStatus = "up-to-date" | "outdated" | "missing";
+
+export interface VaultFileVersionEntry {
+  /** 相对 Vault 根的 POSIX 路径 */
+  relPath: string;
+  kind: "vault-file" | "template";
+  status: VaultFileStatus;
+}
+
+export interface StaleVaultFilesReport {
+  files: VaultFileVersionEntry[];
+  /** 存在 outdated 文件时给出的操作提示（否则为 undefined） */
+  hint?: string;
+}
+
+export const VAULT_FILES_REFRESH_HINT =
+  "运行 oak init --refresh-templates --include-vault-files 预览差异；加 --apply 才会覆盖";
+
+/** 每个文件最多展示的 diff 行数 */
+const VAULT_FILE_DIFF_MAX_LINES = 40;
+
+export interface VaultFileRefreshEntry {
+  relPath: string;
+  added: number;
+  removed: number;
+  /** 行级 diff 摘要：`-` 为 Vault 当前内容，`+` 为插件内置新版；最多 40 行 */
+  diffLines: string[];
+  truncated: boolean;
+  /** 仅 apply 模式：旧文件归档后的相对路径 */
+  archivedTo?: string;
+}
+
+export interface VaultFileRefreshReport {
+  mode: "preview" | "apply";
+  files: VaultFileRefreshEntry[];
+}
+
 export interface ScaffoldVaultResult {
   createdDirs: string[];
   writtenFiles: string[];
   configuredObsidianFiles: string[];
+  /** 仅在 refreshTemplates + includeVaultFiles 时返回 */
+  vaultFileRefresh?: VaultFileRefreshReport;
 }
 
 function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
@@ -443,10 +486,196 @@ export function configureObsidianVaultSettings(
   return configuredFiles;
 }
 
+interface BuiltinVaultFile {
+  relPath: string;
+  kind: "vault-file" | "template";
+  content: string;
+}
+
+function getBuiltinTemplateFiles(config: ObsidianKitConfig): BuiltinVaultFile[] {
+  const dir = config.vault.dirs.templates;
+  return [
+    { relPath: `${dir}/knowledge-card.md`, kind: "template", content: CARD_TEMPLATE_MD },
+    { relPath: `${dir}/tech-doc.md`, kind: "template", content: TECH_DOC_TEMPLATE_MD },
+    { relPath: `${dir}/knowledge-doc.md`, kind: "template", content: KNOWLEDGE_DOC_TEMPLATE_MD },
+    { relPath: `${dir}/daily-work-log.md`, kind: "template", content: DAILY_TEMPLATE_MD },
+  ];
+}
+
+function getBuiltinVaultRootFiles(): BuiltinVaultFile[] {
+  return [
+    { relPath: "AGENTS.md", kind: "vault-file", content: VAULT_AGENTS_MD },
+    { relPath: "WorkOS.base", kind: "vault-file", content: WORK_OS_BASE_YAML },
+  ];
+}
+
+/** 比较前统一换行符（CRLF/CR → LF）、去除 BOM 与末尾空白，避免 Windows 误报 */
+function normalizeForCompare(text: string): string {
+  return text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trimEnd();
+}
+
+/**
+ * 检测 Vault 内 AGENTS.md、WorkOS.base 与模板目录下的内置模板是否落后于插件当前内置内容。
+ * outdated 仅代表「与内置版本不同」——用户可能手改过，是否覆盖由用户决定。
+ */
+export function detectStaleVaultFiles(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard = new VaultSecurityGuard(config)
+): StaleVaultFilesReport {
+  const builtin = [...getBuiltinVaultRootFiles(), ...getBuiltinTemplateFiles(config)];
+  const files: VaultFileVersionEntry[] = builtin.map((item) => {
+    const absPath = path.resolve(guard.vaultRoot, item.relPath);
+    let status: VaultFileStatus;
+    try {
+      if (!fs.statSync(absPath).isFile()) {
+        status = "missing";
+      } else {
+        const current = fs.readFileSync(absPath, "utf8");
+        status = normalizeForCompare(current) === normalizeForCompare(item.content) ? "up-to-date" : "outdated";
+      }
+    } catch {
+      status = "missing";
+    }
+    return { relPath: item.relPath, kind: item.kind, status };
+  });
+  return {
+    files,
+    ...(files.some((f) => f.status === "outdated") ? { hint: VAULT_FILES_REFRESH_HINT } : {}),
+  };
+}
+
+/** 简单逐行 diff（LCS）。返回带行号的变更行：`- 旧行`（Vault 当前）/ `+ 新行`（内置新版） */
+function buildLineDiff(
+  oldText: string,
+  newText: string,
+  maxLines: number
+): { lines: string[]; added: number; removed: number; truncated: boolean } {
+  const a = normalizeForCompare(oldText).split("\n");
+  const b = normalizeForCompare(newText).split("\n");
+  const ops: Array<{ type: "-" | "+"; line: string; no: number }> = [];
+
+  // 去掉公共前后缀，缩小 LCS 规模
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+
+  if (midA.length * midB.length > 4_000_000) {
+    // 规模过大时退化为整段替换，避免 O(n*m) 内存
+    midA.forEach((line, i) => ops.push({ type: "-", line, no: start + i + 1 }));
+    midB.forEach((line, i) => ops.push({ type: "+", line, no: start + i + 1 }));
+  } else {
+    const n = midA.length;
+    const m = midB.length;
+    const lcs: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        lcs[i]![j] = midA[i] === midB[j] ? lcs[i + 1]![j + 1]! + 1 : Math.max(lcs[i + 1]![j]!, lcs[i]![j + 1]!);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midA[i] === midB[j]) {
+        i++;
+        j++;
+      } else if (lcs[i + 1]![j]! >= lcs[i]![j + 1]!) {
+        ops.push({ type: "-", line: midA[i]!, no: start + i + 1 });
+        i++;
+      } else {
+        ops.push({ type: "+", line: midB[j]!, no: start + j + 1 });
+        j++;
+      }
+    }
+    while (i < n) {
+      ops.push({ type: "-", line: midA[i]!, no: start + i + 1 });
+      i++;
+    }
+    while (j < m) {
+      ops.push({ type: "+", line: midB[j]!, no: start + j + 1 });
+      j++;
+    }
+  }
+
+  const clip = (s: string) => (s.length > 160 ? `${s.slice(0, 160)}…` : s);
+  const rendered = ops.map((op) => `${op.type} L${op.no}: ${clip(op.line)}`);
+  return {
+    lines: rendered.slice(0, maxLines),
+    added: ops.filter((o) => o.type === "+").length,
+    removed: ops.filter((o) => o.type === "-").length,
+    truncated: rendered.length > maxLines,
+  };
+}
+
+function formatLocalDate(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** 预览（默认）或应用（apply）AGENTS.md / WorkOS.base 的刷新；仅处理 outdated 文件 */
+function refreshVaultRootFiles(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  apply: boolean,
+  writtenFiles: string[]
+): VaultFileRefreshReport {
+  const entries: VaultFileRefreshEntry[] = [];
+  const archiveRel = `${config.vault.dirs.archive}/vault-files-legacy/${formatLocalDate()}`;
+
+  for (const item of getBuiltinVaultRootFiles()) {
+    const { absPath } = guard.resolveVaultPath(item.relPath);
+    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) continue;
+    const current = fs.readFileSync(absPath, "utf8");
+    if (normalizeForCompare(current) === normalizeForCompare(item.content)) continue;
+
+    const diff = buildLineDiff(current, item.content, VAULT_FILE_DIFF_MAX_LINES);
+    const entry: VaultFileRefreshEntry = {
+      relPath: item.relPath,
+      added: diff.added,
+      removed: diff.removed,
+      diffLines: diff.lines,
+      truncated: diff.truncated,
+    };
+
+    if (apply) {
+      // 路径安全检查：归档目录必须落在 Vault 内且可写
+      const archive = guard.assertCanWrite(archiveRel);
+      fs.mkdirSync(archive.absPath, { recursive: true });
+      const baseName = path.basename(item.relPath);
+      let target = path.join(archive.absPath, baseName);
+      if (fs.existsSync(target)) {
+        target = path.join(archive.absPath, `${Date.now()}-${baseName}`);
+      }
+      fs.copyFileSync(absPath, target);
+      fs.writeFileSync(absPath, item.content, "utf8");
+      entry.archivedTo = `${archiveRel}/${path.basename(target)}`;
+      writtenFiles.push(item.relPath);
+      writtenFiles.push(`${entry.archivedTo} (旧文件归档)`);
+    }
+    entries.push(entry);
+  }
+
+  return { mode: apply ? "apply" : "preview", files: entries };
+}
+
 export function scaffoldVaultDirectories(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
-  options?: { force?: boolean; configureObsidian?: boolean; refreshTemplates?: boolean }
+  options?: {
+    force?: boolean;
+    configureObsidian?: boolean;
+    refreshTemplates?: boolean;
+    /** 仅在 refreshTemplates 为 true 时生效：把 AGENTS.md 与 WorkOS.base 纳入刷新（默认仅预览） */
+    includeVaultFiles?: boolean;
+    /** 配合 includeVaultFiles：真正覆盖（覆盖前归档旧文件） */
+    apply?: boolean;
+  }
 ): ScaffoldVaultResult {
   fs.mkdirSync(guard.vaultRoot, { recursive: true });
   const createdDirs: string[] = [];
@@ -464,10 +693,7 @@ export function scaffoldVaultDirectories(
     { relPath: "WorkOS.base", content: WORK_OS_BASE_YAML },
     { relPath: ".gitignore", content: VAULT_GITIGNORE },
     { relPath: "AGENTS.md", content: VAULT_AGENTS_MD },
-    { relPath: `${config.vault.dirs.templates}/knowledge-card.md`, content: CARD_TEMPLATE_MD },
-    { relPath: `${config.vault.dirs.templates}/tech-doc.md`, content: TECH_DOC_TEMPLATE_MD },
-    { relPath: `${config.vault.dirs.templates}/knowledge-doc.md`, content: KNOWLEDGE_DOC_TEMPLATE_MD },
-    { relPath: `${config.vault.dirs.templates}/daily-work-log.md`, content: DAILY_TEMPLATE_MD },
+    ...getBuiltinTemplateFiles(config).map(({ relPath, content }) => ({ relPath, content })),
   ];
 
   for (const item of seedFiles) {
@@ -485,8 +711,14 @@ export function scaffoldVaultDirectories(
   const { writingSpecRelPath } = getLedgerRelPaths(config);
   const absWritingSpec = path.resolve(guard.vaultRoot, writingSpecRelPath);
   if (!fs.existsSync(absWritingSpec)) {
-    fs.mkdirSync(path.dirname(absWritingSpec), { recursive: true });
-    fs.writeFileSync(absWritingSpec, buildDefaultWritingSpecMarkdown(), "utf8");
+    const legacyAbs = path.resolve(guard.vaultRoot, getLegacyWritingSpecRelPath(config));
+    if (fs.existsSync(legacyAbs)) {
+      // 旧位置 00_Inbox/Writing_Spec.md -> Vault 根目录
+      fs.renameSync(legacyAbs, absWritingSpec);
+    } else {
+      fs.mkdirSync(path.dirname(absWritingSpec), { recursive: true });
+      fs.writeFileSync(absWritingSpec, buildDefaultWritingSpecMarkdown(), "utf8");
+    }
     writtenFiles.push(writingSpecRelPath);
   }
 
@@ -508,12 +740,17 @@ export function scaffoldVaultDirectories(
     }
   }
 
+  const vaultFileRefresh =
+    options?.refreshTemplates && options.includeVaultFiles
+      ? refreshVaultRootFiles(config, guard, options.apply === true, writtenFiles)
+      : undefined;
+
   const configuredObsidianFiles =
     options?.configureObsidian === false
       ? []
       : configureObsidianVaultSettings(config, guard, { force: options?.force });
 
-  return { createdDirs, writtenFiles, configuredObsidianFiles };
+  return { createdDirs, writtenFiles, configuredObsidianFiles, ...(vaultFileRefresh ? { vaultFileRefresh } : {}) };
 }
 
 export interface BootstrapConfigResult extends LoadedConfigResult {

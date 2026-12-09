@@ -83,15 +83,15 @@ node ./bin/oak.js doctor
 
 | 命令 | 作用说明 |
 | :--- | :--- |
-| `oak init --vault <path>` | 初始化全局或项目级 `config.yaml`，创建知识库目录与 `WorkOS.base`；已有知识库加 `--refresh-templates` 可把 3 个模板文件刷新为最新版（旧的两套卡片模板会归档到 `90_Archive/templates-legacy/`） |
-| `oak doctor [--json]` | 检查配置文件、Obsidian 连接通道（REST / CLI / 文件系统）、安全边界与 Agent 同步状态 |
+| `oak init --vault <path>` | 初始化全局或项目级 `config.yaml`，创建知识库目录与 `WorkOS.base`；已有知识库加 `--refresh-templates` 可把内置模板文件刷新为最新版（旧的两套卡片模板会归档到 `90_Archive/templates-legacy/`）；再加 `--include-vault-files` 会把 Vault 根的 `AGENTS.md` 与 `WorkOS.base` 纳入刷新，默认仅预览行级 diff（不写文件），同时加 `--apply` 才覆盖，覆盖前旧文件归档到 `90_Archive/vault-files-legacy/<日期>/` |
+| `oak doctor [--json]` | 检查配置文件、Obsidian 连接通道（REST / CLI / 文件系统）、安全边界与 Agent 同步状态；新增 `[Vault 文件版本]` 一节，列出 `AGENTS.md`、`WorkOS.base` 与模板文件相对内置版本的状态（`up-to-date` / `outdated` / `missing`），`outdated` 仅表示与内置版本不同（可能是你手改过） |
 | `oak sync --agent dsh` | 将配置与确定性操作命令编译同步至 `~/.dsh/skills/*` 与 `~/.dsh/AGENTS.md` |
 | `oak adapters` | 查看当前已支持（`dsh`）与二期预留（`opencode`、`cursor`）的适配器状态 |
 | `oak card create --domain dev\|work --stdin` | 校验 6 个固定标题、拦截官腔黑话与泄露密钥、自动发现库内 `[[双链]]` 并写入卡片 |
 | `oak daily append ...` | 按固定板块增量追加今日工作日记，支持 `--done` 自动勾选待办与 `--highlight` 述职标记 |
 | `oak question <list\|add\|reply\|resolve\|remove>` | 管理待决策问题台账（`00_Inbox/Pending_Questions.md`） |
 | `oak feedback <list\|add\|apply\|remove>` | 管理文章审阅修改建议队列（`00_Inbox/Doc_Feedback.md`） |
-| `oak spec <list\|add\|approve\|remove>` | 管理长期《文档编写规范与用户偏好》与 AI 候选规范审核（`00_Inbox/Writing_Spec.md`） |
+| `oak spec <list\|add\|approve\|remove>` | 管理长期《文档编写规范与用户偏好》与 AI 候选规范审核（Vault 根目录 `Writing_Spec.md`） |
 | `oak search "<关键词>" [--domain dev\|work]` | 在跳过 `Private`/`Finance` 等禁区的前提下检索库内卡片与日记 |
 
 ---
