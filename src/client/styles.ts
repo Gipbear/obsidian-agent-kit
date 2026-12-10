@@ -715,6 +715,255 @@ export const OAK_PANEL_CSS = `
   background: var(--oak-bg-base);
   flex-wrap: wrap;
 }
+
+.oak-hm-card {
+  --oak-hm-tone: var(--oak-accent);
+  --oak-hm-gold: #d97706;
+  min-width: 0;
+}
+
+.oak-hm-card[data-dimension="notes"] {
+  --oak-hm-tone: #16a34a;
+}
+
+.oak-hm-card .oak-ui-card-title,
+.oak-hm-controls {
+  flex-wrap: wrap;
+}
+
+.oak-hm-controls,
+.oak-hm-toggle {
+  display: flex;
+  gap: 5px;
+}
+
+.oak-hm-toggle {
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--oak-border);
+  border-radius: 7px;
+}
+
+.oak-hm-toggle > button {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 3px 6px;
+  color: var(--oak-text-sec);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.oak-hm-toggle > button:is(:hover, [aria-pressed="true"]) {
+  background: var(--oak-bg-active);
+  color: var(--oak-text);
+}
+
+.oak-hm-scroll {
+  overflow-x: auto;
+  min-width: 0;
+  padding: 2px 0 4px;
+}
+
+.oak-hm-calendar {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 4px;
+  width: 100%;
+}
+
+.oak-hm-months,
+.oak-hm-weekdays,
+.oak-hm-grid {
+  display: grid;
+  gap: 3px;
+}
+
+.oak-hm-months {
+  grid-column: 2;
+  align-items: end;
+}
+
+.oak-hm-weekdays {
+  grid-column: 1;
+  grid-row: 2;
+  grid-template-rows: repeat(7, minmax(0, 1fr));
+  align-items: center;
+  justify-items: center;
+}
+
+.oak-hm-months,
+.oak-hm-weekdays {
+  color: var(--oak-text-sec);
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.oak-hm-grid {
+  grid-column: 2;
+  grid-row: 2;
+  grid-template-rows: repeat(7, auto);
+  grid-auto-flow: column;
+}
+
+.oak-hm-cell,
+.oak-hm-key {
+  background: var(--oak-bg-active);
+  border: 1px solid transparent;
+  border-radius: 2px;
+  box-sizing: border-box;
+}
+
+.oak-hm-cell[data-level="1"], .oak-hm-key[data-level="1"] {
+  background: color-mix(in srgb, var(--oak-hm-tone) 28%, var(--oak-bg-active));
+}
+.oak-hm-cell[data-level="2"], .oak-hm-key[data-level="2"] {
+  background: color-mix(in srgb, var(--oak-hm-tone) 50%, var(--oak-bg-active));
+}
+.oak-hm-cell[data-level="3"], .oak-hm-key[data-level="3"] {
+  background: color-mix(in srgb, var(--oak-hm-tone) 74%, var(--oak-bg-active));
+}
+.oak-hm-cell[data-level="4"], .oak-hm-key[data-level="4"] {
+  background: var(--oak-hm-tone);
+}
+.oak-hm-cell[data-marked="true"], .oak-hm-key[data-marked="true"] {
+  border-color: var(--oak-hm-gold);
+}
+
+.oak-hm-cell {
+  appearance: none;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  min-width: 9px;
+  min-height: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+.oak-hm-cell:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  outline: 1px solid var(--oak-text-sec);
+  outline-offset: 0;
+}
+
+.oak-hm-legend,
+.oak-hm-legend-scale,
+.oak-hm-detail,
+.oak-hm-detail-content {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.oak-hm-legend,
+.oak-hm-detail {
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.oak-hm-legend {
+  color: var(--oak-text-sec);
+  font-size: 11px;
+}
+.oak-hm-legend-scale {
+  gap: 4px;
+}
+.oak-hm-key {
+  width: 10px;
+  height: 10px;
+}
+.oak-hm-key-marked {
+  margin-left: 6px;
+}
+.oak-hm-detail {
+  padding-top: 8px;
+  border-top: 1px solid var(--oak-border);
+}
+.oak-hm-detail-content {
+  gap: 6px;
+  font-size: 12px;
+}
+.oak-hm-mark-badge {
+  border-color: var(--oak-hm-gold);
+}
+
+.oak-ui-health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+}
+
+.oak-ui-health-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-base);
+}
+
+.oak-ui-health-metrics {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--oak-text-sec);
+}
+
+.oak-ui-health-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 0.5px dashed var(--oak-border);
+  font-size: 11.5px;
+  color: var(--oak-text-sec);
+}
+
+.oak-usage-trend {
+  display: grid;
+  gap: 4px;
+}
+
+.oak-usage-bars {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  align-items: end;
+  gap: 3px;
+  height: 44px;
+}
+
+.oak-usage-bar {
+  border-radius: 3px 3px 1px 1px;
+  background: var(--oak-accent);
+}
+
+.oak-usage-bar[data-empty="true"] {
+  background: var(--oak-bg-active);
+}
+
+.oak-ui-tool-tags {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.oak-ui-tool-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-card);
+  font-size: 11px;
+  color: var(--oak-text-sec);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 `;
 
 export function mountOakPanelStyles(): () => void {

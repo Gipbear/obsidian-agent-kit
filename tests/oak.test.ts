@@ -10,6 +10,8 @@ import {
   addWritingConvention,
   apply,
   appendDailyLog,
+  buildOakPanelSnapshot,
+  buildVaultActivityHeatmap,
   commitVaultChangesIfRepo,
   createOakFetchHandler,
   dispatchOakPanelAction,
@@ -17,11 +19,16 @@ import {
   FilesystemBackend,
   formatLocalDate,
   getAdapter,
+  getUsageStatePath,
+  inspectVaultHealth,
   launchObsidianUri,
   listWritingConventions,
   loadConfig,
   NIGHTLY_SCHEDULE_MARKER,
   parseWritingSpecMarkdown,
+  readOakUsageDailyMap,
+  readOakUsageSummary,
+  recordOakToolUsage,
   resolveBackend,
   saveStructuredCard,
   saveValidatedRawCard,
@@ -72,6 +79,209 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     expect(() =>
       guard.assertContentSafeForWrite("const key = 'sk-proj-1234567890abcdefghijklmnop';")
     ).toThrow(/敏感凭据泄露拦截/);
+  });
+
+  it("blocks read and write through a junction or symlink escaping the Vault", () => {
+    const root = makeTempDir("oak-realpath-");
+    const vaultDir = path.join(root, "Vault");
+    const outsideDir = path.join(root, "Vault-extra");
+    const { config } = writeConfigFile(path.join(root, "config.yaml"), { vault: { path: vaultDir } });
+    const guard = new VaultSecurityGuard(config);
+    expect(guard.assertCanWrite("New/missing.md").absPath).toBe(path.join(vaultDir, "New", "missing.md"));
+
+    fs.mkdirSync(vaultDir);
+    fs.mkdirSync(outsideDir);
+    fs.mkdirSync(path.join(vaultDir, "Internal"));
+    fs.mkdirSync(path.join(vaultDir, "20_Permanent"));
+    fs.writeFileSync(path.join(outsideDir, "existing.md"), "# Outside");
+    const linkKind = process.platform === "win32" ? "junction" : "dir";
+    fs.symlinkSync(outsideDir, path.join(vaultDir, "Outside"), linkKind);
+    fs.symlinkSync(path.join(vaultDir, "Internal"), path.join(vaultDir, "Inside"), linkKind);
+    fs.symlinkSync(path.join(vaultDir, "20_Permanent"), path.join(vaultDir, "PermanentAlias"), linkKind);
+    expect(() => guard.assertCanRead("Outside/existing.md")).toThrow(
+      '软链接越界拦截: "Outside/existing.md" 指向了知识库外部目录'
+    );
+    expect(() => guard.assertCanWrite("Outside/missing/child.md")).toThrow(/软链接越界拦截/);
+    expect(() => guard.assertCanWrite("Inside/missing.md")).not.toThrow();
+    expect(() => guard.assertCanWrite("PermanentAlias/missing.md")).toThrow(/只读目录保护拦截/);
+  });
+
+  it("persists lifetime usage outside the Vault and keeps rolling local-day counts", () => {
+    const root = makeTempDir("oak-usage-");
+    const vaultDir = path.join(root, "Vault");
+    const configPath = path.join(root, "config", "config.yaml");
+    writeConfigFile(configPath, { vault: { path: vaultDir } });
+    const today = new Date(2026, 11, 10, 12);
+    const daysAgo = (n: number) => new Date(2026, 11, 10 - n, 12);
+    const usagePath = getUsageStatePath(configPath);
+    expect(usagePath).toBe(path.join(root, "config", "usage.json"));
+    expect(readOakUsageSummary(configPath, today)).toMatchObject({ total: 0, lastUsedAt: null });
+    expect(readOakUsageDailyMap(configPath)).toEqual({});
+
+    for (const n of [365, 364, 30, 29, 7, 6, 0, 0]) {
+      recordOakToolUsage(configPath, "oak_doctor", daysAgo(n));
+    }
+    for (let i = 0; i < 9; i++) recordOakToolUsage(configPath, `oak_demo_${i}`, today);
+
+    const summary = readOakUsageSummary(configPath, today);
+    expect(summary).toMatchObject({ total: 17, today: 11, last7: 12, last30: 14, lastUsedAt: today.toISOString() });
+    expect(summary.byTool).toHaveLength(8);
+    expect(summary.byTool[0]).toEqual({ name: "oak_doctor", count: 8 });
+    expect(summary.daily).toHaveLength(14);
+    expect(summary.daily[0]).toEqual({ date: formatLocalDate(daysAgo(13)), count: 0 });
+    expect(summary.daily[13]).toEqual({ date: "2026-12-10", count: 11 });
+    const stored = JSON.parse(fs.readFileSync(usagePath, "utf8"));
+    expect(stored.daily).not.toHaveProperty(formatLocalDate(daysAgo(365)));
+    expect(stored.daily).toHaveProperty(formatLocalDate(daysAgo(364)), 1);
+    expect(readOakUsageDailyMap(configPath)).toEqual(stored.daily);
+    expect(fs.existsSync(path.join(vaultDir, "usage.json"))).toBe(false);
+    expect(fs.readdirSync(path.dirname(usagePath)).sort()).toEqual(["config.yaml", "usage.json"]);
+    fs.writeFileSync(usagePath, "{ broken json");
+    expect(readOakUsageDailyMap(configPath)).toEqual({});
+  });
+
+  it("includes 364 local days of journal, card and tool activity in the panel snapshot", async () => {
+    const root = makeTempDir("oak-heatmap-panel-");
+    const vaultDir = path.join(root, "Vault");
+    const configPath = path.join(root, "config.yaml");
+    const now = new Date(2026, 11, 10, 12);
+    const yesterday = new Date(2026, 11, 9, 12);
+    writeConfigFile(configPath, { vault: { path: vaultDir }, backend: { mode: "filesystem" } });
+    const seed = (rel: string, text: string) => {
+      const abs = path.join(vaultDir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, text, "utf8");
+      fs.utimesSync(abs, now, now);
+    };
+    seed("50_Daily/2026-12-10.md", "---\r\nhighlight: true\r\n---\r\n# Today");
+    seed("50_Daily/2026-12-09.md", '---\nhighlight: "true"\n---\n# Yesterday');
+    seed("40_AI_Drafts/Dev/2026-12-10-card.md", "---\ncreated: 2026-12-10\n---\n# New card");
+    recordOakToolUsage(configPath, "oak_doctor", yesterday);
+    recordOakToolUsage(configPath, "oak_daily_append", now);
+    recordOakToolUsage(configPath, "oak_vault_search", now);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(now);
+      const snapshot = await buildOakPanelSnapshot({}, { configPath, date: "2026-12-01" });
+      expect(snapshot.daily.date).toBe("2026-12-01");
+      expect(snapshot.activityHeatmap).toHaveLength(364);
+      expect(snapshot.activityHeatmap.map(({ date }) => date)).toEqual(
+        Array.from({ length: 364 }, (_, i) => formatLocalDate(new Date(2026, 11, 10 - 363 + i, 12)))
+      );
+      expect(snapshot.activityHeatmap.slice(-2)).toEqual([
+        { date: "2026-12-09", hasDaily: true, highlight: false, notes: 0, aiCalls: 1 },
+        { date: "2026-12-10", hasDaily: true, highlight: true, notes: 1, aiCalls: 2 },
+      ]);
+      expect(snapshot.usage.daily.slice(-2)).toEqual([
+        { date: "2026-12-09", count: 1 },
+        { date: "2026-12-10", count: 2 },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts each readable note once and honors configured Vault exclusions and journal paths", () => {
+    const root = makeTempDir("oak-heatmap-vault-");
+    const vaultDir = path.join(root, "Vault");
+    const configPath = path.join(root, "config.yaml");
+    const { config } = writeConfigFile(configPath, {
+      vault: { path: vaultDir, dirs: { dailyLogs: "Work/Journals/", templates: "Work/Templates", archive: "Old" } },
+      security: { denyDirs: ["Work/Private"] },
+    });
+    const guard = new VaultSecurityGuard(config);
+    const now = new Date(2026, 0, 3, 12);
+    const seed = (rel: string, text = "# Note", mtime = now) => {
+      const abs = path.join(vaultDir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, text, "utf8");
+      fs.utimesSync(abs, mtime, mtime);
+    };
+    seed("Work/Journals/2025-12-31.md", "---\nhighlight: true\n---");
+    seed("00_Inbox/Updated.md", "---\ncreated: 2025-12-30\n---\n# Modified on January 3");
+    seed("00_Inbox/Recorded.md", "---\ncreated: 2025-02-29\ndate: 2026-01-02\n---\n# Use a valid date", new Date(2024, 0, 1, 12));
+    seed("20_Permanent/Fallback.md", "---\ncreated: [broken\n---\n# Use mtime", new Date(2026, 0, 1, 12));
+    seed("00_Inbox/Old.md", "# Outside the window", new Date(2024, 0, 1, 12));
+    for (const dir of ["Work/Private", "Work/Templates", "Old", "99_Templates", "90_Archive"]) {
+      seed(`${dir}/Excluded.md`);
+    }
+    for (const file of ["AGENTS.md", "Writing_Spec.md", "00_Inbox/Pending_Questions.md", "00_Inbox/Doc_Feedback.md"]) {
+      seed(file);
+    }
+    seed("00_Inbox/attachment.txt");
+
+    const days = buildVaultActivityHeatmap(config, guard, configPath, now, 1);
+    expect(days.map(({ date, hasDaily, notes, aiCalls, highlight }) => [date, hasDaily, notes, aiCalls, highlight])).toEqual([
+      ["2025-12-28", false, 0, 0, false],
+      ["2025-12-29", false, 0, 0, false],
+      ["2025-12-30", false, 0, 0, false],
+      ["2025-12-31", true, 0, 0, true],
+      ["2026-01-01", false, 1, 0, false],
+      ["2026-01-02", false, 1, 0, false],
+      ["2026-01-03", false, 1, 0, false],
+    ]);
+  });
+
+  it("inspects note health using readable wiki links, aliases and draft modification times", () => {
+    const root = makeTempDir("oak-health-");
+    const vaultDir = path.join(root, "Vault");
+    const { config } = writeConfigFile(path.join(root, "config.yaml"), { vault: { path: vaultDir } });
+    const guard = new VaultSecurityGuard(config);
+    const now = new Date("2026-12-10T12:00:00Z");
+    expect(inspectVaultHealth(config, guard, now)).toMatchObject({ totalNotes: 0, score: 100 });
+
+    const seed = (rel: string, text: string, daysOld = 0) => {
+      const abs = path.join(vaultDir, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, text, "utf8");
+      const mtime = new Date(now.getTime() - daysOld * 24 * 60 * 60 * 1000);
+      fs.utimesSync(abs, mtime, mtime);
+    };
+    seed("00_Inbox/Isolated.md", [
+      "```md",
+      "[[Example Fenced]]",
+      "```",
+      "> ~~~nested",
+      "> [[Example Quoted]]",
+      "> ~~~",
+      "",
+      "    [[Example Indented]]",
+      "",
+      "- `[[Example Inline]]` and `` ` [[Example Longer Inline]] ` ``",
+    ].join("\n"));
+    seed("40_AI_Drafts/Dev/Old.md", "[[Missing Note#heading|label]]", 15);
+    seed("40_AI_Drafts/Dev/Fresh.md", "[[50_Daily/2026-12-10]]", 14);
+    seed("40_AI_Drafts/Work/Verified.md", "---\nstatus: verified\n---\n\n[[../Dev/Fresh.md]]", 20);
+    seed("20_Permanent/Target.md", "---\naliases: [Known Alias]\n---\n\n# Linked via alias");
+    seed("20_Permanent/ByPath.md", "# Linked via path");
+    seed("50_Daily/2026-12-10.md", "[[Known Alias#part|display]] [[20_Permanent/ByPath]] ![[photo.png]] [[#today]]");
+    seed("50_Daily/2026-12-09.md", "# No links, but not an orphan");
+    seed("attachments/photo.png", "");
+    for (const dir of ["Private", "90_Archive", "99_Templates"]) seed(`${dir}/Excluded.md`, "[[Not Scanned]]");
+    for (const name of ["AGENTS.md", "Writing_Spec.md", "00_Inbox/Pending_Questions.md", "00_Inbox/Doc_Feedback.md"]) {
+      seed(name, "[[Isolated]] [[Not Scanned]]");
+    }
+
+    expect(inspectVaultHealth(config, guard, now)).toEqual({
+      totalNotes: 8,
+      orphans: ["00_Inbox/Isolated.md"],
+      orphanCount: 1,
+      brokenLinks: [{ source: "40_AI_Drafts/Dev/Old.md", target: "Missing Note" }],
+      brokenLinkCount: 1,
+      staleDrafts: ["40_AI_Drafts/Dev/Old.md"],
+      staleDraftCount: 1,
+      score: 94,
+    });
+
+    for (let i = 0; i < 40; i++) {
+      seed(`00_Inbox/Orphan-${i}.md`, "# Orphan");
+      seed(`00_Inbox/Broken-${i}.md`, `[[Missing-${i}]]`);
+    }
+    expect(inspectVaultHealth(config, guard, now)).toMatchObject({ orphanCount: 41, brokenLinkCount: 41, score: 0 });
+    const limited = inspectVaultHealth(config, guard, now);
+    expect(limited.orphans).toHaveLength(20);
+    expect(limited.brokenLinks).toHaveLength(20);
   });
 
   it("validates 6-section cards, rejects AI-slop under strict mode, and auto-discovers [[WikiLinks]]", async () => {
@@ -537,6 +747,36 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       "oak_feedback",
       "oak_conventions",
     ]);
+    const readTools = new Set([
+      "oak_sessions_digest", "oak_vault_search", "oak_note_list", "oak_note_read",
+      "oak_doctor", "oak_questions", "oak_feedback", "oak_conventions",
+    ]);
+    for (const [name, tool] of registeredTools) {
+      expect(tool.presentCall({ action: "list" })).toEqual({
+        card: "generic",
+        kind: readTools.has(name) ? "read" : "write",
+        title: expect.stringMatching(/\S/),
+      });
+    }
+    for (const name of ["oak_questions", "oak_feedback", "oak_conventions"]) {
+      expect(registeredTools.get(name).presentCall({ action: "add" })).toMatchObject({
+        card: "generic", kind: "write", title: expect.stringMatching(/\S/),
+      });
+    }
+
+    process.env.OAK_CONFIG = cfgFile;
+    try {
+      const report = JSON.parse(await registeredTools.get("oak_doctor").execute());
+      expect(report.vaultHealth).toMatchObject({ totalNotes: 1, orphanCount: 0, score: 100 });
+      await expect(registeredTools.get("oak_note_read").execute({})).rejects.toThrow();
+    } finally {
+      if (prevOakCfg === undefined) delete process.env.OAK_CONFIG;
+      else process.env.OAK_CONFIG = prevOakCfg;
+    }
+    expect(readOakUsageSummary(cfgFile)).toMatchObject({
+      total: 2,
+      byTool: [{ name: "oak_doctor", count: 1 }, { name: "oak_note_read", count: 1 }],
+    });
 
     const cardOut = JSON.parse(
       await registeredTools.get("oak_card_create").execute({
@@ -1021,6 +1261,8 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     const snap1 = initialRes.body as any;
     expect(snap1.vaultExists).toBe(true);
     expect(snap1.vaultStats.byDir.devNotes).toBe(1);
+    expect(snap1.vaultHealth).toMatchObject({ totalNotes: 1, orphanCount: 1, score: 99 });
+    expect(snap1.usage).toMatchObject({ total: 0, today: 0, byTool: [] });
     expect(snap1.nightlySchedule.available).toBe(true);
     expect(snap1.nightlySchedule.configured).toBe(false);
     expect(snap1.collaboration.relPaths).toEqual({
@@ -1566,6 +1808,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     const report = JSON.parse(chunks.join(""));
     expect(report.vaultFiles.files.find((f: any) => f.relPath === "AGENTS.md").status).toBe("outdated");
     expect(report.vaultFiles.hint).toContain("--refresh-templates --include-vault-files");
+    expect(report.vaultHealth).toMatchObject({ totalNotes: 0, score: 100 });
   });
 
   it("exposes nightlyReview status (missing/active/paused) and records nightlyCompleted write-back", async () => {
@@ -2064,7 +2307,7 @@ describe("DSH open in Obsidian", () => {
     const result = await dispatchOakPanelAction(
       {}, "openInObsidian", { configPath, relPosixPath: "WorkOS.base", ensureDailyDate: "2026-12-10" }, launch
     );
-    const reason = destination === "outside" ? "路径越界拦截" : "隐私黑名单拦截";
+    const reason = destination === "outside" ? "软链接越界拦截" : "隐私黑名单拦截";
     expect(result.status).toBeGreaterThanOrEqual(400);
     expect(result.body).toEqual({ error: expect.stringContaining(reason) });
     expect(fs.readdirSync(destinationDir)).toEqual([]);

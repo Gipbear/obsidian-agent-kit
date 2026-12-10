@@ -64,6 +64,13 @@ import {
   scaffoldVaultDirectories,
   type ScaffoldVaultResult,
 } from "../core/vault.js";
+import {
+  buildVaultActivityHeatmap,
+  inspectVaultHealth,
+  type OakActivityHeatmapDay,
+  type OakVaultHealthReport,
+} from "../core/health.js";
+import { readOakUsageSummary, type OakUsageSummary } from "../core/usage.js";
 import { VaultSecurityGuard } from "../security/guard.js";
 
 export const OAK_API_PATH = "/api/obsidian-agent-kit";
@@ -240,6 +247,9 @@ export interface OakPanelSnapshot {
   activeBackend?: BackendKind;
   backends: BackendStatus[];
   vaultStats: OakVaultStats;
+  vaultHealth: OakVaultHealthReport;
+  usage: OakUsageSummary;
+  activityHeatmap: OakActivityHeatmapDay[];
   daily: DailyNoteSnapshot;
   nightlySchedule: OakNightlyScheduleState;
   nightlyReview: OakNightlyReviewState;
@@ -286,21 +296,8 @@ export function launchObsidianUri(
 
 function assertObsidianTargetCanRead(guard: VaultSecurityGuard, relPosixPath: string) {
   const resolved = guard.assertCanRead(relPosixPath.replace(/\\/g, "/"));
-  const target = guard.assertCanRead(resolved.relPosixPath.trim());
-  if (!fs.existsSync(guard.vaultRoot)) return target;
-
-  // A junction or symlink can escape the vault or enter a denyDir, even for a missing daily file.
-  let ancestor = target.absPath;
-  while (ancestor !== guard.vaultRoot && !fs.existsSync(ancestor)) {
-    ancestor = path.dirname(ancestor);
-  }
-  const realTarget = path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, target.absPath));
-  const realRelPath = path.relative(fs.realpathSync.native(guard.vaultRoot), realTarget);
-  if (path.isAbsolute(realRelPath)) {
-    throw new Error(`路径越界拦截: "${relPosixPath}" 超出了知识库根目录 (${guard.vaultRoot})`);
-  }
-  guard.assertCanRead(realRelPath);
-  return target;
+  const trimmed = resolved.relPosixPath.trim();
+  return trimmed === resolved.relPosixPath ? resolved : guard.assertCanRead(trimmed);
 }
 
 function normalizeComparablePath(p: string): string {
@@ -920,6 +917,22 @@ export async function buildOakPanelSnapshot(
     };
   }
 
+  const now = new Date();
+  const vaultHealth: OakVaultHealthReport = vaultExists
+    ? inspectVaultHealth(config, guard, now)
+    : {
+        totalNotes: 0,
+        orphans: [],
+        orphanCount: 0,
+        brokenLinks: [],
+        brokenLinkCount: 0,
+        staleDrafts: [],
+        staleDraftCount: 0,
+        score: 100,
+      };
+  const usage = readOakUsageSummary(configPath, now);
+  const activityHeatmap = buildVaultActivityHeatmap(config, guard, configPath, now);
+
   return {
     configPath,
     resolvedVaultPath,
@@ -936,6 +949,9 @@ export async function buildOakPanelSnapshot(
     ...(activeBackend ? { activeBackend } : {}),
     backends,
     vaultStats,
+    vaultHealth,
+    usage,
+    activityHeatmap,
     daily,
     nightlySchedule,
     nightlyReview: buildNightlyReviewState(

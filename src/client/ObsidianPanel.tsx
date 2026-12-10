@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent, MouseEvent, ReactNode } from "react";
 import type { OakPanelSnapshot, OakReviewableNoteItem } from "../adapters/dsh-api.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
@@ -9,6 +9,8 @@ import type {
   OakWritingConvention,
   WritingConventionCategory,
 } from "../core/collaboration.js";
+import type { OakActivityHeatmapDay } from "../core/health.js";
+import type { OakUsageSummary } from "../core/usage.js";
 import { oakClientApi, type OpenInObsidianParams } from "./api.js";
 
 export type OakSurfaceMode = "page" | "sidebar" | "embedded";
@@ -93,6 +95,211 @@ function SwitchControl({
     >
       <span className="oak-ui-switch-thumb" />
     </button>
+  );
+}
+
+const HEATMAP_DIMENSIONS = [
+  { value: "all", label: "综合活跃" },
+  { value: "notes", label: "知识产出" },
+  { value: "ai", label: "AI 调用" },
+] as const;
+const HEATMAP_SPANS = [{ weeks: 26, label: "半年" }, { weeks: 52, label: "全年" }] as const;
+const HEATMAP_WEEKDAYS = ["日", "一", "", "三", "", "五", ""];
+const HEATMAP_LEVELS = [0, 1, 2, 3, 4];
+type HeatmapDimension = (typeof HEATMAP_DIMENSIONS)[number]["value"];
+
+function activityValue(day: OakActivityHeatmapDay, dimension: HeatmapDimension): number {
+  if (dimension === "notes") return day.notes;
+  if (dimension === "ai") return day.aiCalls;
+  return day.notes + day.aiCalls + Number(day.hasDaily);
+}
+
+function activityLevel(value: number): number {
+  return value === 0 ? 0 : value === 1 ? 1 : value <= 3 ? 2 : value <= 6 ? 3 : 4;
+}
+
+function ActivityHeatmap({
+  activity,
+  mode,
+  selectedDate,
+  disabled,
+  onSwitchDay,
+  onCreateDay,
+}: {
+  activity: OakActivityHeatmapDay[];
+  mode: OakSurfaceMode;
+  selectedDate: string;
+  disabled: boolean;
+  onSwitchDay: (date: string) => void;
+  onCreateDay: (date: string) => void;
+}): ReactNode {
+  const [dimension, setDimension] = useState<HeatmapDimension>("all");
+  const [span, setSpan] = useState<26 | 52>(() => mode === "page" ? 52 : 26);
+  const [previewDate, setPreviewDate] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const cellRef = useRef<HTMLButtonElement | null>(null);
+  const days = activity.slice(-span * 7);
+  const item = days.find((day) => day.date === (previewDate ?? selectedDate))
+    ?? days.find((day) => day.date === selectedDate)
+    ?? days.at(-1);
+  const active = days.filter((day) => activityValue(day, dimension) > 0).length;
+  const marked = days.filter((day) => day.highlight).length;
+
+  useEffect(() => setPreviewDate(null), [selectedDate]);
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    const cell = cellRef.current;
+    if (!scroll || !cell) return;
+    const viewport = scroll.getBoundingClientRect();
+    const bounds = cell.getBoundingClientRect();
+    if (bounds.right > viewport.right) scroll.scrollLeft += bounds.right - viewport.right;
+    else if (bounds.left < viewport.left) scroll.scrollLeft -= viewport.left - bounds.left;
+  }, [item?.date, span]);
+
+  // A rolling interval starts on an arbitrary weekday. Rotate the row labels to
+  // keep their dates accurate without adding an extra partial week column.
+  const firstWeekday = days.length ? new Date(`${days[0].date}T00:00:00Z`).getUTCDay() : 0;
+  const weeks = Math.ceil(days.length / 7);
+  const columns = `repeat(${weeks}, minmax(9px, 1fr))`;
+  const months: Array<{ key: string; column: number }> = [];
+  for (const [index, day] of days.entries()) {
+    const key = day.date.slice(0, 7);
+    if (months.at(-1)?.key !== key) months.push({ key, column: Math.floor(index / 7) + 1 });
+  }
+  if (months.length > 1 && months[1].column < 3) months.shift();
+
+  const handleCellKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const row = index % 7;
+    const next = event.key === "ArrowLeft" ? index - 7
+      : event.key === "ArrowRight" ? index + 7
+      : event.key === "ArrowUp" && row > 0 ? index - 1
+      : event.key === "ArrowDown" && row < 6 ? index + 1
+      : undefined;
+    const target = next === undefined ? undefined : days[next];
+    if (!target) return;
+    event.preventDefault();
+    event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-date="${target.date}"]`)?.focus();
+    setPreviewDate(target.date);
+  };
+
+  return (
+    <div className="oak-ui-card oak-hm-card" data-dimension={dimension}>
+      <div className="oak-ui-card-head">
+        <div className="oak-ui-card-title">
+          <span>知识库活跃热力图</span>
+          {item ? (
+            <span className="oak-ui-badge">
+              {span === 52 ? "近一年" : "近半年"} · 活跃 {active} 天
+              {marked > 0 ? ` · 重点标记 ${marked} 天` : ""}
+            </span>
+          ) : null}
+        </div>
+        <div className="oak-hm-controls">
+          <div className="oak-hm-toggle" role="group" aria-label="活跃维度">
+            {HEATMAP_DIMENSIONS.map(({ value, label }) => (
+              <button key={value} type="button" aria-pressed={dimension === value} onClick={() => setDimension(value)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="oak-hm-toggle" role="group" aria-label="显示跨度">
+            {HEATMAP_SPANS.map(({ weeks, label }) => (
+              <button key={weeks} type="button" aria-pressed={span === weeks} onClick={() => setSpan(weeks)}>
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+      {item ? (
+        <>
+          <div className="oak-hm-scroll" ref={scrollRef}>
+            <div className="oak-hm-calendar" style={{ minWidth: 18 + weeks * 9 + (weeks - 1) * 3 }}>
+              <div className="oak-hm-months" style={{ gridTemplateColumns: columns }} aria-hidden="true">
+                {months.map(({ key, column }) => (
+                  <span key={key} style={{ gridColumn: column, justifySelf: column > weeks - 2 ? "end" : "start" }}>
+                    {Number(key.slice(5))}月
+                  </span>
+                ))}
+              </div>
+              <div className="oak-hm-weekdays" aria-hidden="true">
+                {Array.from({ length: 7 }, (_, row) => (
+                  <span key={row}>{HEATMAP_WEEKDAYS[(firstWeekday + row) % 7]}</span>
+                ))}
+              </div>
+              <div className="oak-hm-grid" style={{ gridTemplateColumns: columns }} role="group" aria-label="每日活跃记录">
+                {days.map((day, index) => {
+                  const selected = day.date === item.date;
+                  const label = `${day.date} · ${day.hasDaily ? "已有日记" : "无日记"}${day.highlight ? " · 重点标记" : ""} · 新建/更新 ${day.notes} 篇 · AI 调用 ${day.aiCalls} 次`;
+                  return (
+                    <button
+                      key={day.date}
+                      ref={selected ? cellRef : undefined}
+                      type="button"
+                      className="oak-hm-cell"
+                      data-date={day.date}
+                      data-level={activityLevel(activityValue(day, dimension))}
+                      data-marked={day.highlight}
+                      aria-pressed={selected}
+                      aria-label={label}
+                      title={label}
+                      tabIndex={selected ? 0 : -1}
+                      onClick={() => setPreviewDate(day.date)}
+                      onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => handleCellKeyDown(event, index)}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+          <div className="oak-hm-legend">
+            <div className="oak-hm-legend-scale">
+              <span>少</span>
+              {HEATMAP_LEVELS.map((level) => <span key={level} className="oak-hm-key" data-level={level} aria-hidden="true" />)}
+              <span>多</span>
+              <span className="oak-hm-key oak-hm-key-marked" data-marked="true" aria-hidden="true" />
+              <span>重点标记</span>
+            </div>
+            <span>点击任意格子切换到该日日记</span>
+          </div>
+          <div className="oak-hm-detail">
+            <div className="oak-hm-detail-content" aria-live="polite">
+              <strong>{item.date}</strong>
+              <span className={`oak-ui-badge${item.hasDaily ? " oak-ui-badge-ok" : ""}`}>
+                {item.hasDaily ? "已有日记" : "无日记"}
+              </span>
+              {item.highlight ? <span className="oak-ui-badge oak-hm-mark-badge">重点标记</span> : null}
+              <span>新建/更新 {item.notes} 篇 · AI 调用 {item.aiCalls} 次</span>
+            </div>
+            <button type="button" className="oak-ui-btn oak-ui-btn-sm" disabled={disabled}
+              onClick={() => item.hasDaily ? onSwitchDay(item.date) : onCreateDay(item.date)}
+            >
+              {item.hasDaily ? "切换至该日日记" : "在 Obsidian 创建该日日记"}
+            </button>
+          </div>
+        </>
+      ) : <div className="oak-ui-stat-label">暂无活跃记录</div>}
+    </div>
+  );
+}
+
+function UsageSparkBars({ daily }: { daily: OakUsageSummary["daily"] }): ReactNode {
+  const days = daily.slice(-14);
+  if (!days.length) return null;
+  const max = Math.max(1, ...days.map(({ count }) => count));
+  return (
+    <div className="oak-usage-trend">
+      <div className="oak-ui-stat-label">近 14 天 AI 工具调用</div>
+      <div className="oak-usage-bars" role="list" aria-label="近 14 天 AI 工具调用">
+        {days.map(({ date, count }) => (
+          <div key={date} role="listitem" className="oak-usage-bar" data-empty={count === 0}
+            style={{ height: count === 0 ? 3 : Math.max(4, 44 * count / max) }}
+            title={`${date}：${count} 次调用`}
+            aria-label={`${date}：${count} 次调用`}
+          />
+        ))}
+      </div>
+    </div>
   );
 }
 
@@ -324,6 +531,7 @@ export function ObsidianPanel({
 
   // Pending Questions workbench state
   const [showAllQuestions, setShowAllQuestions] = useState<boolean>(false);
+  const [showHealthDetails, setShowHealthDetails] = useState<boolean>(false);
   const [showNewQuestionForm, setShowNewQuestionForm] = useState<boolean>(false);
   const [newQTitle, setNewQTitle] = useState<string>("");
   const [newQContext, setNewQContext] = useState<string>("");
@@ -446,6 +654,16 @@ export function ObsidianPanel({
     }
   };
 
+  const applyUpdatedDaily = (daily: OakPanelSnapshot["daily"], highlight?: boolean) => {
+    setSnapshot((prev) => prev ? {
+      ...prev,
+      daily,
+      activityHeatmap: (prev.activityHeatmap ?? []).map((day) => day.date === daily.date
+        ? { ...day, hasDaily: daily.exists, highlight: daily.exists && (highlight ?? day.highlight) }
+        : day),
+    } : prev);
+  };
+
   const handleSaveFocus = async () => {
     if (!snapshot) return;
     if (focusDraft.trim() === (snapshot.daily.focus || "").trim()) return;
@@ -456,7 +674,7 @@ export function ObsidianPanel({
         date: selectedDate || undefined,
         focus: focusDraft,
       });
-      setSnapshot((prev) => (prev ? { ...prev, daily: res.daily } : prev));
+      applyUpdatedDaily(res.daily);
       setBanner({ kind: "ok", text: `已更新 ${res.daily.date} 核心主线` });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -474,7 +692,7 @@ export function ObsidianPanel({
         date: selectedDate || undefined,
         highlight: !snapshot.daily.highlight,
       });
-      setSnapshot((prev) => (prev ? { ...prev, daily: res.daily } : prev));
+      applyUpdatedDaily(res.daily, res.daily.highlight);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -491,7 +709,7 @@ export function ObsidianPanel({
         index,
         checked,
       });
-      setSnapshot((prev) => (prev ? { ...prev, daily: res.daily } : prev));
+      applyUpdatedDaily(res.daily);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -510,7 +728,7 @@ export function ObsidianPanel({
         text: trimmed,
       });
       setNewTodoText("");
-      setSnapshot((prev) => (prev ? { ...prev, daily: res.daily } : prev));
+      applyUpdatedDaily(res.daily);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -526,7 +744,7 @@ export function ObsidianPanel({
         date: selectedDate || undefined,
         index,
       });
-      setSnapshot((prev) => (prev ? { ...prev, daily: res.daily } : prev));
+      applyUpdatedDaily(res.daily);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -1639,6 +1857,131 @@ export function ObsidianPanel({
               </div>
             </div>
 
+            <ActivityHeatmap
+              key={snapshot.resolvedVaultPath}
+              activity={snapshot.activityHeatmap ?? []}
+              mode={mode}
+              selectedDate={selectedDate}
+              disabled={loading || busy || !snapshot.vaultExists}
+              onSwitchDay={(date) => void refresh(date)}
+              onCreateDay={(date) => {
+                const dailyDir = snapshot.config.vault.dirs.dailyLogs.replace(/\\/g, "/").replace(/\/+$/, "");
+                void handleOpenInObsidian({ relPosixPath: `${dailyDir}/${date}.md`, ensureDailyDate: date });
+              }}
+            />
+
+            {(() => {
+              const health = snapshot.vaultHealth ?? {
+                totalNotes: 0,
+                orphans: [],
+                orphanCount: 0,
+                brokenLinks: [],
+                brokenLinkCount: 0,
+                staleDrafts: [],
+                staleDraftCount: 0,
+                score: 100,
+              };
+              const usage = snapshot.usage ?? {
+                total: 0,
+                today: 0,
+                last7: 0,
+                last30: 0,
+                byTool: [],
+                daily: [],
+              };
+              const brokenLinks = health.brokenLinks ?? [];
+              const orphans = health.orphans ?? [];
+              const staleDrafts = health.staleDrafts ?? [];
+              const hasHealthIssues =
+                health.orphanCount > 0 || health.brokenLinkCount > 0 || health.staleDraftCount > 0;
+              const scoreBadgeClass =
+                health.score >= 85 ? "oak-ui-badge oak-ui-badge-ok" : "oak-ui-badge oak-ui-badge-warn";
+              const topTools = (usage.byTool ?? []).slice(0, 6);
+
+              return (
+                <div className="oak-ui-card">
+                  <div className="oak-ui-card-head">
+                    <div className="oak-ui-card-title">
+                      <span>知识库健康与使用概览</span>
+                      <span className={scoreBadgeClass}>健康分 {health.score}/100</span>
+                    </div>
+                    {hasHealthIssues ? (
+                      <button
+                        type="button"
+                        className="oak-ui-btn oak-ui-btn-sm"
+                        onClick={() => setShowHealthDetails((v) => !v)}
+                      >
+                        {showHealthDetails ? "收起详情" : "查看待处理项"}
+                      </button>
+                    ) : null}
+                  </div>
+
+                  <div className="oak-ui-health-grid">
+                    <div className="oak-ui-health-col">
+                      <div className="oak-ui-stat-label">知识库体检（共 {health.totalNotes} 篇笔记）</div>
+                      <div className="oak-ui-health-metrics">
+                        <span>
+                          孤立笔记 <strong>{health.orphanCount}</strong>
+                        </span>
+                        <span>
+                          断链 <strong>{health.brokenLinkCount}</strong>
+                        </span>
+                        <span>
+                          陈旧草稿 <strong>{health.staleDraftCount}</strong>
+                        </span>
+                      </div>
+                      {showHealthDetails && hasHealthIssues ? (
+                        <div className="oak-ui-health-details">
+                          {brokenLinks.length > 0 ? (
+                            <div>
+                              断链示例：
+                              {brokenLinks
+                                .slice(0, 3)
+                                .map((b) => `${b.source} → [[${b.target}]]`)
+                                .join("；")}
+                            </div>
+                          ) : null}
+                          {orphans.length > 0 ? (
+                            <div>孤立笔记：{orphans.slice(0, 4).join("、")}</div>
+                          ) : null}
+                          {staleDrafts.length > 0 ? (
+                            <div>陈旧草稿（&gt;14天）：{staleDrafts.slice(0, 4).join("、")}</div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="oak-ui-health-col">
+                      <div className="oak-ui-stat-label">Agent 工具调用统计</div>
+                      <div className="oak-ui-health-metrics">
+                        <span>
+                          今日 <strong>{usage.today}</strong>
+                        </span>
+                        <span>
+                          近 7 天 <strong>{usage.last7}</strong>
+                        </span>
+                        <span>
+                          累计 <strong>{usage.total}</strong>
+                        </span>
+                      </div>
+                      <UsageSparkBars daily={usage.daily ?? []} />
+                      {topTools.length > 0 ? (
+                        <div className="oak-ui-tool-tags">
+                          {topTools.map((t) => (
+                            <span key={t.name} className="oak-ui-tool-tag">
+                              {t.name} ×{t.count}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="oak-ui-stat-label">暂无工具调用记录</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* 1. Pending Questions & Decisions Card */}
             <div className="oak-ui-card">
               <div className="oak-ui-card-head">
@@ -1880,9 +2223,10 @@ export function ObsidianPanel({
                     className={`oak-ui-btn oak-ui-btn-sm ${snapshot.daily.highlight ? "oak-ui-btn-primary" : ""}`}
                     disabled={busy}
                     onClick={() => void handleToggleHighlight()}
-                    title="标记为述职高光日（自动汇入 WorkOS.base 述职台账）"
+                    aria-pressed={snapshot.daily.highlight}
+                    title={snapshot.daily.highlight ? "取消重点标记" : "添加重点标记"}
                   >
-                    {snapshot.daily.highlight ? "★ 已标高光" : "☆ 标记述职高光"}
+                    {snapshot.daily.highlight ? "★ 已加重点标记" : "☆ 添加重点标记"}
                   </button>
                 </div>
               </div>

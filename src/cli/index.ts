@@ -18,6 +18,7 @@ import {
   type WorkCardKind,
 } from "../core/cards.js";
 import { appendDailyLog } from "../core/daily.js";
+import { inspectVaultHealth } from "../core/health.js";
 import {
   deleteVaultNote,
   listVaultNotes,
@@ -370,6 +371,7 @@ async function cmdDoctor(rawArgs: string[]): Promise<void> {
     },
     adapters: adapterChecks,
     vaultFiles: detectStaleVaultFiles(loaded.config, guard),
+    vaultHealth: inspectVaultHealth(loaded.config, guard),
   };
 
   if (values.json) {
@@ -395,6 +397,10 @@ async function cmdDoctor(rawArgs: string[]): Promise<void> {
   if (report.vaultFiles.hint) {
     process.stdout.write(`  提示: ${report.vaultFiles.hint}\n`);
   }
+  const { score, orphanCount, brokenLinkCount, staleDraftCount } = report.vaultHealth;
+  process.stdout.write(`\n[知识库健康度]\n`);
+  process.stdout.write(`  - 健康分: ${score}/100\n`);
+  process.stdout.write(`  - 孤立笔记: ${orphanCount}，断链: ${brokenLinkCount}，陈旧草稿: ${staleDraftCount}\n`);
   process.stdout.write(`\n[多 Agent 适配器状态]\n`);
   for (const ad of adapterChecks) {
     process.stdout.write(

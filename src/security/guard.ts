@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import { expandHome } from "../config/loader.js";
@@ -27,6 +28,12 @@ export class VaultSecurityGuard {
   }
 
   public resolveVaultPath(vaultRelativePath: string): { absPath: string; relPosixPath: string } {
+    const resolved = this.resolveLogicalPath(vaultRelativePath);
+    this.resolveRealRelativePath(resolved.absPath, vaultRelativePath);
+    return resolved;
+  }
+
+  private resolveLogicalPath(vaultRelativePath: string): { absPath: string; relPosixPath: string } {
     const cleaned = vaultRelativePath.replace(/^[/\\]+/, "");
     const absPath = path.resolve(this.vaultRoot, cleaned);
     const relativeBack = path.relative(this.vaultRoot, absPath);
@@ -40,19 +47,57 @@ export class VaultSecurityGuard {
   }
 
   public assertCanRead(vaultRelativePath: string): { absPath: string; relPosixPath: string } {
-    const resolved = this.resolveVaultPath(vaultRelativePath);
-    if (this.matchesAnyPrefix(resolved.relPosixPath, this.denyPrefixes)) {
-      throw new Error(`隐私黑名单拦截: 禁止读取或检索受保护目录 "${resolved.relPosixPath}"`);
-    }
-    return resolved;
+    return this.assertCanAccess(vaultRelativePath, false);
   }
 
   public assertCanWrite(vaultRelativePath: string): { absPath: string; relPosixPath: string } {
-    const resolved = this.assertCanRead(vaultRelativePath);
-    if (this.matchesAnyPrefix(resolved.relPosixPath, this.readOnlyPrefixes)) {
-      throw new Error(`只读目录保护拦截: 禁止向只读区 "${resolved.relPosixPath}" 新建或修改文件`);
-    }
+    return this.assertCanAccess(vaultRelativePath, true);
+  }
+
+  private assertCanAccess(vaultRelativePath: string, write: boolean): { absPath: string; relPosixPath: string } {
+    const resolved = this.resolveLogicalPath(vaultRelativePath);
+    const checkPrefixes = (relPosixPath: string) => {
+      if (this.matchesAnyPrefix(relPosixPath, this.denyPrefixes)) {
+        throw new Error(`隐私黑名单拦截: 禁止读取或检索受保护目录 "${relPosixPath}"`);
+      }
+      if (write && this.matchesAnyPrefix(relPosixPath, this.readOnlyPrefixes)) {
+        throw new Error(`只读目录保护拦截: 禁止向只读区 "${relPosixPath}" 新建或修改文件`);
+      }
+    };
+    checkPrefixes(resolved.relPosixPath);
+    const realRelPath = this.resolveRealRelativePath(resolved.absPath, vaultRelativePath);
+    if (realRelPath !== undefined && realRelPath !== resolved.relPosixPath) checkPrefixes(realRelPath);
     return resolved;
+  }
+
+  private resolveRealRelativePath(absPath: string, vaultRelativePath: string): string | undefined {
+    if (!fs.existsSync(this.vaultRoot)) return undefined;
+    const realVaultRoot = fs.realpathSync(this.vaultRoot);
+    let cursor = absPath;
+    for (;;) {
+      try {
+        // lstat also finds dangling symlinks, which a later write could follow.
+        fs.lstatSync(cursor);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if ((code !== "ENOENT" && code !== "ENOTDIR") || cursor === this.vaultRoot) throw error;
+        cursor = path.dirname(cursor);
+      }
+    }
+
+    let realCursor: string;
+    try {
+      realCursor = fs.realpathSync(cursor);
+    } catch (error) {
+      throw new Error(`软链接越界拦截: 无法验证 "${vaultRelativePath}" 的真实路径`, { cause: error });
+    }
+    // On Windows, path.relative compares path components case-insensitively.
+    const relative = path.relative(realVaultRoot, realCursor);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      throw new Error(`软链接越界拦截: "${vaultRelativePath}" 指向了知识库外部目录`);
+    }
+    return path.join(relative, path.relative(cursor, absPath)).split(path.sep).join("/");
   }
 
   public isReadableRelPath(relPosixPath: string): boolean {

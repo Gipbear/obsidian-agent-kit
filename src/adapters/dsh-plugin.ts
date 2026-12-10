@@ -2,6 +2,7 @@ import fs from "node:fs";
 import {
   discoverSystemObsidianVaults,
   getDefaultGlobalConfigPath,
+  resolveConfigCandidates,
   selectAutoDiscoveredVault,
   writeConfigFile,
 } from "../config/loader.js";
@@ -53,6 +54,8 @@ import {
   type WritingConventionCategory,
 } from "../core/collaboration.js";
 import { buildCrossWorkspaceSessionsDigest } from "../core/session-digest.js";
+import { inspectVaultHealth } from "../core/health.js";
+import { recordOakToolUsage } from "../core/usage.js";
 import {
   configureObsidianVaultSettings,
   detectStaleVaultFiles,
@@ -94,8 +97,35 @@ function renderTextOutput(_args: unknown, value: unknown) {
   return [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }];
 }
 
+function shortLabel(v: unknown, maxLen = 40): string | undefined {
+  const s = asOptionalString(v);
+  if (!s) return undefined;
+  return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
+}
+
+function presentGeneric(kind: "read" | "write", title: string) {
+  return { card: "generic" as const, kind, title };
+}
+
 export function apply(ctx: any): void {
   const defaultCfgPath = getDefaultGlobalConfigPath();
+  const registerTool = (def: any) => {
+    const originalExecute = def.execute;
+    ctx.tools.register({
+      ...def,
+      async execute(rawArgs: Record<string, unknown> = {}, exec?: any) {
+        const explicit = asOptionalString(rawArgs?.configPath);
+        const candidates = resolveConfigCandidates(explicit);
+        const targetConfigPath = explicit
+          ? candidates[0]
+          : def.name === "oak_init"
+            ? defaultCfgPath
+            : candidates.find((candidate) => fs.existsSync(candidate)) ?? defaultCfgPath;
+        recordOakToolUsage(targetConfigPath, def.name);
+        return originalExecute.call(this, rawArgs, exec);
+      },
+    });
+  };
   const tryBootstrapOrAlignOnStartup = () => {
     try {
       const loaded = loadOrBootstrapConfig();
@@ -135,10 +165,14 @@ export function apply(ctx: any): void {
     });
   }
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_init",
     description:
       "自动探测本机 Obsidian 已注册的知识库（obsidian.json），完成首次零配置初始化或切换目标 Vault，创建标准目录/模板/WorkOS.base 视图，并自动对齐 Obsidian 日记、模板与 Bases 核心插件配置。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const vault = shortLabel(args.vaultPath);
+      return presentGeneric("write", vault ? `初始化知识库: ${vault}` : "初始化 Obsidian 知识库");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -156,7 +190,7 @@ export function apply(ctx: any): void {
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const targetConfigPath = asOptionalString(rawArgs.configPath) ?? defaultCfgPath;
+      const targetConfigPath = resolveConfigCandidates(asOptionalString(rawArgs.configPath) ?? defaultCfgPath)[0];
       const explicitVault = asOptionalString(rawArgs.vaultPath);
       const force = Boolean(rawArgs.force);
       const discoveredVaults = discoverSystemObsidianVaults();
@@ -224,10 +258,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_card_create",
     description:
       "校验固定 6 个二级标题（`一句话结论`、`适用场景`、`做法 / 要点`、`边界与坑`、`来源与验证`、`相关`）、拦截官腔与泄露密钥、自动发现库内 [[双链]]，并将技术经验卡 (dev) 或工作 SOP 卡 (work) 直接写入本机 Obsidian Vault。必须遵循终态直述原则：只写最终落地的定稿方案，严禁带入同日试错过程或“相比之前方案改进”等防御性描述。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const title = shortLabel(args.title);
+      return presentGeneric("write", title ? `创建知识卡: ${title}` : "创建知识卡");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -307,10 +345,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_daily_append",
     description:
       "按固定板块（今日目标 / 今日待办 / 今日进展 / 踩坑与转向 / 决策与备忘）增量追加本机 Obsidian 今日工作日记（自动合并去重、自动将匹配的待办 [ ] 勾选为 [x]、支持标记年度述职高光，绝不覆盖已有内容）。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const date = shortLabel(args.date, 20);
+      return presentGeneric("write", date ? `更新日记: ${date}` : "更新今日工作日记");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -368,10 +410,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_sessions_digest",
     description:
       "跨全部工作区（含本机与 dsh-remote 远程工作区）汇总指定日期窗口内的 DSH 活跃会话：提取用户诉求、每个会话最终敲定落地的结论与未闭环待办，专为每日凌晨自动复盘与生成今日待办设计。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const date = shortLabel(args.date, 20);
+      return presentGeneric("read", date ? `汇总会话: ${date}` : "汇总跨工作区会话");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -419,10 +465,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_vault_search",
     description:
       "在遵守隐私黑名单（自动跳过 Private/Finance 等目录）的前提下检索本机 Obsidian 知识卡片与工作日记，可选直接读取第一条命中笔记全文。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const query = shortLabel(args.query);
+      return presentGeneric("read", query ? `检索知识库: ${query}` : "检索知识库");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -456,10 +506,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_note_list",
     description:
       "列出本机 Obsidian 知识库中的可读笔记清单（自动跳过隐私黑名单目录，支持按子目录过滤，并返回每篇笔记是否允许写入修改）。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const dir = shortLabel(args.dir);
+      return presentGeneric("read", dir ? `列出笔记: ${dir}` : "列出知识库笔记");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -483,10 +537,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_note_read",
     description:
       "按相对路径精确读取本机 Obsidian 中单篇笔记的完整 Markdown 原文、Frontmatter 元数据与读写权限状态（遵守隐私黑名单）。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const notePath = shortLabel(args.path);
+      return presentGeneric("read", notePath ? `读取笔记: ${notePath}` : "读取笔记");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -510,10 +568,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_note_write",
     description:
       "在本机 Obsidian 可写区（如 00_Inbox、30_Projects、40_AI_Drafts 等）新建或覆盖通用 Markdown 笔记，内置密钥防泄露与只读区保护。写方案或总结文档时须遵循终态直述原则：直述最终定稿方案，不写同日被推翻初版细节与防御性补丁描述。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const notePath = shortLabel(args.path);
+      return presentGeneric("write", notePath ? `写入笔记: ${notePath}` : "写入笔记");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -546,10 +608,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_note_update",
     description:
       "按相对路径编辑本机 Obsidian 可写区中的已有笔记：支持精确局部替换 (replace)、指定标题或末尾追加 (append)、Frontmatter 后前置插入 (prepend) 与全文改写 (overwrite)。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const notePath = shortLabel(args.path);
+      return presentGeneric("write", notePath ? `编辑笔记: ${notePath}` : "编辑笔记");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -594,10 +660,15 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_note_move",
     description:
       "在本机 Obsidian 可写区之间重命名或移动笔记（如将 00_Inbox 速记整理移入 30_Projects 或 90_Archive；只读区与隐私区受保护禁止移出或覆盖）。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const from = shortLabel(args.fromPath, 24);
+      const to = shortLabel(args.toPath, 24);
+      return presentGeneric("write", from && to ? `移动笔记: ${from} → ${to}` : "移动笔记");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -628,10 +699,14 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_note_delete",
     description:
       "删除本机 Obsidian 可写区中的笔记：默认执行软删除并移入 90_Archive/Deleted/<日期>/ 保留可恢复副本；当用户明确要求彻底物理删除时可传 permanent: true（只读区与隐私区始终禁止删除）。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const notePath = shortLabel(args.path);
+      return presentGeneric("write", notePath ? `删除笔记: ${notePath}` : "删除笔记");
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -662,9 +737,10 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_doctor",
-    description: "检查本机 Obsidian Agent Kit 配置路径、知识库目录状态与三级读写通道可用性。",
+    description: "检查本机 Obsidian Agent Kit 配置路径、知识库目录状态、健康度与三级读写通道可用性。",
+    presentCall: () => presentGeneric("read", "检查知识库健康与环境"),
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -685,6 +761,7 @@ export function apply(ctx: any): void {
           activeBackend: backend.kind,
           backendProbes: statuses,
           vaultFiles: detectStaleVaultFiles(loaded.config, guard),
+          vaultHealth: inspectVaultHealth(loaded.config, guard),
         },
         null,
         2
@@ -692,10 +769,25 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_questions",
     description:
       "管理「待用户决策问题台账」（00_Inbox/Pending_Questions.md）：记录复盘或日常任务中需用户拍板的问题、读取用户在工作台的回复、标记问题已解决或已闭环落地。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const action = asOptionalString(args.action) ?? "list";
+      if (action === "list") return presentGeneric("read", "查询待决策问题");
+      const label = shortLabel(args.question ?? args.id, 30);
+      const actionMap: Record<string, string> = {
+        add: "新增待决策问题",
+        reply: "回复问题",
+        resolve: "标记问题已解决",
+        reopen: "重开问题",
+        mark_handled: "标记决策已落地",
+        remove: "删除问题",
+      };
+      const prefix = actionMap[action] ?? "更新待决策问题";
+      return presentGeneric("write", label ? `${prefix}: ${label}` : prefix);
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -784,10 +876,23 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_feedback",
     description:
       "管理「文章审阅与修改建议队列」（00_Inbox/Doc_Feedback.md）：读取用户针对具体笔记提出的格式、语气、内容批注，并在完成改稿后标记为已处理。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const action = asOptionalString(args.action) ?? "list";
+      if (action === "list") return presentGeneric("read", "查询文章修改批注");
+      const label = shortLabel(args.targetPath ?? args.id, 30);
+      const actionMap: Record<string, string> = {
+        add: "新增文章批注",
+        mark_applied: "标记批注已处理",
+        reopen: "重开批注",
+        remove: "删除批注",
+      };
+      const prefix = actionMap[action] ?? "更新文章批注";
+      return presentGeneric("write", label ? `${prefix}: ${label}` : prefix);
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -865,10 +970,22 @@ export function apply(ctx: any): void {
     },
   });
 
-  ctx.tools.register({
+  registerTool({
     name: "oak_conventions",
     description:
       "读取已生效的《文档编写规范与用户偏好》，或从用户的修改意见/对话纠正中提炼通用规则存入「候选规范」（Vault 根目录 Writing_Spec.md）。注意：add 提炼的规则必须是脱离单篇文章上下文的通用规范（切勿原样复制单篇批注原话），写入后处于 candidate 待确认状态，经用户在面板点击「确认启用」后正式生效。",
+    presentCall: (args: Record<string, unknown> = {}) => {
+      const action = asOptionalString(args.action) ?? "list";
+      if (action === "list") return presentGeneric("read", "读取文档编写规范");
+      const label = shortLabel(args.rule ?? args.id, 30);
+      const actionMap: Record<string, string> = {
+        add: "提炼候选编写规范",
+        update: "更新编写规范",
+        remove: "删除编写规范",
+      };
+      const prefix = actionMap[action] ?? "更新编写规范";
+      return presentGeneric("write", label ? `${prefix}: ${label}` : prefix);
+    },
     parameters: {
       type: "object",
       additionalProperties: false,
