@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
@@ -22,6 +23,8 @@ import {
 } from "../backends/index.js";
 import {
   addDailyTodo,
+  appendDailyLog,
+  getDailyLogRelPath,
   inspectDailyNote,
   removeDailyTodo,
   toggleDailyTodo,
@@ -67,7 +70,7 @@ export const OAK_API_PATH = "/api/obsidian-agent-kit";
 
 export const NIGHTLY_SCHEDULE_MARKER = "[OAK-NIGHTLY-REVIEW]";
 export const NIGHTLY_SCHEDULE_TITLE = "每日工作会话复盘与今日待办生成";
-export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：读取已确认生效的长期编写规范、处理用户已回复的决策与待改文章批注，调用 oak_sessions_digest 汇总昨日全部会话，沉淀知识卡片、待用户拍板的问题及通用候选写作规范（严禁照搬单篇批注原文），收尾昨日工作日记并预生成今日晨间日记（严守终态直述原则）。`;
+export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：改动文件前先调用 oak_conventions（action: "list", checkpointBeforeNightly: true）快照 Vault 手改并读取编写规范；处理已回复决策与待改批注，汇总昨日会话并收尾昨日日记。最后调用 oak_daily_append，仅写入今日待办，不动其他内容，并标记复盘完成、单独提交本轮 Vault 改动。严守终态直述原则。`;
 
 export const OAK_DISPATCH_MARKER = "[OAK-DISPATCH]";
 
@@ -92,6 +95,7 @@ export interface OakCollaborationSnapshot {
   feedback: OakDocFeedbackItem[];
   conventions: OakWritingConvention[];
   reviewableNotes: OakReviewableNoteItem[];
+  relPaths: ReturnType<typeof getLedgerRelPaths>;
   uris: {
     questions: string;
     feedback: string;
@@ -255,6 +259,48 @@ export function buildObsidianOpenUri(vaultAbsPath: string, relPosixPath?: string
   }
   const vaultName = path.basename(vaultAbsPath);
   return `obsidian://open?vault=${encodeURIComponent(vaultName)}`;
+}
+
+export function launchObsidianUri(
+  uri: string,
+  spawnProcess = spawn,
+  platform = process.platform
+): Promise<void> {
+  const isWindows = platform === "win32";
+  const command = isWindows ? "rundll32.exe" : platform === "darwin" ? "open" : "xdg-open";
+  // Keep the entire URI in one argument (including any '&') without a shell.
+  const args = isWindows ? ["url.dll,FileProtocolHandler", uri] : [uri];
+  return new Promise((resolve, reject) => {
+    const child = spawnProcess(command, args, {
+      detached: true,
+      stdio: "ignore",
+      ...(isWindows ? { windowsHide: true } : {}),
+    });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
+}
+
+function assertObsidianTargetCanRead(guard: VaultSecurityGuard, relPosixPath: string) {
+  const resolved = guard.assertCanRead(relPosixPath.replace(/\\/g, "/"));
+  const target = guard.assertCanRead(resolved.relPosixPath.trim());
+  if (!fs.existsSync(guard.vaultRoot)) return target;
+
+  // A junction or symlink can escape the vault or enter a denyDir, even for a missing daily file.
+  let ancestor = target.absPath;
+  while (ancestor !== guard.vaultRoot && !fs.existsSync(ancestor)) {
+    ancestor = path.dirname(ancestor);
+  }
+  const realTarget = path.resolve(fs.realpathSync.native(ancestor), path.relative(ancestor, target.absPath));
+  const realRelPath = path.relative(fs.realpathSync.native(guard.vaultRoot), realTarget);
+  if (path.isAbsolute(realRelPath)) {
+    throw new Error(`路径越界拦截: "${relPosixPath}" 超出了知识库根目录 (${guard.vaultRoot})`);
+  }
+  guard.assertCanRead(realRelPath);
+  return target;
 }
 
 function normalizeComparablePath(p: string): string {
@@ -830,6 +876,7 @@ export async function buildOakPanelSnapshot(
       createdAt: "",
     })),
     reviewableNotes: [],
+    relPaths: ledgerPaths,
     uris: {
       questions: buildObsidianOpenUri(resolvedVaultPath, ledgerPaths.questionsRelPath),
       feedback: buildObsidianOpenUri(resolvedVaultPath, ledgerPaths.feedbackRelPath),
@@ -851,17 +898,17 @@ export async function buildOakPanelSnapshot(
     vaultStats = statsBundle.stats;
     daily = dailySnap;
     collaboration = {
+      ...collaboration,
       questions,
       feedback,
       conventions,
       reviewableNotes: statsBundle.reviewableNotes,
-      uris: collaboration.uris,
     };
   } else {
     const fallbackDate = options?.date ?? formatLocalDate();
     daily = {
       date: fallbackDate,
-      relPosixPath: `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${fallbackDate}.md`,
+      relPosixPath: getDailyLogRelPath(config, fallbackDate),
       exists: false,
       focus: "",
       highlight: false,
@@ -927,7 +974,8 @@ async function promoteDraftCard(
 export async function dispatchOakPanelAction(
   ctx: any,
   action: string,
-  payload: Record<string, unknown> = {}
+  payload: Record<string, unknown> = {},
+  launchUri: (uri: string) => void | Promise<void> = launchObsidianUri
 ): Promise<HostActionResult> {
   const configPath =
     typeof payload.configPath === "string" && payload.configPath.trim()
@@ -941,6 +989,47 @@ export async function dispatchOakPanelAction(
       case "status": {
         const snapshot = await buildOakPanelSnapshot(ctx, { configPath, date });
         return { status: 200, body: snapshot };
+      }
+
+      case "openInObsidian": {
+        const { ensureDailyDate, relPosixPath: requestedPath } = payload;
+        if (requestedPath !== undefined && (typeof requestedPath !== "string" || !requestedPath.trim())) {
+          return { status: 400, body: { error: "relPosixPath 必须为非空字符串" } };
+        }
+        if (
+          ensureDailyDate !== undefined &&
+          (typeof ensureDailyDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(ensureDailyDate))
+        ) {
+          return { status: 400, body: { error: "ensureDailyDate 必须为 YYYY-MM-DD" } };
+        }
+
+        let uri: string;
+        let createdDaily = false;
+        if (requestedPath !== undefined || ensureDailyDate !== undefined) {
+          const { config, resolvedVaultPath } = loadOrBootstrapConfig(configPath);
+          const guard = new VaultSecurityGuard(config);
+          const dailyPath = ensureDailyDate ? getDailyLogRelPath(config, ensureDailyDate) : undefined;
+          const target = assertObsidianTargetCanRead(guard, requestedPath?.trim() ?? dailyPath!);
+          uri = buildObsidianOpenUri(resolvedVaultPath, target.relPosixPath);
+          if (dailyPath && ensureDailyDate) {
+            const dailyTarget = requestedPath === undefined ? target : assertObsidianTargetCanRead(guard, dailyPath);
+            if (!fs.existsSync(dailyTarget.absPath)) {
+              const { backend } = await resolveBackend(config, guard);
+              if (!(await backend.exists(dailyTarget.relPosixPath))) {
+                const result = await appendDailyLog(config, guard, backend, { date: ensureDailyDate });
+                createdDaily = result.createdNew;
+              }
+            }
+          }
+        } else {
+          if (typeof payload.uri !== "string" || !payload.uri.startsWith("obsidian://") || /[\p{Cc}\u2028\u2029]/u.test(payload.uri)) {
+            return { status: 400, body: { error: "uri 必须以 obsidian:// 开头且不能包含控制字符" } };
+          }
+          uri = payload.uri;
+        }
+
+        await launchUri(uri);
+        return { status: 200, body: { ok: true, uri, createdDaily } };
       }
 
       case "saveConfig": {

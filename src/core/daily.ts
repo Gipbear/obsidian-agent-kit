@@ -41,6 +41,8 @@ export interface DailyAppendInput {
   insights?: string[];
   memos?: string[];
   strictStyle?: boolean;
+  /** Prepare the morning note without rewriting any existing sections or metadata. */
+  todosOnly?: boolean;
 }
 
 export interface DailyAppendResult {
@@ -208,6 +210,90 @@ function buildYesterdayCallout(
   return [header, ...merged.map((item) => `> - ${item}`)];
 }
 
+export function getDailyLogRelPath(config: ObsidianKitConfig, date: string): string {
+  return `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+}
+
+function todoText(line: string): string | undefined {
+  return /^ {0,3}[-*+]\s+\[[ xX]\]\s+(.+)$/.exec(line)?.[1]?.trim();
+}
+
+function prepareMorningNote(date: string, raw: string | undefined, todos: string[]): string {
+  const additions = new Map<string, string>();
+  for (const todo of todos) {
+    const text = todo.trim().replace(/\s*\r?\n\s*/g, " ");
+    if (!text) continue;
+    const line = formatTodoBullet(text);
+    additions.set(todoText(line) ?? text, line);
+  }
+  if (raw === undefined) {
+    return serializeMarkdownNote(
+      { date, type: "daily-log", highlight: false, tags: ["daily"] },
+      [
+        `# ${date} 工作日记`,
+        GOAL_HEADING,
+        [DAILY_SECTIONS.todos, ...additions.values()].join("\n"),
+        DAILY_SECTIONS.progress,
+        DAILY_SECTIONS.insights,
+        DAILY_SECTIONS.memos,
+      ].join("\n\n")
+    );
+  }
+  if (additions.size === 0) return raw;
+
+  // Splice into the original Markdown instead of serializing it: custom sections,
+  // callouts, spacing and even YAML comments must survive byte for byte.
+  const lines = raw.split(/(?<=\n)/);
+  const eol = raw.match(/\r?\n/)?.[0] ?? "\n";
+  const yamlEnd = /^\uFEFF?---\s*$/.test(lines[0] ?? "")
+    ? lines.findIndex((line, i) => i > 0 && /^(?:---|\.\.\.)\s*$/.test(line))
+    : -1;
+  let sectionStart = -1;
+  let sectionEnd = lines.length;
+  let fence: { marker: string; index: number } | undefined;
+  for (let i = yamlEnd + 1; i < lines.length; i++) {
+    const line = lines[i]!.replace(/\r?\n$/, "");
+    const fenceLine = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (fenceLine && fenceLine[1]![0] === fence.marker[0] &&
+          fenceLine[1]!.length >= fence.marker.length && !fenceLine[2]!.trim()) {
+        fence = undefined;
+      }
+      continue;
+    }
+    if (fenceLine) {
+      fence = { marker: fenceLine[1]!, index: i };
+      continue;
+    }
+    const heading = /^ {0,3}(#{1,2})\s+(\S.*)$/.exec(line.replace(/^\uFEFF/, ""));
+    if (heading) {
+      if (sectionStart !== -1) {
+        sectionEnd = i;
+        break;
+      }
+      if (heading[1] === "##" && classifyHeading(heading[2]!) === "todos") sectionStart = i;
+      continue;
+    }
+    if (sectionStart !== -1) {
+      const text = todoText(line);
+      if (text !== undefined) additions.delete(text);
+    }
+  }
+  if (additions.size === 0) return raw;
+
+  let insertAt = fence?.index ?? sectionEnd;
+  while (insertAt > (sectionStart === -1 ? yamlEnd + 1 : sectionStart + 1) &&
+         !lines[insertAt - 1]!.trim()) {
+    insertAt--;
+  }
+  const before = lines.slice(0, insertAt).join("");
+  const after = lines.slice(insertAt).join("");
+  const section = sectionStart === -1 ? `${DAILY_SECTIONS.todos}${eol}${eol}` : "";
+  const separator = !before || before.endsWith("\n") ? "" : eol;
+  const headingGap = section && before && !/\n[ \t]*\r?\n$/.test(before) ? eol : "";
+  return `${before}${separator}${headingGap}${section}${[...additions.values()].join(eol)}${eol}${after}`;
+}
+
 export async function appendDailyLog(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
@@ -219,8 +305,33 @@ export async function appendDailyLog(
     throw new Error(`日期格式必须为 YYYY-MM-DD，当前输入: "${date}"`);
   }
 
-  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  const relPosixPath = getDailyLogRelPath(config, date);
   const alreadyExists = await backend.exists(relPosixPath);
+  if (input.todosOnly) {
+    const raw = alreadyExists ? await backend.readNote(relPosixPath) : undefined;
+    const markdown = prepareMorningNote(date, raw, input.todos ?? []);
+    let highlight = false;
+    try {
+      highlight = raw !== undefined && Boolean(parseMarkdownNote(raw).frontmatter.highlight);
+    } catch {
+      // An existing malformed metadata block can still be preserved as-is.
+    }
+    const inspection = guard.assertContentSafeForWrite(markdown, {
+      strictStyle: input.strictStyle,
+      allowProcessNotes: true,
+    });
+    const location = markdown === raw
+      ? guard.assertCanWrite(relPosixPath)
+      : await backend.writeNote(relPosixPath, markdown);
+    return {
+      ...location,
+      date,
+      createdNew: !alreadyExists,
+      checkedOffCount: 0,
+      highlight,
+      styleWarnings: inspection.matchedForbiddenPhrases,
+    };
+  }
 
   let existingFrontmatter: Record<string, unknown> = {};
   let yesterdayCalloutLines: string[] = [];
@@ -390,7 +501,7 @@ export async function inspectDailyNote(
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     throw new Error(`日期格式必须为 YYYY-MM-DD，当前输入: "${date}"`);
   }
-  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  const relPosixPath = getDailyLogRelPath(config, date);
   const exists = await backend.exists(relPosixPath);
   if (!exists) {
     return {
@@ -456,7 +567,7 @@ export async function toggleDailyTodo(
   input: { date?: string; index: number; checked?: boolean }
 ): Promise<DailyNoteSnapshot> {
   const date = input.date ?? formatLocalDate();
-  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  const relPosixPath = getDailyLogRelPath(config, date);
   if (!(await backend.exists(relPosixPath))) {
     throw new Error(`当日日记尚未创建: ${relPosixPath}`);
   }
@@ -517,7 +628,7 @@ export async function removeDailyTodo(
   input: { date?: string; index: number }
 ): Promise<DailyNoteSnapshot> {
   const date = input.date ?? formatLocalDate();
-  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  const relPosixPath = getDailyLogRelPath(config, date);
   if (!(await backend.exists(relPosixPath))) {
     throw new Error(`当日日记尚未创建: ${relPosixPath}`);
   }
@@ -551,7 +662,7 @@ export async function updateDailyMeta(
   input: { date?: string; focus?: string; highlight?: boolean }
 ): Promise<DailyNoteSnapshot> {
   const date = input.date ?? formatLocalDate();
-  const relPosixPath = `${config.vault.dirs.dailyLogs.replace(/\/+$/, "")}/${date}.md`;
+  const relPosixPath = getDailyLogRelPath(config, date);
   if (!(await backend.exists(relPosixPath))) {
     await appendDailyLog(config, guard, backend, {
       date,

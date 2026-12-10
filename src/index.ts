@@ -9,6 +9,7 @@ export * from "./core/notes.js";
 export * from "./core/collaboration.js";
 export * from "./core/session-digest.js";
 export * from "./core/vault.js";
+export * from "./core/vault-git.js";
 export * from "./adapters/types.js";
 export * from "./adapters/skill-templates.js";
 export * from "./adapters/dsh.js";

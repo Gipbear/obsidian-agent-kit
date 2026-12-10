@@ -18,6 +18,8 @@ await esbuild.build({
   platform: "node",
   target: "node20",
   format: "esm",
+  // Bundled CommonJS dependencies (e.g. YAML) still require Node built-ins.
+  banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' },
   sourcemap: true,
 });
 

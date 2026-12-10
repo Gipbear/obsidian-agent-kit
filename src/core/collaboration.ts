@@ -919,7 +919,7 @@ export async function listWritingConventions(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
   backend: ObsidianBackend,
-  options?: { status?: WritingConventionStatus }
+  options?: { status?: WritingConventionStatus; readOnly?: boolean }
 ): Promise<OakWritingConvention[]> {
   const { writingSpecRelPath } = getLedgerRelPaths(config);
   let all: OakWritingConvention[];
@@ -928,12 +928,14 @@ export async function listWritingConventions(
     const legacyRelPath = getLegacyWritingSpecRelPath(config);
     if (await backend.exists(legacyRelPath)) {
       const legacyRaw = await backend.readNote(legacyRelPath);
-      guard.assertContentSafeForWrite(legacyRaw, { allowProcessNotes: true });
-      await backend.writeNote(writingSpecRelPath, legacyRaw);
-      try {
-        await backend.deleteNote(legacyRelPath);
-      } catch {
-        // 新文件已落盘，旧文件删不掉不影响使用
+      if (!options?.readOnly) {
+        guard.assertContentSafeForWrite(legacyRaw, { allowProcessNotes: true });
+        await backend.writeNote(writingSpecRelPath, legacyRaw);
+        try {
+          await backend.deleteNote(legacyRelPath);
+        } catch {
+          // 新文件已落盘，旧文件删不掉不影响使用
+        }
       }
       all = parseWritingSpecMarkdown(legacyRaw);
       if (options?.status) {
@@ -950,9 +952,11 @@ export async function listWritingConventions(
       updatedAt: seededAt,
       activatedAt: seededAt,
     }));
-    const md = serializeWritingSpecMarkdown(seeded);
-    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
-    await backend.writeNote(writingSpecRelPath, md);
+    if (!options?.readOnly) {
+      const md = serializeWritingSpecMarkdown(seeded);
+      guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+      await backend.writeNote(writingSpecRelPath, md);
+    }
     all = seeded;
   } else {
     const raw = await backend.readNote(writingSpecRelPath);

@@ -1,16 +1,23 @@
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   addWritingConvention,
+  apply,
   appendDailyLog,
+  commitVaultChangesIfRepo,
   createOakFetchHandler,
   dispatchOakPanelAction,
   DshAdapter,
   FilesystemBackend,
+  formatLocalDate,
   getAdapter,
+  launchObsidianUri,
   listWritingConventions,
   loadConfig,
   NIGHTLY_SCHEDULE_MARKER,
@@ -1016,6 +1023,11 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     expect(snap1.vaultStats.byDir.devNotes).toBe(1);
     expect(snap1.nightlySchedule.available).toBe(true);
     expect(snap1.nightlySchedule.configured).toBe(false);
+    expect(snap1.collaboration.relPaths).toEqual({
+      questionsRelPath: "00_Inbox/Pending_Questions.md",
+      feedbackRelPath: "00_Inbox/Doc_Feedback.md",
+      writingSpecRelPath: "Writing_Spec.md",
+    });
 
     // 2. Interactive daily todos & focus/highlight
     const addRes = await dispatchOakPanelAction(mockCtx, "dailyAddTodo", {
@@ -1054,6 +1066,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
 
     // 4. Configure nightly schedule (enable, pause, run now)
     const schedOn = await dispatchOakPanelAction(mockCtx, "scheduleConfigure", {
+      configPath: cfgFile,
       active: true,
       time: "03:45",
       timeZone: "Asia/Shanghai",
@@ -1064,13 +1077,14 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     expect([...storedTasks.values()][0]?.prompt).toContain(NIGHTLY_SCHEDULE_MARKER);
 
     const schedPause = await dispatchOakPanelAction(mockCtx, "scheduleConfigure", {
+      configPath: cfgFile,
       active: false,
       time: "03:45",
       timeZone: "Asia/Shanghai",
     });
     expect((schedPause.body as any).nightlySchedule.status).toBe("paused");
 
-    const runNowRes = await dispatchOakPanelAction(mockCtx, "scheduleRunNow", {});
+    const runNowRes = await dispatchOakPanelAction(mockCtx, "scheduleRunNow", { configPath: cfgFile });
     expect(runNowRes.status).toBe(200);
     expect(runCount).toBe(1);
     expect((runNowRes.body as any).nightlySchedule.lastTargetSessionId).toBe("session-review-1");
@@ -1682,7 +1696,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       await registeredTools.get("oak_daily_append").execute({
         configPath: cfgFile,
         date: "2026-12-07",
-        progress: ["完成每晚复盘"],
+        todos: ["复盘后续事项"],
         nightlyCompleted: true,
       })
     );
@@ -1810,4 +1824,278 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       ]);
     }
   );
+});
+
+describe("nightly Vault checkpoints and morning todos", () => {
+  function makeNightlyVault() {
+    const root = makeTempDir("oak-nightly-vault-");
+    const configPath = path.join(root, "config.yaml");
+    const vaultRoot = path.join(root, "Vault");
+    writeConfigFile(configPath, { vault: { path: vaultRoot }, backend: { mode: "filesystem" } });
+    const tools = new Map<string, { execute(args: unknown): Promise<string> }>();
+    const previousConfig = process.env.OAK_CONFIG;
+    process.env.OAK_CONFIG = configPath;
+    try {
+      apply({
+        skills: { register: () => undefined },
+        tools: { register: (tool: { name: string; execute(args: unknown): Promise<string> }) => tools.set(tool.name, tool) },
+      });
+    } finally {
+      if (previousConfig === undefined) delete process.env.OAK_CONFIG;
+      else process.env.OAK_CONFIG = previousConfig;
+    }
+    fs.mkdirSync(vaultRoot);
+    return {
+      root,
+      vaultRoot,
+      call: async (tool: string, args: Record<string, unknown>) =>
+        JSON.parse(await tools.get(tool)!.execute({ configPath, ...args })),
+      git: (...args: string[]) => execFileSync("git", args, {
+        cwd: vaultRoot, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      }).trim(),
+    };
+  }
+
+  const checkpointArgs = { action: "list", checkpointBeforeNightly: true };
+  const morningArgs = { date: "2026-12-10", todos: ["确认接口超时配置"], nightlyCompleted: true };
+
+  it("isolates daytime edits from the nightly commit and skips clean retries", async () => {
+    const { vaultRoot, call, git } = makeNightlyVault();
+    git("init");
+    git("config", "user.name", "Vault Test");
+    git("config", "user.email", "vault-test@example.test");
+    git("config", "commit.gpgsign", "false");
+    fs.writeFileSync(path.join(vaultRoot, "Human.md"), "# 用户白天手改\n");
+
+    const today = formatLocalDate();
+    const first = await call("oak_conventions", checkpointArgs);
+    expect(first.vaultCheckpoint).toMatchObject({ committed: true, changedFilesCount: 1 });
+    expect(first.activeItems.length).toBeGreaterThan(0);
+    expect(first.candidateItems).toEqual([]);
+    expect((await call("oak_conventions", checkpointArgs)).vaultCheckpoint).toEqual({
+      committed: false, skippedReason: "clean",
+    });
+
+    fs.writeFileSync(path.join(vaultRoot, "Review.md"), "# 前序步骤落盘的成果\n");
+    const done = await call("oak_daily_append", morningArgs);
+    expect(done.nightlyGitCommit).toMatchObject({ committed: true, changedFilesCount: 2 });
+    const morningNote = fs.readFileSync(path.join(vaultRoot, "50_Daily/2026-12-10.md"), "utf8");
+    expect(morningNote).toContain("- [ ] 确认接口超时配置");
+    expect(morningNote).not.toContain("昨日完成速览");
+    expect(morningNote.slice(morningNote.indexOf("# 2026-12-10 工作日记"))).toBe(
+      "# 2026-12-10 工作日记\n\n## 今日目标\n\n## 今日待办\n- [ ] 确认接口超时配置\n\n" +
+      "## 今日进展\n\n## 踩坑与转向\n\n## 决策与备忘\n"
+    );
+    expect((await call("oak_daily_append", morningArgs)).nightlyGitCommit.skippedReason).toBe("clean");
+    expect(git("log", "--oneline").split(/\r?\n/)).toEqual([
+      `${done.nightlyGitCommit.commitHash} chore(nightly): review & prep daily (2026-12-10)`,
+      `${first.vaultCheckpoint.commitHash} chore(vault): snapshot human edits before nightly review (${today})`,
+    ]);
+    expect(git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD^")).toBe("Human.md");
+    expect(git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").split(/\r?\n/)).toEqual([
+      "50_Daily/2026-12-10.md", "Review.md",
+    ]);
+    expect(git("status", "--short")).toBe("");
+  }, 20_000);
+
+  it("only inserts new todos in a non-Git Vault and preserves a user's morning note", async () => {
+    const { vaultRoot, call } = makeNightlyVault();
+    const dailyDir = path.join(vaultRoot, "50_Daily");
+    const dailyPath = path.join(dailyDir, "2026-12-10.md");
+    fs.mkdirSync(dailyDir);
+    const raw = [
+      "---", "highlight: true # 用户备注", "aliases: [晨间记录]", "---", "",
+      "# 自定义标题", "", "> [!summary]- 昨日完成速览", "> - 用户自己写的内容", "",
+      "```md", "## 今日待办", "- [ ] 示例，不是待办", "```", "",
+      "## 今日目标", "", "第一行", "", "第二行  ", "",
+      "## 今日待办", "", "- [x] 已完成事项", "",
+      "## 用户自定义板块", "", "保留这段内容及其空格。  ", "",
+    ].join("\r\n");
+    fs.writeFileSync(dailyPath, raw);
+
+    const skipped = { committed: false, skippedReason: "not_a_git_repo" };
+    expect((await call("oak_conventions", checkpointArgs)).vaultCheckpoint).toEqual(skipped);
+    const done = await call("oak_daily_append", {
+      ...morningArgs, todos: ["已完成事项", ...morningArgs.todos, ...morningArgs.todos],
+      yesterdaySummary: ["不要插入"], yesterdayDate: "2026-12-09", focus: "不要替换", progress: ["不要追加"],
+    });
+    expect(done).toMatchObject({ createdNew: false, highlight: true, nightlyGitCommit: skipped });
+    expect(fs.readFileSync(dailyPath, "utf8")).toBe(
+      raw.replace("- [x] 已完成事项\r\n", "- [x] 已完成事项\r\n- [ ] 确认接口超时配置\r\n")
+    );
+
+    fs.writeFileSync(dailyPath, "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行");
+    await call("oak_daily_append", morningArgs);
+    expect(fs.readFileSync(dailyPath, "utf8")).toBe(
+      "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行\n\n## 今日待办\n\n- [ ] 确认接口超时配置\n"
+    );
+  });
+
+  it("keeps configured Git identity fields and fills in only missing ones", () => {
+    const { root, vaultRoot, git } = makeNightlyVault();
+    vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(root, "no-global-git-config"));
+    vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+    try {
+      git("init");
+      git("config", "user.name", "Vault Test");
+      git("config", "user.useConfigOnly", "true");
+      fs.writeFileSync(path.join(vaultRoot, "Human.md"), "# 用户白天手改\n");
+      expect(commitVaultChangesIfRepo(vaultRoot, "checkpoint")).toMatchObject({
+        committed: true, changedFilesCount: 1,
+      });
+      expect(git("log", "-1", "--format=%an <%ae>")).toBe("Vault Test <oak@local>");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 20_000);
+
+  it("reports Git errors without blocking the nightly note or completion state", async () => {
+    const { vaultRoot, call } = makeNightlyVault();
+    fs.writeFileSync(path.join(vaultRoot, ".git"), "invalid gitfile");
+    const failure = { committed: false, skippedReason: "error", error: expect.any(String) };
+    expect((await call("oak_conventions", checkpointArgs)).vaultCheckpoint).toEqual(failure);
+    const done = await call("oak_daily_append", morningArgs);
+    expect(done.nightlyCompletedAt).toEqual(expect.any(String));
+    expect(done.nightlyGitCommit).toEqual(failure);
+    expect(fs.readFileSync(done.absPath, "utf8")).toContain("- [ ] 确认接口超时配置");
+  });
+});
+
+describe("DSH open in Obsidian", () => {
+  it("loads the built DSH host as a native Node ES module", () => {
+    const url = pathToFileURL(path.resolve("dist/dsh.js")).href;
+    const output = execFileSync(
+      process.execPath,
+      ["--input-type=module", "--eval", `import { apply } from ${JSON.stringify(url)}; console.log(typeof apply);`],
+      { encoding: "utf8", windowsHide: true }
+    );
+    expect(output.trim()).toBe("function");
+  });
+
+  it("creates a missing daily before launching and leaves an existing daily untouched", async () => {
+    const root = makeTempDir("oak-open-daily-");
+    const configPath = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "工作 Vault & Notes");
+    const date = "2026-12-10";
+    const dailyDir = "Journal/Daily";
+    const relPosixPath = `${dailyDir}/${date}.md`;
+    const dailyPath = path.join(vaultDir, relPosixPath);
+    const uri = `obsidian://open?path=${encodeURIComponent(dailyPath)}`;
+    writeConfigFile(configPath, {
+      vault: { path: vaultDir, dirs: { dailyLogs: `${dailyDir}/` } },
+      backend: { mode: "filesystem", obsidianCli: { bin: path.join(root, "unused-obsidian") } },
+    });
+    const launch = vi.fn(() => {
+      expect(fs.existsSync(dailyPath)).toBe(true);
+    });
+
+    expect(fs.existsSync(dailyPath)).toBe(false);
+    const created = await dispatchOakPanelAction(
+      {}, "openInObsidian", { configPath, ensureDailyDate: date }, launch
+    );
+    expect(created).toEqual({ status: 200, body: { ok: true, uri, createdDaily: true } });
+    const template = fs.readFileSync(dailyPath, "utf8");
+    expect(template).toContain(`# ${date} 工作日记`);
+    expect(template).toContain("## 今日待办\n\n- [ ] 暂无待办阻塞项");
+
+    const edited = `${template}\n## 手动添加的内容\n\n保留原文。\n`;
+    fs.writeFileSync(dailyPath, edited, "utf8");
+    const reopened = await dispatchOakPanelAction(
+      {},
+      "openInObsidian",
+      { configPath, relPosixPath, ensureDailyDate: date, uri: "http://evil.com" },
+      launch
+    );
+    expect(reopened).toEqual({ status: 200, body: { ok: true, uri, createdDaily: false } });
+    expect(fs.readFileSync(dailyPath, "utf8")).toBe(edited);
+    expect(launch.mock.calls).toEqual([[uri], [uri]]);
+  });
+
+  it("accepts an Obsidian URI without loading a vault", async () => {
+    const uri = "obsidian://open?vault=My%20Vault&file=Test.md";
+    const launch = vi.fn();
+    const result = await dispatchOakPanelAction({}, "openInObsidian", { uri }, launch);
+    expect(result).toEqual({ status: 200, body: { ok: true, uri, createdDaily: false } });
+    expect(launch).toHaveBeenCalledExactlyOnceWith(uri);
+  });
+
+  it.each([
+    "http://evil.com",
+    "calc.exe",
+    "obsidian://open?vault=test\r\n",
+    "obsidian://open?vault=te\u0000st",
+    "obsidian://open?vault=te\u2028st",
+  ])("rejects unsafe URI %j without launching", async (uri) => {
+    const launch = vi.fn();
+    const result = await dispatchOakPanelAction({}, "openInObsidian", { uri }, launch);
+    expect(result.status).toBe(400);
+    expect(result.body).toEqual({ error: expect.stringContaining("obsidian://") });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Private/secret.md", "隐私黑名单拦截"],
+    ["50_Daily\\..\\Private\\secret.md", "隐私黑名单拦截"],
+    ["../outside.md", "路径越界拦截"],
+  ])("blocks %s even with a valid URI fallback", async (relPosixPath, reason) => {
+    const root = makeTempDir("oak-open-guard-");
+    const configPath = path.join(root, "config.yaml");
+    writeConfigFile(configPath, { vault: { path: path.join(root, "Vault") } });
+    const launch = vi.fn();
+    const result = await dispatchOakPanelAction(
+      {}, "openInObsidian", { configPath, relPosixPath, uri: "obsidian://open?vault=Test" }, launch
+    );
+    expect(result.status).toBeGreaterThanOrEqual(400);
+    expect(result.body).toEqual({ error: expect.stringContaining(reason) });
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each(["outside", "denied"] as const)("blocks a missing daily via an %s link", async (destination) => {
+    const root = makeTempDir("oak-open-link-");
+    const configPath = path.join(root, "config.yaml");
+    const vaultDir = path.join(root, "Vault");
+    const destinationDir = destination === "outside" ? path.join(root, "Outside") : path.join(vaultDir, "Private");
+    fs.mkdirSync(vaultDir);
+    fs.mkdirSync(destinationDir);
+    fs.symlinkSync(destinationDir, path.join(vaultDir, "Linked"), process.platform === "win32" ? "junction" : "dir");
+    writeConfigFile(configPath, { vault: { path: vaultDir, dirs: { dailyLogs: "Linked" } } });
+
+    const launch = vi.fn();
+    const result = await dispatchOakPanelAction(
+      {}, "openInObsidian", { configPath, relPosixPath: "WorkOS.base", ensureDailyDate: "2026-12-10" }, launch
+    );
+    const reason = destination === "outside" ? "路径越界拦截" : "隐私黑名单拦截";
+    expect(result.status).toBeGreaterThanOrEqual(400);
+    expect(result.body).toEqual({ error: expect.stringContaining(reason) });
+    expect(fs.readdirSync(destinationDir)).toEqual([]);
+    expect(launch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["win32", "rundll32.exe", ["url.dll,FileProtocolHandler"], { windowsHide: true }],
+    ["darwin", "open", [], {}],
+    ["linux", "xdg-open", [], {}],
+  ] as const)("launches on %s with the URI in one detached argument", async (platform, command, args, extraOptions) => {
+    const uri = "obsidian://open?vault=My%20Vault&file=Test.md";
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    const spawnProcess = vi.fn().mockReturnValue(child);
+    const launching = launchObsidianUri(uri, spawnProcess, platform);
+    expect(spawnProcess).toHaveBeenCalledExactlyOnceWith(
+      command, [...args, uri], { detached: true, stdio: "ignore", ...extraOptions }
+    );
+    child.emit("spawn");
+    await launching;
+    expect(child.unref).toHaveBeenCalledOnce();
+  });
+
+  it("reports an asynchronous launcher failure through the panel API", async () => {
+    const child = new EventEmitter();
+    const spawnProcess = vi.fn().mockReturnValue(child);
+    const result = dispatchOakPanelAction(
+      {}, "openInObsidian", { uri: "obsidian://open?vault=Test" },
+      (uri) => launchObsidianUri(uri, spawnProcess, "win32")
+    );
+    child.emit("error", new Error("Cannot spawn rundll32.exe"));
+    await expect(result).resolves.toEqual({ status: 500, body: { error: "Cannot spawn rundll32.exe" } });
+  });
 });

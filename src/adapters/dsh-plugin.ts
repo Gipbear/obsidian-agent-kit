@@ -16,6 +16,7 @@ import {
   type WorkCardKind,
 } from "../core/cards.js";
 import { appendDailyLog } from "../core/daily.js";
+import { formatLocalDate } from "../core/markdown.js";
 import {
   deleteVaultNote,
   listVaultNotes,
@@ -59,13 +60,12 @@ import {
   scaffoldVaultDirectories,
   searchVaultNotes,
 } from "../core/vault.js";
+import { commitVaultChangesIfRepo } from "../core/vault-git.js";
 import { buildCanonicalSkills } from "./skill-templates.js";
 import {
   createOakFetchHandler,
   createOakHttpHandler,
   markNightlyCompleted,
-  NIGHTLY_SCHEDULE_MARKER,
-  NIGHTLY_SCHEDULE_PROMPT,
   OAK_API_PATH,
 } from "./dsh-api.js";
 
@@ -332,7 +332,7 @@ export function apply(ctx: any): void {
         strict: { type: "boolean", description: "是否启用严格反套话拦截" },
         nightlyCompleted: {
           type: "boolean",
-          description: "仅每晚复盘（nightly-review）收尾时传 true：写入成功后回写“复盘完成时间”，供面板首页显示上次复盘是否完成",
+          description: "仅每晚复盘（nightly-review）收尾时传 true：只追加待办，成功后记录完成时间并提交 Vault Git 变更",
         },
         configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
@@ -354,10 +354,15 @@ export function apply(ctx: any): void {
         insights: asOptionalStringArray(rawArgs.insights),
         memos: asOptionalStringArray(rawArgs.memos),
         strictStyle: Boolean(rawArgs.strict),
+        todosOnly: rawArgs.nightlyCompleted === true,
       });
       if (rawArgs.nightlyCompleted === true) {
         const nightlyCompletedAt = markNightlyCompleted(loaded.configPath);
-        return JSON.stringify({ ...result, nightlyCompletedAt }, null, 2);
+        const nightlyGitCommit = commitVaultChangesIfRepo(
+          loaded.resolvedVaultPath,
+          `chore(nightly): review & prep daily (${result.date})`
+        );
+        return JSON.stringify({ ...result, nightlyCompletedAt, nightlyGitCommit }, null, 2);
       }
       return JSON.stringify(result, null, 2);
     },
@@ -874,6 +879,10 @@ export function apply(ctx: any): void {
           enum: ["list", "add", "update", "remove"],
           description: "list（读取生效规范与待确认候选）| add（提炼通用候选规范，自动去重）| update（修改规则措辞）| remove（删除条目）",
         },
+        checkpointBeforeNightly: {
+          type: "boolean",
+          description: "仅 list 生效：凌晨复盘改动文件前，为 Git Vault 的用户改动建立快照提交",
+        },
         status: {
           type: "string",
           enum: ["active", "candidate"],
@@ -905,13 +914,20 @@ export function apply(ctx: any): void {
       const { backend } = await resolveBackend(loaded.config, guard);
 
       if (action === "list") {
+        const checkpointBeforeNightly = rawArgs.checkpointBeforeNightly === true;
+        const vaultCheckpoint = checkpointBeforeNightly
+          ? commitVaultChangesIfRepo(
+              loaded.resolvedVaultPath,
+              `chore(vault): snapshot human edits before nightly review (${formatLocalDate()})`
+            )
+          : undefined;
         const filterStatus =
           rawArgs.status === "active" || rawArgs.status === "candidate" ? rawArgs.status : undefined;
         const items = await listWritingConventions(
           loaded.config,
           guard,
           backend,
-          filterStatus ? { status: filterStatus } : undefined
+          { status: filterStatus, readOnly: checkpointBeforeNightly }
         );
         const activeItems = items.filter((i) => i.status !== "candidate");
         const candidateItems = items.filter((i) => i.status === "candidate");
@@ -922,6 +938,7 @@ export function apply(ctx: any): void {
             activeItems,
             candidateItems,
             items,
+            vaultCheckpoint,
           },
           null,
           2
@@ -1030,29 +1047,6 @@ export function apply(ctx: any): void {
           }),
         "obsidian-agent-kit: live writing conventions section"
       );
-    });
-
-    // 若用户此前已创建过 [OAK-NIGHTLY-REVIEW] 定时任务，无损升级其 prompt（保留原触发时间与启停状态）
-    ctx.inject(["schedule"], (schedCtx: any) => {
-      const svc = schedCtx?.schedule;
-      if (!svc || typeof svc.catalog !== "function" || typeof svc.edit !== "function") return;
-      void (async () => {
-        try {
-          const entries: Array<Record<string, any>> = await svc.catalog();
-          const existing = entries.find(
-            (e) => typeof e.prompt === "string" && e.prompt.includes(NIGHTLY_SCHEDULE_MARKER)
-          );
-          if (existing?.id && existing.prompt !== NIGHTLY_SCHEDULE_PROMPT) {
-            await svc.edit({
-              id: existing.id,
-              action: "update",
-              patch: { prompt: NIGHTLY_SCHEDULE_PROMPT },
-            });
-          }
-        } catch {
-          // ignore non-fatal upgrade error
-        }
-      })();
     });
   }
 

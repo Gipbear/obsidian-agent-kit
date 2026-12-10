@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
+import type { ChangeEvent, KeyboardEvent, MouseEvent, ReactNode } from "react";
 import type { OakPanelSnapshot, OakReviewableNoteItem } from "../adapters/dsh-api.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import type {
@@ -9,7 +9,7 @@ import type {
   OakWritingConvention,
   WritingConventionCategory,
 } from "../core/collaboration.js";
-import { oakClientApi } from "./api.js";
+import { oakClientApi, type OpenInObsidianParams } from "./api.js";
 
 export type OakSurfaceMode = "page" | "sidebar" | "embedded";
 export type OakTabKey = "today" | "review" | "nightly" | "config";
@@ -433,6 +433,16 @@ export function ObsidianPanel({
     setSelectedDate(nextDate);
     if (/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
       await refresh(nextDate);
+    }
+  };
+
+  const handleOpenInObsidian = async (params: OpenInObsidianParams) => {
+    setBanner(null);
+    try {
+      const res = await oakClientApi.openInObsidian(params);
+      if (res.createdDaily) void refresh(selectedDate || undefined);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -1490,10 +1500,27 @@ export function ObsidianPanel({
           <div className="oak-ui-actions">
             {snapshot?.vaultExists ? (
               <>
-                <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.todayObsidianUri}>
+                <a
+                  className="oak-ui-btn oak-ui-btn-sm"
+                  href={snapshot.todayObsidianUri}
+                  onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                    e.preventDefault();
+                    void handleOpenInObsidian({
+                      relPosixPath: snapshot.daily.relPosixPath,
+                      ensureDailyDate: snapshot.daily.date,
+                    });
+                  }}
+                >
                   打开今日日记
                 </a>
-                <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.workOsObsidianUri}>
+                <a
+                  className="oak-ui-btn oak-ui-btn-sm"
+                  href={snapshot.workOsObsidianUri}
+                  onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                    e.preventDefault();
+                    void handleOpenInObsidian({ relPosixPath: "WorkOS.base" });
+                  }}
+                >
                   WorkOS.base
                 </a>
               </>
@@ -1654,7 +1681,14 @@ export function ObsidianPanel({
                   >
                     {showNewQuestionForm ? "收起" : "+ 新增问题"}
                   </button>
-                  <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.questions}>
+                  <a
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    href={snapshot.collaboration.uris.questions}
+                    onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                      e.preventDefault();
+                      void handleOpenInObsidian({ relPosixPath: snapshot.collaboration.relPaths.questionsRelPath });
+                    }}
+                  >
                     台账文件
                   </a>
                 </div>
@@ -2010,7 +2044,14 @@ export function ObsidianPanel({
                             标为已核实
                           </button>
                         ) : null}
-                        <a className="oak-ui-btn oak-ui-btn-sm" href={note.obsidianUri}>
+                        <a
+                          className="oak-ui-btn oak-ui-btn-sm"
+                          href={note.obsidianUri}
+                          onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                            e.preventDefault();
+                            void handleOpenInObsidian({ relPosixPath: note.relPosixPath });
+                          }}
+                        >
                           打开
                         </a>
                       </div>
@@ -2367,7 +2408,14 @@ export function ObsidianPanel({
                           >
                             刷新全文
                           </button>
-                          <a className="oak-ui-btn oak-ui-btn-sm" href={notePreview.obsidianUri}>
+                          <a
+                            className="oak-ui-btn oak-ui-btn-sm"
+                            href={notePreview.obsidianUri}
+                            onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                              e.preventDefault();
+                              void handleOpenInObsidian({ relPosixPath: notePreview.relPosixPath });
+                            }}
+                          >
                             在 Obsidian 打开
                           </a>
                         </div>
@@ -2644,7 +2692,14 @@ export function ObsidianPanel({
                       ? `只看待处理 (${pendingFeedbackCount})`
                       : `查看全部 (${snapshot.collaboration.feedback.length})`}
                   </button>
-                  <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.feedback}>
+                  <a
+                    className="oak-ui-btn oak-ui-btn-sm"
+                    href={snapshot.collaboration.uris.feedback}
+                    onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                      e.preventDefault();
+                      void handleOpenInObsidian({ relPosixPath: snapshot.collaboration.relPaths.feedbackRelPath });
+                    }}
+                  >
                     队列文件
                   </a>
                 </div>
@@ -3070,7 +3125,14 @@ export function ObsidianPanel({
                     已注入系统提示词 ({activeConventions.length})
                   </span>
                 </div>
-                <a className="oak-ui-btn oak-ui-btn-sm" href={snapshot.collaboration.uris.writingSpec}>
+                <a
+                  className="oak-ui-btn oak-ui-btn-sm"
+                  href={snapshot.collaboration.uris.writingSpec}
+                  onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+                    e.preventDefault();
+                    void handleOpenInObsidian({ relPosixPath: snapshot.collaboration.relPaths.writingSpecRelPath });
+                  }}
+                >
                   在 Obsidian 打开 Writing_Spec.md
                 </a>
               </div>

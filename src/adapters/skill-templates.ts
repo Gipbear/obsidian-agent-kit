@@ -244,7 +244,7 @@ ${oakCmd} init
 - \`rrule\`: \`"DTSTART;TZID=Asia/Shanghai:20261205T033000\\nRRULE:FREQ=DAILY"\`（用户指定其他钟点时调整 \`T033000\`）
 - \`prompt\`:
   \`\`\`text
-  [OAK-NIGHTLY-REVIEW] 请加载 skill "nightly-review" 执行每日凌晨复盘：读取长期编写规范、处理用户已回复的决策与待改文章批注，调用 oak_sessions_digest 汇总昨日全部会话，沉淀知识卡片、待用户拍板的问题及新发现的写作习惯，收尾昨日工作日记并预生成今日晨间日记（严守终态直述原则）。
+  [OAK-NIGHTLY-REVIEW] 请加载 skill "nightly-review" 执行每日凌晨复盘：改动文件前先调用 oak_conventions（action: "list", checkpointBeforeNightly: true）快照 Vault 手改并读取编写规范；处理已回复决策与待改批注，汇总昨日会话并收尾昨日日记。最后调用 oak_daily_append，仅写入今日待办，不动其他内容，并标记复盘完成、单独提交本轮 Vault 改动。严守终态直述原则。
   \`\`\`
 
 > 若夜间电脑休眠或 DSH 关闭，早上打开 DSH 桌面端时会自动补跑最近错过的一次任务。
@@ -254,13 +254,13 @@ ${oakCmd} init
 ## 模式 B：执行复盘（凌晨定时触发或用户手动执行 \`/nightly-review\`）
 
 ### 第 0 步：对齐规范，消化工作台反馈
-1. 调用 \`oak_conventions\`（\`action: "list"\`）读取 \`activeItems\`，后续所有日记与卡片**逐条遵守**；同时看 \`candidateItems\`，避免重复提议。
+1. 在改动任何文件前，先调用 \`oak_conventions\`（\`action: "list", checkpointBeforeNightly: true\`），自动将用户白天在 Vault 里的手改单独提交为 Git 快照（无 \`.git\` 或无改动自动跳过）。同时读取 \`activeItems\` 并逐条遵守，查看 \`candidateItems\` 避免重复提议。
 2. 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）：逐条用 \`oak_note_read\` 读取目标笔记，按建议修改后落盘（可写目录用 \`oak_note_write\` / \`oak_note_update\`；只读保护目录另存到 \`40_AI_Drafts/\`）。若 \`promoteToSpec === true\`，把该意见**抽象成一条脱离单篇上下文的通用写作规则**（不照搬带段落号或具体名词的批注原话，不把单篇事实纠错过度泛化），调用 \`oak_conventions\`（\`action: "add"\`，\`reason\` 写明提炼自哪条批注）存入候选规范，最后调用 \`oak_feedback\`（\`action: "mark_applied"\`）。
-3. 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）：把用户已拍板的结论同步到关联文档或今日待办/备忘，再调用 \`oak_questions\`（\`action: "mark_handled"\`）。
+3. 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）：把用户已拍板的结论同步到关联文档，再调用 \`oak_questions\`（\`action: "mark_handled"\`）。需要今天执行的事项收集到第 4 步待办，无关联文档的结论可记入昨日日记备忘，不改今日日记的其他板块。
 
 ### 第 1 步：拉取跨工作区会话摘要
 调用 \`oak_sessions_digest\`。凌晨运行时不传 \`date\`，默认汇总昨天 \`04:00\` 至今天 \`04:00\` 窗口内本机 + 远程 \`dsh-remote\` 的全部活跃会话；用户白天手动说“复盘今天”时传当天 \`date\`。
-- 若 \`activeSessionsCount === 0\`：完成第 0 步后直接简短回复“昨日无活跃研发会话，跳过自动日记写入”并结束。
+- 若 \`activeSessionsCount === 0\`：跳过会话沉淀和昨日会话总结；如有需补记的决策，第 3 步只写昨日日记备忘。仍执行第 4 步收尾，以提交第 0 步可能产生的修改；没有待办时传空数组。
 
 ### 第 2 步：沉淀知识卡片、候选规范与待决策问题
 1. **知识卡片**：昨日会话真正解决了有复用价值的 Bug、技术机制或工作打法时，先 \`oak_vault_search\` 查重，再调用 \`oak_card_create\`（卡片固定 6 个二级标题，已生效的《文档编写规范》同样适用）。
@@ -273,16 +273,15 @@ ${oakCmd} init
 - \`progress\`：只写昨日最终跑通、敲定或交付的结果（\`[项目/模块] 结果事实\`）；
 - \`doneMatches\`：昨日完成了早间日记里的待办时，传匹配词勾选；
 - \`insights\`：有参考价值的排障定位或方案转向，仅在此板块用一句话客观简记取舍原因；
+- \`memos\`：如有第 0 步无关联文档的决策结论，在此记录；
 - \`highlight\`：有显著性能优化量化成果或里程碑突破时设为 \`true\`。
 
 ### 第 4 步：预生成【今天】的晨间日记（\`date = digest.todayDate\`）
-再次调用 \`oak_daily_append\`：
-- \`yesterdayDate\`: \`digest.targetDate\`；
-- \`yesterdaySummary\`: 3~5 条极简总结，浓缩昨天干成了什么（渲染为顶部「昨日完成速览」折叠块并双链到昨日日记）；
-- \`todos\`: 昨天未闭环的遗留项（\`[昨日遗留] ...\`）与今天顺延的下一步（\`[今日顺延] ...\`），精炼可执行。
-- \`nightlyCompleted\`: \`true\`。回写“每晚复盘已完成”的时间戳，面板首页据此显示上次复盘状态。仅在第 0~4 步整个流程成功走完时，在这一次调用里传入；中途失败不要传。
+作为最后一次落盘，调用 \`oak_daily_append\`，**只传** \`date: digest.todayDate\`、\`todos\` 与 \`nightlyCompleted: true\`。待办包括未闭环的遗留项（\`[昨日遗留] ...\`）与今日行动（\`[今日顺延] ...\`），精炼可执行。
 
-### 第 5 步：写作红线
+不要传 \`yesterdaySummary\`、\`yesterdayDate\`、\`focus\`、\`progress\`、\`insights\` 或 \`memos\`。新日记的其他板块留白；若用户已编辑今日日记，只去重追加待办，已有内容保持不动。该调用成功落盘后自动回写复盘完成时间，并将本轮 AI 的 Vault 修改单独提交为一个 Git commit。中途失败不要标记完成。
+
+### 写作红线
 遵守终态直述：同日会话里中途换掉的初版草稿或当场修掉的小错，不当作大事总结，也不使用“相比之前的方案”“在此前基础上改进”“为防止再次出现……”这类防御性表述。`,
   };
 

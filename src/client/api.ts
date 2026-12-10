@@ -20,6 +20,12 @@ import type { DailyNoteSnapshot } from "../core/daily.js";
 
 const API_ROUTE = "api/obsidian-agent-kit";
 
+export interface OpenInObsidianParams {
+  relPosixPath?: string;
+  uri?: string;
+  ensureDailyDate?: string;
+}
+
 interface DshTransportLike {
   fetch?: (input: string | URL, init: RequestInit) => Promise<Response>;
 }
@@ -55,6 +61,10 @@ async function callOakAction<T>(action: string, payload: Record<string, unknown>
 export const oakClientApi = {
   getStatus(date?: string): Promise<OakPanelSnapshot> {
     return callOakAction<OakPanelSnapshot>("status", date ? { date } : {});
+  },
+
+  openInObsidian(params: OpenInObsidianParams): Promise<{ ok: boolean; uri: string; createdDaily?: boolean }> {
+    return callOakAction("openInObsidian", { ...params });
   },
 
   saveConfig(
