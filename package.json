@@ -2,6 +2,24 @@
   "name": "obsidian-agent-kit",
   "version": "0.8.9",
   "description": "Configuration-driven Obsidian toolkit, visual WorkOS console, deterministic note engine, and multi-agent skill compiler (DSH first, extensible to OpenCode & Cursor)",
+  "license": "MIT",
+  "homepage": "https://github.com/Gipbear/obsidian-agent-kit",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gipbear/obsidian-agent-kit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Gipbear/obsidian-agent-kit/issues"
+  },
+  "keywords": [
+    "obsidian",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "ai-agent",
+    "knowledge-base",
+    "workos"
+  ],
   "type": "module",
   "bin": {
     "oak": "./bin/oak.js",
@@ -37,7 +55,8 @@
     "!dist/*.tgz",
     "cordis.patch.yml",
     "obsidian.config.example.yaml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/bundle-dsh.mjs",
