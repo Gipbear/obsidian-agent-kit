@@ -692,6 +692,212 @@ export const OAK_PANEL_CSS = `
   color: var(--oak-text-sec);
 }
 
+@keyframes oak-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.oak-ui-task-bar {
+  border-radius: 8px;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-card);
+  padding: 7px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.oak-ui-task-bar-active {
+  border-color: rgba(59, 130, 246, 0.4);
+  background: rgba(59, 130, 246, 0.07);
+}
+
+.oak-ui-task-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.oak-ui-task-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.oak-ui-task-dot-running {
+  background: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+  animation: oak-pulse 1.5s ease-in-out infinite;
+}
+
+.oak-ui-task-dot-done {
+  background: #16a34a;
+}
+
+.oak-ui-task-dot-error {
+  background: var(--oak-danger);
+}
+
+.oak-ui-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--oak-border);
+}
+
+.oak-ui-task-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.05);
+}
+
+.oak-ui-task-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.oak-ui-task-badge-running {
+  background: rgba(59, 130, 246, 0.15);
+  color: #3b82f6;
+}
+
+.oak-ui-task-badge-queued {
+  background: rgba(217, 119, 6, 0.15);
+  color: #d97706;
+}
+
+.oak-ui-task-badge-done {
+  background: rgba(22, 163, 74, 0.15);
+  color: #16a34a;
+}
+
+.oak-ui-task-badge-error {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--oak-danger);
+}
+
+@keyframes oak-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.oak-ui-task-bar {
+  border-radius: 8px;
+  border: 0.5px solid var(--oak-border);
+  background: var(--oak-bg-card);
+  padding: 7px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.oak-ui-task-bar-active {
+  border-color: rgba(59, 130, 246, 0.4);
+  background: rgba(59, 130, 246, 0.07);
+}
+
+.oak-ui-task-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.oak-ui-task-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.oak-ui-task-dot-running {
+  background: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+  animation: oak-pulse 1.5s ease-in-out infinite;
+}
+
+.oak-ui-task-dot-done {
+  background: #16a34a;
+}
+
+.oak-ui-task-dot-error {
+  background: var(--oak-danger);
+}
+
+.oak-ui-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--oak-border);
+}
+
+.oak-ui-task-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.05);
+}
+
+.oak-ui-task-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.oak-ui-task-badge-running {
+  background: rgba(59, 130, 246, 0.15);
+  color: #3b82f6;
+}
+
+.oak-ui-task-badge-queued {
+  background: rgba(217, 119, 6, 0.15);
+  color: #d97706;
+}
+
+.oak-ui-task-badge-done {
+  background: rgba(22, 163, 74, 0.15);
+  color: #16a34a;
+}
+
+.oak-ui-task-badge-error {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--oak-danger);
+}
+
 .oak-ui-nightly-bar {
   display: flex;
   flex-direction: column;

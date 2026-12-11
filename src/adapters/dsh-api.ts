@@ -306,6 +306,37 @@ export function buildNightlyReviewState(
   };
 }
 
+export type OakDispatchedTaskState = "queued" | "running" | "done" | "error";
+
+export interface OakDispatchedTaskItem {
+  id: string;
+  title: string;
+  state: OakDispatchedTaskState;
+  createdAt?: string;
+  scheduledAt?: string;
+  deliveredAt?: string;
+  targetSessionId?: string;
+  error?: string;
+}
+
+export interface OakPromptInjectionStatus {
+  ok: boolean;
+  error?: string;
+  conventionsCount: number;
+  unhandledQuestionsCount: number;
+  updatedAt?: string;
+}
+
+let lastPromptInjectionStatus: OakPromptInjectionStatus | undefined;
+
+export function reportPromptInjectionStatus(status: OakPromptInjectionStatus): void {
+  lastPromptInjectionStatus = { ...status };
+}
+
+export function getPromptInjectionStatus(): OakPromptInjectionStatus | undefined {
+  return lastPromptInjectionStatus ? { ...lastPromptInjectionStatus } : undefined;
+}
+
 export interface OakDiscoveredVaultItem extends DiscoveredObsidianVault {
   name: string;
   active: boolean;
@@ -325,6 +356,8 @@ export interface OakPanelSnapshot {
   };
   discoveredVaults: OakDiscoveredVaultItem[];
   workspaces: OakWorkspaceItem[];
+  dispatchedTasks: OakDispatchedTaskItem[];
+  promptInjection?: OakPromptInjectionStatus;
   activeBackend?: BackendKind;
   backends: BackendStatus[];
   vaultStats: OakVaultStats;
@@ -783,6 +816,80 @@ async function inspectNightlySchedule(
   };
 }
 
+const DISPATCH_RECENT_WINDOW_MS = 30 * 60 * 1000;
+
+export async function inspectDispatchedTasks(
+  ctx: any,
+  nowMs: number = Date.now()
+): Promise<OakDispatchedTaskItem[]> {
+  const scheduleSvc = ctx?.get?.("schedule") ?? ctx?.schedule;
+  if (!scheduleSvc || typeof scheduleSvc.catalog !== "function") {
+    return [];
+  }
+  try {
+    const entries: Array<Record<string, any>> = await scheduleSvc.catalog();
+    const items: Array<OakDispatchedTaskItem & { _sortTs: number }> = [];
+    for (const entry of entries) {
+      const prompt = typeof entry?.prompt === "string" ? entry.prompt : "";
+      if (!prompt.includes(OAK_DISPATCH_MARKER) || !entry?.id) continue;
+
+      const errRaw = entry.lastDelivery?.error ?? entry.lastError;
+      const errorText =
+        typeof errRaw === "string"
+          ? errRaw.trim()
+          : typeof errRaw?.message === "string"
+            ? errRaw.message.trim()
+            : "";
+
+      const deliveredAt =
+        typeof entry.lastDelivery?.deliveredAt === "string" ? entry.lastDelivery.deliveredAt : undefined;
+      const createdAt = typeof entry.createdAt === "string" ? entry.createdAt : undefined;
+      const scheduledAt = typeof entry.scheduledAt === "string" ? entry.scheduledAt : undefined;
+
+      let state: OakDispatchedTaskState;
+      if (errorText) {
+        state = "error";
+      } else if (entry.executionActive) {
+        state = "running";
+      } else if (entry.status === "ended" || Boolean(deliveredAt)) {
+        state = "done";
+      } else {
+        state = "queued";
+      }
+
+      const sortTs = Date.parse(deliveredAt ?? createdAt ?? scheduledAt ?? "") || nowMs;
+      if ((state === "done" || state === "error") && nowMs - sortTs > DISPATCH_RECENT_WINDOW_MS) {
+        continue;
+      }
+
+      const targetSessionId =
+        typeof entry.lastDelivery?.targetSessionId === "string"
+          ? entry.lastDelivery.targetSessionId
+          : typeof entry.target?.sessionId === "string"
+            ? entry.target.sessionId
+            : undefined;
+
+      items.push({
+        id: String(entry.id),
+        title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : "后台任务",
+        state,
+        ...(createdAt ? { createdAt } : {}),
+        ...(scheduledAt ? { scheduledAt } : {}),
+        ...(deliveredAt ? { deliveredAt } : {}),
+        ...(targetSessionId ? { targetSessionId } : {}),
+        ...(errorText ? { error: errorText } : {}),
+        _sortTs: sortTs,
+      });
+    }
+
+    const rank: Record<OakDispatchedTaskState, number> = { running: 0, queued: 1, error: 2, done: 3 };
+    items.sort((a, b) => rank[a.state] - rank[b.state] || b._sortTs - a._sortTs);
+    return items.slice(0, 8).map(({ _sortTs: _ignored, ...rest }) => rest);
+  } catch {
+    return [];
+  }
+}
+
 async function dispatchOneShotAgentTask(
   ctx: any,
   title: string,
@@ -803,9 +910,15 @@ async function dispatchOneShotAgentTask(
         nightlyCwd = nightlyEntry.target.create.cwd.trim();
       }
       if (typeof scheduleSvc.edit === "function") {
+        const nowMs = Date.now();
         for (const entry of entries) {
           const p = typeof entry.prompt === "string" ? entry.prompt : "";
           if (p.includes(OAK_DISPATCH_MARKER) && entry.status === "ended" && entry.id) {
+            const ts = Date.parse(entry.lastDelivery?.deliveredAt ?? entry.createdAt ?? "") || 0;
+            // Keep recently completed tasks briefly so the UI progress monitor can show completion
+            if (ts > 0 && nowMs - ts < DISPATCH_RECENT_WINDOW_MS) {
+              continue;
+            }
             try {
               await scheduleSvc.edit({ id: entry.id, action: "delete" });
             } catch {
@@ -1236,7 +1349,10 @@ export async function buildOakPanelSnapshot(
 
   await rotateWeeklyNightlySessionIfNeeded(ctx, configPath);
   const workspaces = listHostWorkspaces(ctx);
-  const nightlySchedule = await inspectNightlySchedule(ctx, workspaces, configPath);
+  const [nightlySchedule, dispatchedTasks] = await Promise.all([
+    inspectNightlySchedule(ctx, workspaces, configPath),
+    inspectDispatchedTasks(ctx),
+  ]);
 
   let activeBackend: BackendKind | undefined;
   let backends: BackendStatus[] = [];
@@ -1331,6 +1447,8 @@ export async function buildOakPanelSnapshot(
     },
     discoveredVaults,
     workspaces,
+    dispatchedTasks,
+    ...(getPromptInjectionStatus() ? { promptInjection: getPromptInjectionStatus() } : {}),
     ...(activeBackend ? { activeBackend } : {}),
     backends,
     vaultStats,
@@ -1390,6 +1508,11 @@ export async function dispatchOakPanelAction(
       case "status": {
         const snapshot = await buildOakPanelSnapshot(ctx, { configPath, date });
         return { status: 200, body: snapshot };
+      }
+
+      case "dispatchTasksStatus": {
+        const tasks = await inspectDispatchedTasks(ctx);
+        return { status: 200, body: { ok: true, tasks } };
       }
 
       case "openInObsidian": {

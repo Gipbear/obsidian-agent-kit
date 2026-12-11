@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { reportPromptInjectionStatus } from "../src/adapters/dsh-api.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   addWritingConvention,
@@ -2606,6 +2607,79 @@ describe("DSH schedule workspace and session targeting", () => {
     }));
     const renderedPrompt = renderPromptConventionsBlock([], manyQuestions);
     expect(renderedPrompt).toContain("另有 2 条待落地决策未展开");
+
+    // 10. dispatchTasksStatus tracks running/queued/done/error and filters stale done tasks (> 30 min)
+    const nowMs = Date.now();
+    entries.push(
+      {
+        id: "oak-disp-running",
+        title: "Obsidian：按批注改稿",
+        status: "active",
+        executionActive: true,
+        prompt: "[OAK-DISPATCH]\n正在改稿",
+        createdAt: new Date(nowMs - 10_000).toISOString(),
+        scheduledAt: new Date(nowMs - 8_000).toISOString(),
+        target: { kind: "new_once" },
+      },
+      {
+        id: "oak-disp-done",
+        title: "Obsidian：提炼规范",
+        status: "ended",
+        prompt: "[OAK-DISPATCH]\n完成",
+        createdAt: new Date(nowMs - 60_000).toISOString(),
+        lastDelivery: { deliveredAt: new Date(nowMs - 30_000).toISOString() },
+        target: { kind: "new_once" },
+      },
+      {
+        id: "oak-disp-error",
+        title: "Obsidian：排查失败",
+        status: "ended",
+        prompt: "[OAK-DISPATCH]\n失败",
+        createdAt: new Date(nowMs - 50_000).toISOString(),
+        lastDelivery: { deliveredAt: new Date(nowMs - 20_000).toISOString(), error: "Workspace unavailable" },
+        target: { kind: "new_once" },
+      },
+      {
+        id: "oak-disp-expired",
+        title: "Obsidian：很早之前完成",
+        status: "ended",
+        prompt: "[OAK-DISPATCH]\n过期",
+        createdAt: new Date(nowMs - 60 * 60_000).toISOString(),
+        lastDelivery: { deliveredAt: new Date(nowMs - 45 * 60_000).toISOString() },
+        target: { kind: "new_once" },
+      }
+    );
+    const taskStatusRes = await dispatchOakPanelAction(ctx, "dispatchTasksStatus", { configPath });
+    expect(taskStatusRes.status).toBe(200);
+    const tasks = (taskStatusRes.body as any).tasks as Array<{ id: string; state: string; title: string; error?: string }>;
+    expect(tasks.some((t) => t.id === "oak-disp-running" && t.state === "running" && t.title.includes("按批注改稿"))).toBe(true);
+    expect(tasks.some((t) => t.id === "oak-disp-done" && t.state === "done")).toBe(true);
+    expect(tasks.some((t) => t.id === "oak-disp-error" && t.state === "error" && t.error === "Workspace unavailable")).toBe(true);
+    expect(tasks.some((t) => t.id === "oak-disp-expired")).toBe(false);
+    // Running tasks should be sorted ahead of done/error tasks
+    expect(tasks[0]!.state).toBe("running");
+
+    // 11. Prompt injection failure is surfaced on the panel snapshot and clears on recovery
+    reportPromptInjectionStatus({
+      ok: false,
+      error: "EACCES: permission denied",
+      conventionsCount: 0,
+      unhandledQuestionsCount: 0,
+      updatedAt: new Date().toISOString(),
+    });
+    const failedSnapRes = await dispatchOakPanelAction(ctx, "status", { configPath });
+    expect(failedSnapRes.status).toBe(200);
+    expect((failedSnapRes.body as any).promptInjection?.ok).toBe(false);
+    expect((failedSnapRes.body as any).promptInjection?.error).toContain("EACCES");
+
+    reportPromptInjectionStatus({
+      ok: true,
+      conventionsCount: 3,
+      unhandledQuestionsCount: 1,
+      updatedAt: new Date().toISOString(),
+    });
+    const okSnapRes = await dispatchOakPanelAction(ctx, "status", { configPath });
+    expect((okSnapRes.body as any).promptInjection?.ok).toBe(true);
   });
 });
 

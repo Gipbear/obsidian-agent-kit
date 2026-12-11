@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent, MouseEvent, ReactNode } from "react";
 import type {
+  OakDispatchedTaskItem,
   OakNightlySessionPolicy,
   OakPanelSnapshot,
   OakReviewableNoteItem,
@@ -520,6 +521,10 @@ export function ObsidianPanel({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [dispatchedTasks, setDispatchedTasks] = useState<OakDispatchedTaskItem[]>([]);
+  const [showTaskQueue, setShowTaskQueue] = useState<boolean>(false);
+  const [dismissedDoneIds, setDismissedDoneIds] = useState<Record<string, true>>({});
+  const prevActiveTasksRef = useRef<Map<string, string>>(new Map());
 
   // Today tab local inputs
   const [selectedDate, setSelectedDate] = useState<string>("");
@@ -538,7 +543,7 @@ export function ObsidianPanel({
   const [customVaultPath, setCustomVaultPath] = useState<string>("");
 
   // Pending Questions workbench state
-  const [showAllQuestions, setShowAllQuestions] = useState<boolean>(false);
+  const [questionFilter, setQuestionFilter] = useState<"actionable" | "handled" | "all">("actionable");
   const [showHealthDetails, setShowHealthDetails] = useState<boolean>(false);
   const [showNewQuestionForm, setShowNewQuestionForm] = useState<boolean>(false);
   const [newQTitle, setNewQTitle] = useState<string>("");
@@ -596,6 +601,14 @@ export function ObsidianPanel({
   const applyIncomingSnapshot = useCallback(
     (snap: OakPanelSnapshot) => {
       setSnapshot(snap);
+      setDispatchedTasks(snap.dispatchedTasks ?? []);
+      const activeMap = new Map<string, string>();
+      for (const t of snap.dispatchedTasks ?? []) {
+        if (t.state === "running" || t.state === "queued") {
+          activeMap.set(t.id, t.title);
+        }
+      }
+      prevActiveTasksRef.current = activeMap;
       setSelectedDate(snap.daily.date);
       setFocusDraft(snap.daily.focus || "");
       setSchedActive(snap.nightlySchedule.configured && snap.nightlySchedule.status === "active");
@@ -650,6 +663,83 @@ export function ObsidianPanel({
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  const selectedDateRef = useRef(selectedDate);
+  selectedDateRef.current = selectedDate;
+  const selectedNotePathRef = useRef(selectedNotePath);
+  selectedNotePathRef.current = selectedNotePath;
+  const refreshRef = useRef(refresh);
+  refreshRef.current = refresh;
+  const loadReviewNoteRef = useRef<(relPosixPath: string) => Promise<void>>(async () => {});
+
+  const pollDispatchedTasks = useCallback(async () => {
+    try {
+      const res = await oakClientApi.getDispatchedTasks();
+      const tasks = res.tasks ?? [];
+      setDispatchedTasks(tasks);
+
+      const prevActive = prevActiveTasksRef.current;
+      const nextActive = new Map<string, string>();
+      const finishedTitles: string[] = [];
+      const failedItems: Array<{ title: string; error?: string }> = [];
+
+      const byId = new Map(tasks.map((t) => [t.id, t]));
+      for (const t of tasks) {
+        if (t.state === "running" || t.state === "queued") {
+          nextActive.set(t.id, t.title);
+        }
+      }
+      for (const [id, title] of prevActive.entries()) {
+        if (!nextActive.has(id)) {
+          const cur = byId.get(id);
+          if (cur?.state === "error") {
+            failedItems.push({ title: cur.title || title, error: cur.error });
+          } else {
+            finishedTitles.push(cur?.title || title);
+          }
+        }
+      }
+      prevActiveTasksRef.current = nextActive;
+
+      if (finishedTitles.length > 0 || failedItems.length > 0) {
+        await refreshRef.current(selectedDateRef.current || undefined);
+        const curNote = selectedNotePathRef.current.trim();
+        if (curNote) {
+          void loadReviewNoteRef.current(curNote);
+        }
+        if (failedItems.length > 0) {
+          const first = failedItems[0];
+          setBanner({
+            kind: "err",
+            text: `后台任务「${first.title}」执行失败${first.error ? `：${first.error}` : ""}`,
+          });
+        } else if (finishedTitles.length > 0) {
+          setBanner({
+            kind: "ok",
+            text:
+              finishedTitles.length === 1
+                ? `后台任务已完成：${finishedTitles[0]}（已自动刷新看板）`
+                : `${finishedTitles.length} 项后台任务已完成（已自动刷新看板）`,
+          });
+        }
+      }
+    } catch {
+      // Ignore transient polling errors
+    }
+  }, []);
+
+  const hasActiveDispatchedTasks = useMemo(
+    () => dispatchedTasks.some((t) => t.state === "running" || t.state === "queued"),
+    [dispatchedTasks]
+  );
+
+  useEffect(() => {
+    if (!hasActiveDispatchedTasks) return;
+    const timer = window.setInterval(() => {
+      void pollDispatchedTasks();
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveDispatchedTasks, pollDispatchedTasks]);
 
   const handleDateChange = async (nextDate: string) => {
     setSelectedDate(nextDate);
@@ -992,6 +1082,7 @@ export function ObsidianPanel({
       setNoteLoading(false);
     }
   }, []);
+  loadReviewNoteRef.current = loadReviewNote;
 
   useEffect(() => {
     if (tab === "review" && selectedNotePath) {
@@ -1123,10 +1214,13 @@ export function ObsidianPanel({
       });
       syncQuestionsState(res.questions);
       if (markResolved && replyText) {
+        if (res.dispatched?.scheduled) {
+          void pollDispatchedTasks();
+        }
         setBanner({
-          kind: res.dispatched?.scheduled ? "ok" : "ok",
+          kind: "ok",
           text: res.dispatched?.scheduled
-            ? `已保存 [${item.id}] 决策并拉起 DSH 后台会话落地执行，完成后点「刷新」查看`
+            ? `已保存 [${item.id}] 决策并拉起 DSH 后台会话落地执行（顶部状态条自动跟踪进度）`
             : `已保存 [${item.id}] 决策（${res.dispatched?.error || "将在下次会话或凌晨复盘中自动落地"}）`,
         });
       } else {
@@ -1154,6 +1248,26 @@ export function ObsidianPanel({
         status: nextStatus,
       });
       syncQuestionsState(res.questions);
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRequeueQuestionFollowup = async (item: OakQuestionItem) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.updateQuestion({
+        id: item.id,
+        followupHandled: false,
+      });
+      syncQuestionsState(res.questions);
+      setBanner({
+        kind: "ok",
+        text: `已将 [${item.id}] 退回「已回复·待落地」，可重新派发或在下一次会话中执行`,
+      });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -1212,10 +1326,13 @@ export function ObsidianPanel({
       syncFeedbackState(res.feedback, res.conventions);
       setFbComment("");
       if (runNow) {
+        if (res.dispatched?.scheduled) {
+          void pollDispatchedTasks();
+        }
         setBanner({
           kind: res.dispatched?.scheduled ? "ok" : "err",
           text: res.dispatched?.scheduled
-            ? `已拉起 DSH 后台会话按建议修改《${res.item.targetTitle || target}》${fbPromoteSpec ? "（并自动提炼候选规范供你确认）" : ""}，完成后点「刷新」查看`
+            ? `已拉起 DSH 后台会话按建议修改《${res.item.targetTitle || target}》${fbPromoteSpec ? "（并自动提炼候选规范供你确认）" : ""}（顶部状态条自动跟踪进度并在完成后刷新）`
             : res.dispatched?.error || "批注已保存，将在下次复盘中处理",
         });
       } else {
@@ -1243,9 +1360,10 @@ export function ObsidianPanel({
         feedbackId,
         ...(currentSessionId ? { currentSessionId } : {}),
       });
+      void pollDispatchedTasks();
       setBanner({
         kind: "ok",
-        text: "已拉起独立 DSH 后台会话执行改稿与决策落地，完成后点击右上角「刷新」即可查看更新结果。",
+        text: "已拉起独立 DSH 后台会话执行改稿与决策落地（顶部状态条自动跟踪进度并在完成后刷新）。",
       });
       void res;
     } catch (err) {
@@ -1275,9 +1393,10 @@ export function ObsidianPanel({
     try {
       const res = await oakClientApi.extractSpecFromFeedback(item.id, currentSessionId);
       syncFeedbackState(res.feedback);
+      void pollDispatchedTasks();
       setBanner({
         kind: "ok",
-        text: `已拉起 DSH 从批注 [${item.id}] 提炼脱离上下文的通用「候选规范」，完成后点击右上角「刷新」即可在候选区审核启用`,
+        text: `已拉起 DSH 从批注 [${item.id}] 提炼脱离上下文的通用「候选规范」（顶部状态条自动跟踪进度并在完成后刷新）`,
       });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -1641,9 +1760,10 @@ export function ObsidianPanel({
         (snapshot?.workspaces ?? []).find((w) => w.path === cwd)?.title ?? cwd;
       setShowInvestigateBox(false);
       setInvestigateQuestion("");
+      void pollDispatchedTasks();
       setBanner({
         kind: "ok",
-        text: `已在项目「${wsTitle}」中拉起排查会话！Agent 将对照源码/论文核查《${notePreview.title}》并在确认后回写修正。`,
+        text: `已在项目「${wsTitle}」中拉起排查会话！Agent 将对照源码/论文核查《${notePreview.title}》并在确认后回写修正（顶部状态条自动跟踪进度）。`,
       });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -1929,6 +2049,24 @@ export function ObsidianPanel({
           </button>
         </div>
 
+        {/* Prompt Injection Health Warning (only shown on failure) */}
+        {snapshot?.promptInjection && !snapshot.promptInjection.ok ? (
+          <div className="oak-ui-banner oak-ui-banner-warn">
+            <span>
+              ⚠️ 写作规范与待落地决策的系统提示词注入失败：{snapshot.promptInjection.error || "未知错误"}（请检查知识库路径或台账文件权限）
+            </span>
+          </div>
+        ) : null}
+
+        {/* Prompt Injection Health Warning (only shown on failure) */}
+        {snapshot?.promptInjection && !snapshot.promptInjection.ok ? (
+          <div className="oak-ui-banner oak-ui-banner-warn">
+            <span>
+              ⚠️ 写作规范与待落地决策的系统提示词注入失败：{snapshot.promptInjection.error || "未知错误"}（请检查知识库路径或台账文件权限）
+            </span>
+          </div>
+        ) : null}
+
         {/* Feedback Banner */}
         {banner ? (
           <div className={`oak-ui-banner ${banner.kind === "ok" ? "oak-ui-banner-ok" : "oak-ui-banner-err"}`}>
@@ -1943,6 +2081,143 @@ export function ObsidianPanel({
             </button>
           </div>
         ) : null}
+
+        {/* Background Dispatched Task Monitor Bar */}
+        {(() => {
+          const visibleTasks = dispatchedTasks.filter(
+            (t) => t.state === "running" || t.state === "queued" || !dismissedDoneIds[t.id]
+          );
+          if (visibleTasks.length === 0) return null;
+          const activeTasks = visibleTasks.filter(
+            (t) => t.state === "running" || t.state === "queued"
+          );
+          const errorTasks = visibleTasks.filter((t) => t.state === "error");
+          const doneTasks = visibleTasks.filter((t) => t.state === "done");
+          const hasActive = activeTasks.length > 0;
+          const primaryTask = activeTasks[0] ?? errorTasks[0] ?? doneTasks[0];
+          const dotClass = hasActive
+            ? "oak-ui-task-dot oak-ui-task-dot-running"
+            : errorTasks.length > 0
+              ? "oak-ui-task-dot oak-ui-task-dot-error"
+              : "oak-ui-task-dot oak-ui-task-dot-done";
+          const stateLabel = (state: OakDispatchedTaskItem["state"]) =>
+            state === "running"
+              ? "执行中"
+              : state === "queued"
+                ? "排队中"
+                : state === "error"
+                  ? "失败"
+                  : "已完成";
+          const formatTaskTime = (ts?: string) => {
+            if (!ts) return "";
+            try {
+              return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+            } catch {
+              return "";
+            }
+          };
+
+          return (
+            <div className={`oak-ui-task-bar ${hasActive ? "oak-ui-task-bar-active" : ""}`}>
+              <div className="oak-ui-task-bar-head">
+                <div className="oak-ui-row" style={{ gap: 7, minWidth: 0, flex: 1 }}>
+                  <span className={dotClass} />
+                  <span style={{ fontWeight: 500 }}>
+                    {hasActive
+                      ? `后台处理中 (${activeTasks.length})`
+                      : errorTasks.length > 0
+                        ? `后台任务异常 (${errorTasks.length})`
+                        : `近期后台任务已完成 (${doneTasks.length})`}
+                  </span>
+                  {primaryTask ? (
+                    <span
+                      className="oak-ui-subtitle"
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                      title={primaryTask.title}
+                    >
+                      · {primaryTask.title}
+                      {visibleTasks.length > 1 ? ` 等 ${visibleTasks.length} 项` : ""}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="oak-ui-row" style={{ gap: 6 }}>
+                  {hasActive ? (
+                    <span className="oak-ui-subtitle" style={{ fontSize: 11 }}>
+                      每 4s 自动跟踪，完成后自动刷新
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="oak-ui-btn"
+                    style={{ padding: "2px 8px", fontSize: 11 }}
+                    onClick={() => setShowTaskQueue((v) => !v)}
+                  >
+                    {showTaskQueue ? "收起明细" : `查看明细 (${visibleTasks.length})`}
+                  </button>
+                  {!hasActive ? (
+                    <button
+                      type="button"
+                      className="oak-ui-chip-del"
+                      title="隐藏已完成记录"
+                      aria-label="隐藏已完成记录"
+                      onClick={() => {
+                        const next: Record<string, true> = { ...dismissedDoneIds };
+                        for (const t of visibleTasks) {
+                          if (t.state === "done" || t.state === "error") {
+                            next[t.id] = true;
+                          }
+                        }
+                        setDismissedDoneIds(next);
+                        setShowTaskQueue(false);
+                      }}
+                    >
+                      ×
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {showTaskQueue ? (
+                <div className="oak-ui-task-list">
+                  {visibleTasks.map((task) => (
+                    <div key={task.id} className="oak-ui-task-item">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="oak-ui-row" style={{ gap: 6 }}>
+                          <span className={`oak-ui-task-badge oak-ui-task-badge-${task.state}`}>
+                            {stateLabel(task.state)}
+                          </span>
+                          <span
+                            style={{
+                              fontWeight: 500,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                            title={task.title}
+                          >
+                            {task.title}
+                          </span>
+                        </div>
+                        {task.error ? (
+                          <div style={{ color: "var(--oak-danger)", fontSize: 11, marginTop: 2 }}>
+                            {task.error}
+                          </div>
+                        ) : null}
+                      </div>
+                      <span className="oak-ui-subtitle oak-ui-mono" style={{ fontSize: 11 }}>
+                        {formatTaskTime(task.deliveredAt || task.scheduledAt || task.createdAt)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          );
+        })()}
 
         {!snapshot && loading ? (
           <div className="oak-ui-card">正在读取本机 Obsidian 知识库状态与定时复盘配置...</div>
@@ -2136,15 +2411,29 @@ export function ObsidianPanel({
                       让 DSH 落地已回复决策 ({unhandledResolvedCount})
                     </button>
                   ) : null}
-                  <button
-                    type="button"
-                    className="oak-ui-btn oak-ui-btn-sm"
-                    onClick={() => setShowAllQuestions((v) => !v)}
-                  >
-                    {showAllQuestions
-                      ? `只看待处理 (${openQuestionsCount + unhandledResolvedCount})`
-                      : `查看全部 (${snapshot.collaboration.questions.length})`}
-                  </button>
+                  <div className="oak-ui-row" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className={`oak-ui-btn oak-ui-btn-sm ${questionFilter === "actionable" ? "oak-ui-btn-primary" : ""}`}
+                      onClick={() => setQuestionFilter("actionable")}
+                    >
+                      待处理 ({openQuestionsCount + unhandledResolvedCount})
+                    </button>
+                    <button
+                      type="button"
+                      className={`oak-ui-btn oak-ui-btn-sm ${questionFilter === "handled" ? "oak-ui-btn-primary" : ""}`}
+                      onClick={() => setQuestionFilter("handled")}
+                    >
+                      已落地 ({snapshot.collaboration.questions.filter((q) => q.status === "resolved" && q.followupHandled && q.reply.trim().length > 0).length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`oak-ui-btn oak-ui-btn-sm ${questionFilter === "all" ? "oak-ui-btn-primary" : ""}`}
+                      onClick={() => setQuestionFilter("all")}
+                    >
+                      全部 ({snapshot.collaboration.questions.length})
+                    </button>
+                  </div>
                   <button
                     type="button"
                     className="oak-ui-btn oak-ui-btn-sm"
@@ -2212,17 +2501,24 @@ export function ObsidianPanel({
               ) : null}
 
               {(() => {
-                const visibleQuestions = showAllQuestions
-                  ? snapshot.collaboration.questions
-                  : snapshot.collaboration.questions.filter(
-                      (q) => q.status === "open" || (q.status === "resolved" && !q.followupHandled)
-                    );
+                const visibleQuestions =
+                  questionFilter === "all"
+                    ? snapshot.collaboration.questions
+                    : questionFilter === "handled"
+                      ? snapshot.collaboration.questions.filter(
+                          (q) => q.status === "resolved" && q.followupHandled && q.reply.trim().length > 0
+                        )
+                      : snapshot.collaboration.questions.filter(
+                          (q) => q.status === "open" || (q.status === "resolved" && !q.followupHandled)
+                        );
                 if (visibleQuestions.length === 0) {
                   return (
                     <div className="oak-ui-card-desc">
                       {snapshot.collaboration.questions.length === 0
                         ? "当前没有待你拍板的问题。凌晨复盘或日常任务遇到需要你定夺的分叉时会自动汇总到这里。"
-                        : "当前待回答及待落地决策已全部清零！可点击右上角「查看全部」回顾历史决策。"}
+                        : questionFilter === "handled"
+                          ? "暂无已落地的决策记录。"
+                          : "当前待回答及待落地决策已全部清零！可切换到「已落地」或「全部」回顾历史记录。"}
                     </div>
                   );
                 }
@@ -2230,6 +2526,10 @@ export function ObsidianPanel({
                   <div className="oak-ui-note-list">
                     {visibleQuestions.map((q) => {
                       const draftVal = replyDrafts[q.id] !== undefined ? replyDrafts[q.id]! : q.reply;
+                      const isClosedWithoutReply =
+                        q.status === "resolved" && q.followupHandled && !q.reply.trim();
+                      const isHandledWithReply =
+                        q.status === "resolved" && q.followupHandled && q.reply.trim().length > 0;
                       return (
                         <div key={q.id} className="oak-ui-q-card">
                           <div className="oak-ui-card-head">
@@ -2242,13 +2542,21 @@ export function ObsidianPanel({
                                 {q.source === "ai" ? "AI 待确认" : "自建问题"}
                               </span>
                               <span
-                                className={`oak-ui-badge ${q.status === "resolved" ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
+                                className={`oak-ui-badge ${
+                                  isHandledWithReply
+                                    ? "oak-ui-badge-ok"
+                                    : isClosedWithoutReply
+                                      ? ""
+                                      : "oak-ui-badge-warn"
+                                }`}
                               >
-                                {q.status === "resolved"
-                                  ? q.followupHandled
-                                    ? "已解决"
-                                    : "已回复·待落地"
-                                  : "待回答"}
+                                {isHandledWithReply
+                                  ? "已落地"
+                                  : isClosedWithoutReply
+                                    ? "仅关闭（无回复）"
+                                    : q.status === "resolved"
+                                      ? "已回复·待落地"
+                                      : "待回答"}
                               </span>
                               <button
                                 type="button"
@@ -2331,6 +2639,17 @@ export function ObsidianPanel({
                             >
                               {q.status === "resolved" ? "重新打开" : "仅关闭（无需处理）"}
                             </button>
+                            {isHandledWithReply ? (
+                              <button
+                                type="button"
+                                className="oak-ui-btn oak-ui-btn-sm"
+                                disabled={busy}
+                                onClick={() => void handleRequeueQuestionFollowup(q)}
+                                title="抽查发现 AI 落地不到位时，退回「已回复·待落地」重新执行"
+                              >
+                                退回待落地
+                              </button>
+                            ) : null}
                           </div>
                         </div>
                       );

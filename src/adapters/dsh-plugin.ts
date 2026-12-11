@@ -69,6 +69,7 @@ import {
   createOakFetchHandler,
   createOakHttpHandler,
   markNightlyCompleted,
+  reportPromptInjectionStatus,
   rotateWeeklyNightlySessionIfNeeded,
   OAK_API_PATH,
 } from "./dsh-api.js";
@@ -1148,8 +1149,27 @@ export function apply(ctx: any): void {
 
         cachedKey = key;
         cachedText = renderPromptConventionsBlock(conventions, unhandledQuestions);
+        reportPromptInjectionStatus({
+          ok: true,
+          conventionsCount: conventions.filter((c) => c.status === "active").length,
+          unhandledQuestionsCount: unhandledQuestions.length,
+          updatedAt: new Date().toISOString(),
+        });
         return cachedText;
-      } catch {
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        reportPromptInjectionStatus({
+          ok: false,
+          error: message,
+          conventionsCount: 0,
+          unhandledQuestionsCount: 0,
+          updatedAt: new Date().toISOString(),
+        });
+        try {
+          ctx.logger?.warn?.(`[obsidian-agent-kit] 系统提示词注入失败：${message}`);
+        } catch {
+          // ignore logger failures
+        }
         return "";
       }
     };

@@ -1,4 +1,5 @@
 import type {
+  OakDispatchedTaskItem,
   OakNightlyReviewState,
   OakNightlyScheduleState,
   OakNightlySessionPolicy,
@@ -62,6 +63,10 @@ async function callOakAction<T>(action: string, payload: Record<string, unknown>
 export const oakClientApi = {
   getStatus(date?: string): Promise<OakPanelSnapshot> {
     return callOakAction<OakPanelSnapshot>("status", date ? { date } : {});
+  },
+
+  getDispatchedTasks(): Promise<{ ok: boolean; tasks: OakDispatchedTaskItem[] }> {
+    return callOakAction<{ ok: boolean; tasks: OakDispatchedTaskItem[] }>("dispatchTasksStatus", {});
   },
 
   openInObsidian(params: OpenInObsidianParams): Promise<{ ok: boolean; uri: string; createdDaily?: boolean }> {
