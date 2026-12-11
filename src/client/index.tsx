@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ObsidianGemIcon, ObsidianPanel } from "./ObsidianPanel.js";
 import { mountOakPanelStyles } from "./styles.js";
 
@@ -6,6 +6,33 @@ const MAIN_PANEL_ID = "obsidian-workos";
 const RIGHT_TAB_ID = "obsidian-agent-kit";
 const RIGHT_TAB_KIND = "obsidian-workos";
 const BUNDLE_NAME = "obsidian-agent-kit";
+
+let latestSessionId: string | undefined;
+const sessionListeners = new Set<(sessionId: string | undefined) => void>();
+
+function publishSessionId(next: string | undefined): void {
+  if (next && next.trim()) {
+    const trimmed = next.trim();
+    if (latestSessionId === trimmed) return;
+    latestSessionId = trimmed;
+    for (const fn of sessionListeners) fn(latestSessionId);
+  }
+}
+
+function useCurrentDshSessionId(): string | undefined {
+  const [sessionId, setSessionId] = useState<string | undefined>(() => latestSessionId);
+  useEffect(() => {
+    const listener = (next: string | undefined) => setSessionId(next);
+    sessionListeners.add(listener);
+    if (latestSessionId !== sessionId) {
+      setSessionId(latestSessionId);
+    }
+    return () => {
+      sessionListeners.delete(listener);
+    };
+  }, []);
+  return sessionId;
+}
 
 interface ClientContextLike {
   effect(callback: () => void | (() => void), label?: string): void;
@@ -21,11 +48,13 @@ function SidebarEntryIcon({ size = 18 }: { size?: number }): ReactNode {
 }
 
 function MainPageSurface(): ReactNode {
-  return <ObsidianPanel mode="page" defaultTab="today" />;
+  const currentSessionId = useCurrentDshSessionId();
+  return <ObsidianPanel mode="page" defaultTab="today" currentSessionId={currentSessionId} />;
 }
 
 function RightSidebarSurface(): ReactNode {
-  return <ObsidianPanel mode="sidebar" defaultTab="today" />;
+  const currentSessionId = useCurrentDshSessionId();
+  return <ObsidianPanel mode="sidebar" defaultTab="today" currentSessionId={currentSessionId} />;
 }
 
 function RightSidebarTabTitle(): ReactNode {
@@ -33,10 +62,11 @@ function RightSidebarTabTitle(): ReactNode {
 }
 
 function PluginDetailConfigSurface(props: { view?: "summary" | "page" }): ReactNode {
+  const currentSessionId = useCurrentDshSessionId();
   if (props?.view === "summary") {
     return <span>可视化管理 Obsidian 知识库路径、今日待办接力、凌晨自动复盘与安全护栏配置</span>;
   }
-  return <ObsidianPanel mode="embedded" defaultTab="config" />;
+  return <ObsidianPanel mode="embedded" defaultTab="config" currentSessionId={currentSessionId} />;
 }
 
 export const inject = ["slots"];
@@ -92,6 +122,24 @@ export function apply(ctx: ClientContextLike): void {
 
   // 3. 会话右侧边栏 (Right Sidebar) 随手停靠标签页（边聊代码边看/勾选今日待办）
   if (typeof ctx.inject === "function") {
+    ctx.inject(["uiSession"], (sessionCtx: any) => {
+      const current = sessionCtx?.uiSession?.adapter?.current;
+      if (!current || typeof current.getSnapshot !== "function") return;
+      const sync = () => {
+        const key = current.getSnapshot()?.key;
+        if (typeof key === "string" && key.trim()) {
+          publishSessionId(key);
+        }
+      };
+      sync();
+      if (typeof current.subscribe === "function") {
+        sessionCtx.effect(
+          () => current.subscribe(sync),
+          "obsidian-agent-kit: observe current session"
+        );
+      }
+    });
+
     ctx.inject(["sidebarRightTabs"], (rightCtx: any) => {
       if (!rightCtx?.sidebarRightTabs?.register) return;
 

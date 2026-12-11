@@ -25,11 +25,13 @@ import {
   listWritingConventions,
   loadConfig,
   NIGHTLY_SCHEDULE_MARKER,
+  NIGHTLY_WEEKLY_REPORT_MARKER,
   parseWritingSpecMarkdown,
   readOakUsageDailyMap,
   readOakUsageSummary,
   recordOakToolUsage,
   resolveBackend,
+  rotateWeeklyNightlySessionIfNeeded,
   saveStructuredCard,
   saveValidatedRawCard,
   scaffoldVaultDirectories,
@@ -37,6 +39,7 @@ import {
   updateWritingConvention,
   VaultSecurityGuard,
   writeConfigFile,
+  writeNightlyPluginState,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -2342,3 +2345,201 @@ describe("DSH open in Obsidian", () => {
     await expect(result).resolves.toEqual({ status: 500, body: { error: "Cannot spawn rundll32.exe" } });
   });
 });
+
+describe("DSH schedule workspace and session targeting", () => {
+  it("supports targeting a workspace cwd or existing session and propagates workspace to one-shot dispatch", async () => {
+    const root = makeTempDir("oak-sched-target-");
+    const vaultDir = path.join(root, "vault");
+    const wsAlpha = path.join(root, "ws-alpha");
+    const wsBeta = path.join(root, "ws-beta");
+    fs.mkdirSync(vaultDir, { recursive: true });
+    fs.mkdirSync(wsAlpha, { recursive: true });
+    fs.mkdirSync(wsBeta, { recursive: true });
+
+    const configPath = path.join(root, "config.yaml");
+    writeConfigFile(configPath, {
+      vault: { path: vaultDir },
+      backend: { mode: "filesystem", obsidianCli: { bin: path.join(root, "unused-obsidian") } },
+    });
+
+    const entries: Array<Record<string, any>> = [];
+    const scheduleSvc = {
+      async catalog() {
+        return entries;
+      },
+      async create(req: Record<string, any>) {
+        const entry = {
+          id: `sched-${entries.length + 1}`,
+          title: req.title,
+          prompt: req.prompt,
+          kind: req.timing.kind,
+          time: req.timing.daily?.time ?? "03:30:00",
+          timeZone: req.timing.daily?.time_zone ?? "Asia/Shanghai",
+          target: req.target,
+          status: "active",
+        };
+        entries.push(entry);
+        return entry;
+      },
+      async edit(req: Record<string, any>) {
+        const idx = entries.findIndex((e) => e.id === req.id);
+        if (idx < 0) return { deleted: false };
+        if (req.action === "delete") {
+          entries.splice(idx, 1);
+          return { deleted: true };
+        }
+        if (req.action === "update" && req.patch) {
+          const cur = entries[idx]!;
+          if (req.patch.title !== undefined) cur.title = req.patch.title;
+          if (req.patch.prompt !== undefined) cur.prompt = req.patch.prompt;
+          if (req.patch.timing?.daily) {
+            cur.time = req.patch.timing.daily.time;
+            cur.timeZone = req.patch.timing.daily.time_zone;
+          }
+          if (req.patch.target !== undefined) cur.target = req.patch.target;
+          if (req.patch.active !== undefined) cur.status = req.patch.active ? "active" : "paused";
+          return cur;
+        }
+        return entries[idx];
+      },
+      async run(req: Record<string, any>) {
+        return { id: req.id, ok: true };
+      },
+    };
+
+    const registeredWorkspaces: Array<{ id: string; title: string; path: string; sessionIds: string[] }> = [
+      { id: "ws-1", title: "Alpha 项目", path: wsAlpha, sessionIds: ["sess-alpha-1"] },
+      { id: "ws-2", title: "Beta 项目", path: wsBeta, sessionIds: ["sess-beta-1"] },
+    ];
+    const workspaceRegistry = {
+      list() {
+        return registeredWorkspaces;
+      },
+      async resolveByPath(p: string) {
+        return registeredWorkspaces.find((w) => path.resolve(w.path) === path.resolve(p));
+      },
+      async create(p: string, title?: string) {
+        const existing = registeredWorkspaces.find((w) => path.resolve(w.path) === path.resolve(p));
+        if (existing) return existing;
+        const created = {
+          id: `ws-${registeredWorkspaces.length + 1}`,
+          title: title ?? path.basename(p),
+          path: path.resolve(p),
+          sessionIds: [],
+        };
+        registeredWorkspaces.push(created);
+        return created;
+      },
+    };
+
+    const ctx = { schedule: scheduleSvc, workspaceRegistry };
+
+    // 1. Status exposes workspaces
+    const statusRes = await dispatchOakPanelAction(ctx, "status", { configPath });
+    expect(statusRes.status).toBe(200);
+    const snap = statusRes.body as any;
+    expect(snap.workspaces).toHaveLength(2);
+    expect(snap.workspaces[0].title).toBe("Alpha 项目");
+
+    // 1b. Zero-config scheduleConfigure auto-creates dedicated "Obsidian 知识库" workspace for the Vault
+    const autoRes = await dispatchOakPanelAction(ctx, "scheduleConfigure", {
+      configPath,
+      active: true,
+      time: "03:30",
+      timeZone: "Asia/Shanghai",
+    });
+    expect(autoRes.status).toBe(200);
+    expect(entries[0]!.target).toEqual({ kind: "new", create: { cwd: path.resolve(vaultDir) } });
+    expect((autoRes.body as any).nightlySchedule.targetWorkspaceTitle).toBe("Obsidian 知识库");
+
+    // 2. Configure nightly schedule targeting Alpha workspace via targetCwd
+    const cfgWsRes = await dispatchOakPanelAction(ctx, "scheduleConfigure", {
+      configPath,
+      active: true,
+      time: "03:30",
+      timeZone: "Asia/Shanghai",
+      targetKind: "new",
+      targetCwd: wsAlpha,
+    });
+    expect(cfgWsRes.status).toBe(200);
+    expect(entries[0]!.target).toEqual({ kind: "new", create: { cwd: wsAlpha } });
+    expect((cfgWsRes.body as any).nightlySchedule.targetWorkspaceId).toBe("ws-1");
+    expect((cfgWsRes.body as any).nightlySchedule.targetWorkspaceTitle).toBe("Alpha 项目");
+
+    // 3. Toggling active without target fields preserves existing workspace target
+    const pauseRes = await dispatchOakPanelAction(ctx, "scheduleConfigure", {
+      configPath,
+      active: false,
+      time: "03:30",
+      timeZone: "Asia/Shanghai",
+    });
+    expect(pauseRes.status).toBe(200);
+    expect(entries[0]!.target).toEqual({ kind: "new", create: { cwd: wsAlpha } });
+
+    // 4. One-shot dispatch reuses configured nightly workspace (Alpha) automatically
+    const dispatchReuse = await dispatchOakPanelAction(ctx, "dispatchCollaboration", {
+      configPath,
+      mode: "all",
+      currentSessionId: "sess-beta-1",
+    });
+    expect(dispatchReuse.status).toBe(200);
+    expect(entries[entries.length - 1]!.target).toEqual({ kind: "new_once", create: { cwd: wsAlpha } });
+
+    // 5. Configure nightly schedule with reuse policy + Sunday weekly report
+    const cfgReuseRes = await dispatchOakPanelAction(ctx, "scheduleConfigure", {
+      configPath,
+      active: true,
+      time: "03:30",
+      timeZone: "Asia/Shanghai",
+      sessionPolicy: "reuse",
+      weeklyReportEnabled: true,
+    });
+    expect(cfgReuseRes.status).toBe(200);
+    expect(entries[0]!.target).toEqual({ kind: "new_once", create: { cwd: wsAlpha } });
+    expect(entries[0]!.prompt).toContain(NIGHTLY_WEEKLY_REPORT_MARKER);
+    expect((cfgReuseRes.body as any).nightlySchedule.sessionPolicy).toBe("reuse");
+    expect((cfgReuseRes.body as any).nightlySchedule.weeklyReportEnabled).toBe(true);
+
+    // 6. Configure weekly session policy and verify ISO-week boundary rotation
+    const cfgWeeklyRes = await dispatchOakPanelAction(ctx, "scheduleConfigure", {
+      configPath,
+      active: true,
+      time: "03:30",
+      timeZone: "Asia/Shanghai",
+      sessionPolicy: "weekly",
+      weeklyReportEnabled: true,
+    });
+    expect(cfgWeeklyRes.status).toBe(200);
+    expect(entries[0]!.target).toEqual({ kind: "new_once", create: { cwd: wsAlpha } });
+    expect((cfgWeeklyRes.body as any).nightlySchedule.sessionPolicy).toBe("weekly");
+
+    // Simulate DSH having converted new_once -> session during week 2026-W50, then advancing scheduledAt to Monday of 2026-W51
+    entries[0]!.target = { kind: "session", sessionId: "sess-week-50" };
+    entries[0]!.scheduledAt = "2026-12-13T19:30:00.000Z"; // 2026-12-14 03:30 Asia/Shanghai (Monday of 2026-W51)
+    writeNightlyPluginState(configPath, { weeklySessionIsoWeek: "2026-W50" });
+
+    const rotated = await rotateWeeklyNightlySessionIfNeeded(ctx, configPath, new Date("2026-12-13T20:00:00.000Z"));
+    expect(rotated).toEqual({ rotated: true, isoWeek: "2026-W51" });
+    expect(entries[0]!.target).toEqual({ kind: "new_once", create: { cwd: path.resolve(vaultDir) } });
+
+    // Running rotation again in the same ISO week is a no-op
+    const rotatedAgain = await rotateWeeklyNightlySessionIfNeeded(ctx, configPath, new Date("2026-12-14T20:00:00.000Z"));
+    expect(rotatedAgain).toEqual({ rotated: false, isoWeek: "2026-W51" });
+
+    // 7. Configure nightly schedule targeting an existing session directly
+    const cfgSessionRes = await dispatchOakPanelAction(ctx, "scheduleConfigure", {
+      configPath,
+      active: true,
+      time: "04:00",
+      timeZone: "Asia/Shanghai",
+      targetKind: "session",
+      targetSessionId: "sess-beta-1",
+    });
+    expect(cfgSessionRes.status).toBe(200);
+    expect(entries[0]!.target).toEqual({ kind: "session", sessionId: "sess-beta-1" });
+    expect((cfgSessionRes.body as any).nightlySchedule.targetKind).toBe("session");
+    expect((cfgSessionRes.body as any).nightlySchedule.targetSessionId).toBe("sess-beta-1");
+    expect((cfgSessionRes.body as any).nightlySchedule.targetWorkspaceTitle).toBe("Beta 项目");
+  });
+});
+

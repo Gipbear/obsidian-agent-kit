@@ -77,7 +77,47 @@ export const OAK_API_PATH = "/api/obsidian-agent-kit";
 
 export const NIGHTLY_SCHEDULE_MARKER = "[OAK-NIGHTLY-REVIEW]";
 export const NIGHTLY_SCHEDULE_TITLE = "每日工作会话复盘与今日待办生成";
+export const NIGHTLY_WEEKLY_REPORT_MARKER = "[OAK-SUNDAY-WEEKLY-REPORT]";
 export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：改动文件前先调用 oak_conventions（action: "list", checkpointBeforeNightly: true）快照 Vault 手改并读取编写规范；处理已回复决策与待改批注，汇总昨日会话并收尾昨日日记。最后调用 oak_daily_append，仅写入今日待办，不动其他内容，并标记复盘完成、单独提交本轮 Vault 改动。严守终态直述原则。`;
+
+export function buildNightlySchedulePrompt(weeklyReportEnabled: boolean): string {
+  if (!weeklyReportEnabled) return NIGHTLY_SCHEDULE_PROMPT;
+  return `${NIGHTLY_SCHEDULE_PROMPT}\n\n${NIGHTLY_WEEKLY_REPORT_MARKER} 周日周报任务（已启用）：请判断本次复盘对应的本地日期是否为周日（Sunday）。若是周日，请在完成今日日记后，汇总本周一至周日（7天）的每日日记与新沉淀卡片，在日记目录（50_Daily/）下创建或更新本周周报（文件名 \`YYYY-Www-周报.md\`，如 \`2026-W50-周报.md\`），包含：本周核心产出与里程碑、关键技术/业务决策、未闭环事项（承接到下周）及本周沉淀卡片双链索引，并在周日日记中附上 \`[[YYYY-Www-周报]]\` 链接；若非周日则跳过周报步骤。`;
+}
+
+export function getIsoWeekKey(date: Date = new Date(), timeZone?: string): string {
+  let y = date.getFullYear();
+  let m = date.getMonth() + 1;
+  let d = date.getDate();
+  if (timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(date);
+      const py = Number(parts.find((p) => p.type === "year")?.value);
+      const pm = Number(parts.find((p) => p.type === "month")?.value);
+      const pd = Number(parts.find((p) => p.type === "day")?.value);
+      if (Number.isInteger(py) && Number.isInteger(pm) && Number.isInteger(pd)) {
+        y = py;
+        m = pm;
+        d = pd;
+      }
+    } catch {
+      // fall back to local date
+    }
+  }
+  // ISO 8601 week calculation (Monday = 1 .. Sunday = 7)
+  const utc = new Date(Date.UTC(y, m - 1, d));
+  const dayNum = utc.getUTCDay() || 7;
+  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
+  const isoYear = utc.getUTCFullYear();
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1));
+  const weekNo = Math.ceil(((utc.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7);
+  return `${isoYear}-W${String(weekNo).padStart(2, "0")}`;
+}
 
 export const OAK_DISPATCH_MARKER = "[OAK-DISPATCH]";
 
@@ -133,6 +173,15 @@ export interface OakVaultStats {
   recentNotes: OakRecentNoteSummary[];
 }
 
+export interface OakWorkspaceItem {
+  id: string;
+  title: string;
+  path: string;
+  sessionIds: string[];
+}
+
+export type OakNightlySessionPolicy = "new" | "reuse" | "weekly";
+
 export interface OakNightlyScheduleState {
   available: boolean;
   configured: boolean;
@@ -144,6 +193,14 @@ export interface OakNightlyScheduleState {
   scheduledAt?: string;
   lastDeliveredAt?: string;
   lastTargetSessionId?: string;
+  sessionPolicy: OakNightlySessionPolicy;
+  weeklyReportEnabled: boolean;
+  weeklySessionIsoWeek?: string;
+  targetKind?: "new" | "new_once" | "session";
+  targetCwd?: string;
+  targetSessionId?: string;
+  targetWorkspaceId?: string;
+  targetWorkspaceTitle?: string;
   executionActive?: boolean;
   lastError?: string;
 }
@@ -166,6 +223,9 @@ export interface OakNightlyReviewState {
 export interface OakNightlyPluginState {
   lastCompletedAt?: string;
   lastError?: string;
+  sessionPolicy?: OakNightlySessionPolicy;
+  weeklyReportEnabled?: boolean;
+  weeklySessionIsoWeek?: string;
 }
 
 const NIGHTLY_STATE_FILE_NAME = "nightly-state.json";
@@ -182,13 +242,33 @@ export function readNightlyPluginState(configPath: string): OakNightlyPluginStat
     const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     const rec = raw as Record<string, unknown>;
+    const sessionPolicy =
+      rec.sessionPolicy === "new" || rec.sessionPolicy === "reuse" || rec.sessionPolicy === "weekly"
+        ? (rec.sessionPolicy as OakNightlySessionPolicy)
+        : undefined;
     return {
       ...(typeof rec.lastCompletedAt === "string" ? { lastCompletedAt: rec.lastCompletedAt } : {}),
       ...(typeof rec.lastError === "string" && rec.lastError ? { lastError: rec.lastError } : {}),
+      ...(sessionPolicy ? { sessionPolicy } : {}),
+      ...(typeof rec.weeklyReportEnabled === "boolean"
+        ? { weeklyReportEnabled: rec.weeklyReportEnabled }
+        : {}),
+      ...(typeof rec.weeklySessionIsoWeek === "string" && rec.weeklySessionIsoWeek.trim()
+        ? { weeklySessionIsoWeek: rec.weeklySessionIsoWeek.trim() }
+        : {}),
     };
   } catch {
     return {};
   }
+}
+
+export function writeNightlyPluginState(configPath: string, patch: Partial<OakNightlyPluginState>): OakNightlyPluginState {
+  const filePath = getNightlyStatePath(configPath);
+  const prev = readNightlyPluginState(configPath);
+  const next: OakNightlyPluginState = { ...prev, ...patch };
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  return next;
 }
 
 /** 记录每晚复盘完成时间（同时清除 lastError），返回写入的时间戳 */
@@ -244,6 +324,7 @@ export interface OakPanelSnapshot {
     defensiveHistoryPhrases: readonly string[];
   };
   discoveredVaults: OakDiscoveredVaultItem[];
+  workspaces: OakWorkspaceItem[];
   activeBackend?: BackendKind;
   backends: BackendStatus[];
   vaultStats: OakVaultStats;
@@ -359,6 +440,242 @@ function extractEntryTimeAndZone(entry: Record<string, any>): { time: string; ti
   return { time: "03:30", timeZone: defaultSystemTimeZone() };
 }
 
+function listHostWorkspaces(ctx: any): OakWorkspaceItem[] {
+  const reg = ctx?.get?.("workspaceRegistry") ?? ctx?.workspaceRegistry;
+  if (!reg || typeof reg.list !== "function") {
+    return [];
+  }
+  try {
+    const raw = reg.list();
+    if (!Array.isArray(raw)) return [];
+    const items: OakWorkspaceItem[] = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== "object") continue;
+      const id = typeof entry.id === "string" ? entry.id.trim() : "";
+      const wsPath = typeof entry.path === "string" ? entry.path.trim() : "";
+      if (!id || !wsPath) continue;
+      const title =
+        typeof entry.title === "string" && entry.title.trim()
+          ? entry.title.trim()
+          : path.basename(wsPath) || wsPath;
+      const sessionIds = Array.isArray(entry.sessionIds)
+        ? entry.sessionIds.filter((s: unknown): s is string => typeof s === "string" && s.trim().length > 0)
+        : [];
+      items.push({ id, title, path: wsPath, sessionIds });
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+function resolveWorkspaceByCwd(workspaces: OakWorkspaceItem[], cwd?: string): OakWorkspaceItem | undefined {
+  if (!cwd || !cwd.trim()) return undefined;
+  const key = normalizeComparablePath(cwd.trim());
+  return workspaces.find((w) => normalizeComparablePath(w.path) === key);
+}
+
+function resolveWorkspaceForSession(
+  workspaces: OakWorkspaceItem[],
+  sessionId?: string
+): OakWorkspaceItem | undefined {
+  if (!sessionId || !sessionId.trim()) return undefined;
+  const trimmed = sessionId.trim();
+  return workspaces.find((w) => w.sessionIds.includes(trimmed));
+}
+
+async function ensureVaultWorkspace(
+  ctx: any,
+  resolvedVaultPath?: string
+): Promise<OakWorkspaceItem | undefined> {
+  if (!resolvedVaultPath || !resolvedVaultPath.trim()) return undefined;
+  try {
+    if (!fs.existsSync(resolvedVaultPath) || !fs.statSync(resolvedVaultPath).isDirectory()) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+
+  const reg = ctx?.get?.("workspaceRegistry") ?? ctx?.workspaceRegistry;
+  if (!reg) return undefined;
+
+  const toItem = (entry: any): OakWorkspaceItem | undefined => {
+    if (!entry || typeof entry !== "object") return undefined;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    const wsPath = typeof entry.path === "string" ? entry.path.trim() : "";
+    if (!id || !wsPath) return undefined;
+    const title =
+      typeof entry.title === "string" && entry.title.trim()
+        ? entry.title.trim()
+        : path.basename(wsPath) || wsPath;
+    const sessionIds = Array.isArray(entry.sessionIds)
+      ? entry.sessionIds.filter((s: unknown): s is string => typeof s === "string" && s.trim().length > 0)
+      : [];
+    return { id, title, path: wsPath, sessionIds };
+  };
+
+  try {
+    if (typeof reg.resolveByPath === "function") {
+      const existing = toItem(await reg.resolveByPath(resolvedVaultPath));
+      if (existing) return existing;
+    }
+    const existingFromList = resolveWorkspaceByCwd(listHostWorkspaces(ctx), resolvedVaultPath);
+    if (existingFromList) return existingFromList;
+    if (typeof reg.create === "function") {
+      return toItem(await reg.create(resolvedVaultPath, "Obsidian 知识库"));
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+async function resolveNightlyCwd(
+  ctx: any,
+  payload: Record<string, unknown>,
+  workspaces: OakWorkspaceItem[],
+  resolvedVaultPath?: string,
+  existingTarget?: Record<string, any>
+): Promise<string | undefined> {
+  if (payload.targetKind === "ungrouped") return undefined;
+  const explicitCwd = typeof payload.targetCwd === "string" ? payload.targetCwd.trim() : undefined;
+  if (explicitCwd) return explicitCwd;
+  if (payload.targetKind === "new" && explicitCwd === "") return undefined;
+
+  const existingCwd =
+    typeof existingTarget?.create?.cwd === "string" && existingTarget.create.cwd.trim()
+      ? existingTarget.create.cwd.trim()
+      : undefined;
+  if (existingCwd) return existingCwd;
+
+  const vaultWs = await ensureVaultWorkspace(ctx, resolvedVaultPath);
+  if (vaultWs) return vaultWs.path;
+
+  if (typeof payload.currentSessionId === "string" && payload.currentSessionId.trim()) {
+    const ws = resolveWorkspaceForSession(workspaces, payload.currentSessionId);
+    if (ws) return ws.path;
+  }
+  return undefined;
+}
+
+async function buildScheduleTargetFromPayload(
+  ctx: any,
+  payload: Record<string, unknown>,
+  workspaces: OakWorkspaceItem[],
+  resolvedVaultPath?: string,
+  existingTarget?: Record<string, any>,
+  sessionPolicy: OakNightlySessionPolicy = "new",
+  forceNewOnce = false
+): Promise<Record<string, unknown>> {
+  if (payload.targetKind === "session") {
+    const sid = typeof payload.targetSessionId === "string" ? payload.targetSessionId.trim() : "";
+    if (!sid) {
+      throw new Error("指定投递到已有会话时，targetSessionId 不能为空");
+    }
+    return { kind: "session", sessionId: sid };
+  }
+
+  const cwd = await resolveNightlyCwd(ctx, payload, workspaces, resolvedVaultPath, existingTarget);
+
+  if (sessionPolicy === "reuse" || sessionPolicy === "weekly") {
+    // Keep reusing the existing session unless forceNewOnce (weekly rotation) or explicit cwd changed
+    const existingCwd =
+      typeof existingTarget?.create?.cwd === "string" ? existingTarget.create.cwd.trim() : undefined;
+    const cwdChanged = Boolean(
+      typeof payload.targetCwd === "string" &&
+      payload.targetCwd.trim() &&
+      existingCwd &&
+      normalizeComparablePath(payload.targetCwd.trim()) !== normalizeComparablePath(existingCwd)
+    );
+    if (
+      !forceNewOnce &&
+      !cwdChanged &&
+      existingTarget &&
+      (existingTarget.kind === "session" || existingTarget.kind === "new_once") &&
+      typeof existingTarget.sessionId === "string" &&
+      existingTarget.sessionId.trim()
+    ) {
+      if (existingTarget.kind === "session") {
+        return { kind: "session", sessionId: existingTarget.sessionId.trim() };
+      }
+      return cwd ? { kind: "new_once", create: { cwd } } : { kind: "new_once" };
+    }
+    return cwd ? { kind: "new_once", create: { cwd } } : { kind: "new_once" };
+  }
+
+  return cwd ? { kind: "new", create: { cwd } } : { kind: "new" };
+}
+
+/**
+ * When sessionPolicy === "weekly", rotate the schedule's target back to `new_once`
+ * once the next occurrence (or current date) enters a new ISO week (Mon–Sun).
+ */
+export async function rotateWeeklyNightlySessionIfNeeded(
+  ctx: any,
+  configPath: string,
+  now: Date = new Date()
+): Promise<{ rotated: boolean; isoWeek?: string }> {
+  const pluginState = readNightlyPluginState(configPath);
+  if (pluginState.sessionPolicy !== "weekly") {
+    return { rotated: false };
+  }
+  const scheduleSvc = ctx?.get?.("schedule") ?? ctx?.schedule;
+  if (!scheduleSvc || typeof scheduleSvc.catalog !== "function" || typeof scheduleSvc.edit !== "function") {
+    return { rotated: false };
+  }
+
+  try {
+    const entries: Array<Record<string, any>> = await scheduleSvc.catalog();
+    const matched = entries.find(isOakNightlyEntry);
+    if (!matched || !matched.id) {
+      return { rotated: false };
+    }
+    const { timeZone } = extractEntryTimeAndZone(matched);
+    const referenceDate =
+      typeof matched.scheduledAt === "string" && !Number.isNaN(Date.parse(matched.scheduledAt))
+        ? new Date(matched.scheduledAt)
+        : now;
+    const targetIsoWeek = getIsoWeekKey(referenceDate, timeZone);
+
+    if (pluginState.weeklySessionIsoWeek === targetIsoWeek) {
+      return { rotated: false, isoWeek: targetIsoWeek };
+    }
+
+    // If weeklySessionIsoWeek was never recorded yet, record it without wiping an active week's session
+    if (!pluginState.weeklySessionIsoWeek) {
+      writeNightlyPluginState(configPath, { weeklySessionIsoWeek: targetIsoWeek });
+      return { rotated: false, isoWeek: targetIsoWeek };
+    }
+
+    // New ISO week detected -> rotate to a fresh `new_once` session in the same workspace
+    let cwd: string | undefined =
+      typeof matched.target?.create?.cwd === "string" && matched.target.create.cwd.trim()
+        ? matched.target.create.cwd.trim()
+        : undefined;
+    if (!cwd) {
+      try {
+        const loaded = loadOrBootstrapConfig(configPath);
+        cwd = (await ensureVaultWorkspace(ctx, loaded.resolvedVaultPath))?.path;
+      } catch {
+        // ignore
+      }
+    }
+
+    await scheduleSvc.edit({
+      id: matched.id,
+      action: "update",
+      patch: {
+        target: cwd ? { kind: "new_once", create: { cwd } } : { kind: "new_once" },
+      },
+    });
+    writeNightlyPluginState(configPath, { weeklySessionIsoWeek: targetIsoWeek });
+    return { rotated: true, isoWeek: targetIsoWeek };
+  } catch {
+    return { rotated: false };
+  }
+}
+
 function isOakNightlyEntry(entry: Record<string, any>): boolean {
   const prompt = typeof entry.prompt === "string" ? entry.prompt : "";
   const title = typeof entry.title === "string" ? entry.title : "";
@@ -369,8 +686,16 @@ function isOakNightlyEntry(entry: Record<string, any>): boolean {
   );
 }
 
-async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState> {
+async function inspectNightlySchedule(
+  ctx: any,
+  workspaces: OakWorkspaceItem[] = listHostWorkspaces(ctx),
+  configPath?: string
+): Promise<OakNightlyScheduleState> {
   const fallbackTz = defaultSystemTimeZone();
+  const pluginState = configPath ? readNightlyPluginState(configPath) : {};
+  const defaultPolicy: OakNightlySessionPolicy = pluginState.sessionPolicy ?? "new";
+  const defaultWeeklyReport = Boolean(pluginState.weeklyReportEnabled);
+
   const scheduleSvc = ctx?.get?.("schedule") ?? ctx?.schedule;
   if (!scheduleSvc || typeof scheduleSvc.catalog !== "function") {
     return {
@@ -378,6 +703,9 @@ async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState
       configured: false,
       time: "03:30",
       timeZone: fallbackTz,
+      sessionPolicy: defaultPolicy,
+      weeklyReportEnabled: defaultWeeklyReport,
+      ...(pluginState.weeklySessionIsoWeek ? { weeklySessionIsoWeek: pluginState.weeklySessionIsoWeek } : {}),
     };
   }
 
@@ -389,10 +717,41 @@ async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState
       configured: false,
       time: "03:30",
       timeZone: fallbackTz,
+      sessionPolicy: defaultPolicy,
+      weeklyReportEnabled: defaultWeeklyReport,
+      ...(pluginState.weeklySessionIsoWeek ? { weeklySessionIsoWeek: pluginState.weeklySessionIsoWeek } : {}),
     };
   }
 
   const { time, timeZone } = extractEntryTimeAndZone(matched);
+  const rawTarget = matched.target && typeof matched.target === "object" ? matched.target : undefined;
+  const targetKind =
+    rawTarget?.kind === "session" || rawTarget?.kind === "new" || rawTarget?.kind === "new_once"
+      ? (rawTarget.kind as "new" | "new_once" | "session")
+      : undefined;
+  const targetCwd =
+    typeof rawTarget?.create?.cwd === "string" && rawTarget.create.cwd.trim()
+      ? rawTarget.create.cwd.trim()
+      : undefined;
+  const targetSessionId =
+    typeof rawTarget?.sessionId === "string" && rawTarget.sessionId.trim()
+      ? rawTarget.sessionId.trim()
+      : undefined;
+  const matchedWs = targetCwd
+    ? resolveWorkspaceByCwd(workspaces, targetCwd)
+    : targetSessionId
+      ? resolveWorkspaceForSession(workspaces, targetSessionId)
+      : undefined;
+
+  const inferredPolicy: OakNightlySessionPolicy =
+    pluginState.sessionPolicy ??
+    (targetKind === "session" || targetKind === "new_once" ? "reuse" : "new");
+  const promptText = typeof matched.prompt === "string" ? matched.prompt : "";
+  const weeklyReportEnabled =
+    pluginState.weeklyReportEnabled !== undefined
+      ? pluginState.weeklyReportEnabled
+      : promptText.includes(NIGHTLY_WEEKLY_REPORT_MARKER);
+
   return {
     available: true,
     configured: true,
@@ -401,6 +760,9 @@ async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState
     status: matched.status as "active" | "paused" | "ended",
     time,
     timeZone,
+    sessionPolicy: inferredPolicy,
+    weeklyReportEnabled,
+    ...(pluginState.weeklySessionIsoWeek ? { weeklySessionIsoWeek: pluginState.weeklySessionIsoWeek } : {}),
     ...(typeof matched.scheduledAt === "string" ? { scheduledAt: matched.scheduledAt } : {}),
     ...(typeof matched.lastDelivery?.deliveredAt === "string"
       ? { lastDeliveredAt: matched.lastDelivery.deliveredAt }
@@ -408,6 +770,10 @@ async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState
     ...(typeof matched.lastDelivery?.targetSessionId === "string"
       ? { lastTargetSessionId: matched.lastDelivery.targetSessionId }
       : {}),
+    ...(targetKind ? { targetKind } : {}),
+    ...(targetCwd ? { targetCwd } : {}),
+    ...(targetSessionId ? { targetSessionId } : {}),
+    ...(matchedWs ? { targetWorkspaceId: matchedWs.id, targetWorkspaceTitle: matchedWs.title } : {}),
     ...(matched.executionActive ? { executionActive: true } : {}),
     ...(() => {
       const err = matched.lastDelivery?.error ?? matched.lastError;
@@ -420,7 +786,8 @@ async function inspectNightlySchedule(ctx: any): Promise<OakNightlyScheduleState
 async function dispatchOneShotAgentTask(
   ctx: any,
   title: string,
-  prompt: string
+  prompt: string,
+  options?: { currentSessionId?: string; targetCwd?: string; resolvedVaultPath?: string }
 ): Promise<{ scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }> {
   const scheduleSvc = ctx?.get?.("schedule") ?? ctx?.schedule;
   if (!scheduleSvc || typeof scheduleSvc.create !== "function") {
@@ -428,25 +795,40 @@ async function dispatchOneShotAgentTask(
   }
 
   try {
-    if (typeof scheduleSvc.catalog === "function" && typeof scheduleSvc.edit === "function") {
+    let nightlyCwd: string | undefined;
+    if (typeof scheduleSvc.catalog === "function") {
       const entries: Array<Record<string, any>> = await scheduleSvc.catalog();
-      for (const entry of entries) {
-        const p = typeof entry.prompt === "string" ? entry.prompt : "";
-        if (p.includes(OAK_DISPATCH_MARKER) && entry.status === "ended" && entry.id) {
-          try {
-            await scheduleSvc.edit({ id: entry.id, action: "delete" });
-          } catch {
-            // ignore cleanup error
+      const nightlyEntry = entries.find(isOakNightlyEntry);
+      if (typeof nightlyEntry?.target?.create?.cwd === "string" && nightlyEntry.target.create.cwd.trim()) {
+        nightlyCwd = nightlyEntry.target.create.cwd.trim();
+      }
+      if (typeof scheduleSvc.edit === "function") {
+        for (const entry of entries) {
+          const p = typeof entry.prompt === "string" ? entry.prompt : "";
+          if (p.includes(OAK_DISPATCH_MARKER) && entry.status === "ended" && entry.id) {
+            try {
+              await scheduleSvc.edit({ id: entry.id, action: "delete" });
+            } catch {
+              // ignore cleanup error
+            }
           }
         }
       }
     }
 
+    const workspaces = listHostWorkspaces(ctx);
+    const effectiveCwd =
+      (typeof options?.targetCwd === "string" && options.targetCwd.trim()) ||
+      nightlyCwd ||
+      (await ensureVaultWorkspace(ctx, options?.resolvedVaultPath))?.path ||
+      resolveWorkspaceForSession(workspaces, options?.currentSessionId)?.path ||
+      undefined;
+
     const created = await scheduleSvc.create({
       title: title.slice(0, 110),
       prompt,
       timing: { kind: "after", after_seconds: 1 },
-      target: { kind: "new_once" },
+      target: effectiveCwd ? { kind: "new_once", create: { cwd: effectiveCwd } } : { kind: "new_once" },
     });
     return {
       scheduled: true,
@@ -852,7 +1234,9 @@ export async function buildOakPanelSnapshot(
     active: normalizeComparablePath(v.path) === activeKey,
   }));
 
-  const nightlySchedule = await inspectNightlySchedule(ctx);
+  await rotateWeeklyNightlySessionIfNeeded(ctx, configPath);
+  const workspaces = listHostWorkspaces(ctx);
+  const nightlySchedule = await inspectNightlySchedule(ctx, workspaces, configPath);
 
   let activeBackend: BackendKind | undefined;
   let backends: BackendStatus[] = [];
@@ -946,6 +1330,7 @@ export async function buildOakPanelSnapshot(
       defensiveHistoryPhrases: DEFAULT_DEFENSIVE_HISTORY_PHRASES,
     },
     discoveredVaults,
+    workspaces,
     ...(activeBackend ? { activeBackend } : {}),
     backends,
     vaultStats,
@@ -1328,7 +1713,12 @@ export async function dispatchOakPanelAction(
           dispatched = await dispatchOneShotAgentTask(
             ctx,
             `提炼不建档边界规范：${title}`,
-            prompt
+            prompt,
+            {
+              currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
+              targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
+              resolvedVaultPath: loaded.resolvedVaultPath,
+            }
           );
         }
 
@@ -1490,7 +1880,12 @@ export async function dispatchOakPanelAction(
           dispatched = await dispatchOneShotAgentTask(
             ctx,
             `按批注改稿：${added.item.targetTitle || added.item.targetPath}`,
-            prompt
+            prompt,
+            {
+              currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
+              targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
+              resolvedVaultPath: loaded.resolvedVaultPath,
+            }
           );
         }
 
@@ -1523,7 +1918,12 @@ export async function dispatchOakPanelAction(
         const dispatched = await dispatchOneShotAgentTask(
           ctx,
           `提炼候选编写规范：${item.id}`,
-          prompt
+          prompt,
+          {
+            currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
+            targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
+            resolvedVaultPath: loaded.resolvedVaultPath,
+          }
         );
         if (!dispatched.scheduled) {
           return { status: 503, body: { error: dispatched.error ?? "无法创建后台规范提炼会话" } };
@@ -1658,7 +2058,18 @@ export async function dispatchOakPanelAction(
           prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_feedback（action="list", status="pending"）读取全部待改文章批注，逐篇读取并按建议修改落盘；对勾选了 promoteToSpec 的意见抽象提炼脱离单篇上下文的通用规则写入候选规范（oak_conventions add，禁止照搬原话），完成后逐条调用 oak_feedback（action="mark_applied"）。`;
         }
 
-        const dispatched = await dispatchOneShotAgentTask(ctx, title, prompt);
+        const loadedForDispatch = (() => {
+          try {
+            return loadOrBootstrapConfig(configPath);
+          } catch {
+            return undefined;
+          }
+        })();
+        const dispatched = await dispatchOneShotAgentTask(ctx, title, prompt, {
+          currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
+          targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
+          resolvedVaultPath: loadedForDispatch?.resolvedVaultPath,
+        });
         if (!dispatched.scheduled) {
           return { status: 503, body: { error: dispatched.error ?? "无法创建后台处理会话" } };
         }
@@ -1684,15 +2095,54 @@ export async function dispatchOakPanelAction(
           },
         };
 
+        const loaded = loadOrBootstrapConfig(configPath);
+        const prevPluginState = readNightlyPluginState(loaded.configPath);
+        const sessionPolicy: OakNightlySessionPolicy =
+          payload.sessionPolicy === "new" ||
+          payload.sessionPolicy === "reuse" ||
+          payload.sessionPolicy === "weekly"
+            ? (payload.sessionPolicy as OakNightlySessionPolicy)
+            : payload.targetKind === "session"
+              ? "reuse"
+              : prevPluginState.sessionPolicy ?? "new";
+        const weeklyReportEnabled =
+          payload.weeklyReportEnabled !== undefined
+            ? Boolean(payload.weeklyReportEnabled)
+            : Boolean(prevPluginState.weeklyReportEnabled);
+        const promptText = buildNightlySchedulePrompt(weeklyReportEnabled);
+
         const entries: Array<Record<string, any>> = await scheduleSvc.catalog();
         const existing = entries.find(isOakNightlyEntry);
+        const switchingToWeekly = sessionPolicy === "weekly" && prevPluginState.sessionPolicy !== "weekly";
+        const target = await buildScheduleTargetFromPayload(
+          ctx,
+          payload,
+          listHostWorkspaces(ctx),
+          loaded.resolvedVaultPath,
+          existing?.target,
+          sessionPolicy,
+          switchingToWeekly
+        );
+
+        const currentIsoWeek = getIsoWeekKey(new Date(), timeZone);
+        const shouldPersistPolicyState =
+          payload.sessionPolicy !== undefined ||
+          payload.weeklyReportEnabled !== undefined ||
+          fs.existsSync(getNightlyStatePath(loaded.configPath));
+        if (shouldPersistPolicyState) {
+          writeNightlyPluginState(loaded.configPath, {
+            sessionPolicy,
+            weeklyReportEnabled,
+            ...(sessionPolicy === "weekly" ? { weeklySessionIsoWeek: currentIsoWeek } : {}),
+          });
+        }
 
         if (!existing) {
           const created = await scheduleSvc.create({
             title: NIGHTLY_SCHEDULE_TITLE,
-            prompt: NIGHTLY_SCHEDULE_PROMPT,
+            prompt: promptText,
             timing,
-            target: { kind: "new" },
+            target,
           });
           if (!active && created?.id) {
             await scheduleSvc.edit({
@@ -1707,21 +2157,22 @@ export async function dispatchOakPanelAction(
             action: "update",
             patch: {
               title: NIGHTLY_SCHEDULE_TITLE,
-              prompt: NIGHTLY_SCHEDULE_PROMPT,
+              prompt: promptText,
               timing,
-              target: { kind: "new" },
+              target,
               active,
             },
           });
         }
 
-        const nightlySchedule = await inspectNightlySchedule(ctx);
+        const workspaces = listHostWorkspaces(ctx);
+        const nightlySchedule = await inspectNightlySchedule(ctx, workspaces, loaded.configPath);
         const nightlyReview = buildNightlyReviewState(
           nightlySchedule,
-          readNightlyPluginState(loadOrBootstrapConfig(configPath).configPath),
+          readNightlyPluginState(loaded.configPath),
           nightlySchedule.lastError
         );
-        return { status: 200, body: { ok: true, nightlySchedule, nightlyReview } };
+        return { status: 200, body: { ok: true, nightlySchedule, nightlyReview, workspaces } };
       }
 
       case "scheduleRunNow": {
@@ -1729,6 +2180,21 @@ export async function dispatchOakPanelAction(
         if (!scheduleSvc || typeof scheduleSvc.catalog !== "function" || typeof scheduleSvc.run !== "function") {
           return { status: 503, body: { error: "当前 DSH 宿主未挂载 schedule 定时任务服务" } };
         }
+        const loaded = loadOrBootstrapConfig(configPath);
+        await rotateWeeklyNightlySessionIfNeeded(ctx, loaded.configPath);
+        const prevPluginState = readNightlyPluginState(loaded.configPath);
+        const sessionPolicy: OakNightlySessionPolicy =
+          payload.sessionPolicy === "new" ||
+          payload.sessionPolicy === "reuse" ||
+          payload.sessionPolicy === "weekly"
+            ? (payload.sessionPolicy as OakNightlySessionPolicy)
+            : prevPluginState.sessionPolicy ?? "new";
+        const weeklyReportEnabled =
+          payload.weeklyReportEnabled !== undefined
+            ? Boolean(payload.weeklyReportEnabled)
+            : Boolean(prevPluginState.weeklyReportEnabled);
+        const promptText = buildNightlySchedulePrompt(weeklyReportEnabled);
+
         const entries: Array<Record<string, any>> = await scheduleSvc.catalog();
         let target = entries.find(isOakNightlyEntry);
 
@@ -1738,14 +2204,33 @@ export async function dispatchOakPanelAction(
             typeof payload.timeZone === "string" && payload.timeZone.trim()
               ? payload.timeZone.trim()
               : defaultSystemTimeZone();
+          const scheduleTarget = await buildScheduleTargetFromPayload(
+            ctx,
+            payload,
+            listHostWorkspaces(ctx),
+            loaded.resolvedVaultPath,
+            undefined,
+            sessionPolicy
+          );
+          if (
+            payload.sessionPolicy !== undefined ||
+            payload.weeklyReportEnabled !== undefined ||
+            fs.existsSync(getNightlyStatePath(loaded.configPath))
+          ) {
+            writeNightlyPluginState(loaded.configPath, {
+              sessionPolicy,
+              weeklyReportEnabled,
+              ...(sessionPolicy === "weekly" ? { weeklySessionIsoWeek: getIsoWeekKey(new Date(), timeZone) } : {}),
+            });
+          }
           const created = await scheduleSvc.create({
             title: NIGHTLY_SCHEDULE_TITLE,
-            prompt: NIGHTLY_SCHEDULE_PROMPT,
+            prompt: promptText,
             timing: {
               kind: "daily",
               daily: { time: `${hhmm}:00`, time_zone: timeZone },
             },
-            target: { kind: "new" },
+            target: scheduleTarget,
           });
           await scheduleSvc.edit({
             id: created.id,
@@ -1753,16 +2238,38 @@ export async function dispatchOakPanelAction(
             patch: { active: false },
           });
           target = created;
+        } else if (
+          target.target?.kind === "new" &&
+          !target.target?.create?.cwd &&
+          typeof scheduleSvc.edit === "function"
+        ) {
+          // Upgrade legacy ungrouped nightly schedule to auto-detected Obsidian workspace
+          const scheduleTarget = await buildScheduleTargetFromPayload(
+            ctx,
+            payload,
+            listHostWorkspaces(ctx),
+            loaded.resolvedVaultPath,
+            target.target,
+            sessionPolicy
+          );
+          if ((scheduleTarget as any)?.create?.cwd || (scheduleTarget as any)?.sessionId) {
+            await scheduleSvc.edit({
+              id: target.id,
+              action: "update",
+              patch: { target: scheduleTarget, prompt: promptText },
+            });
+          }
         }
 
         const runResult = await scheduleSvc.run({ id: target!.id });
-        const nightlySchedule = await inspectNightlySchedule(ctx);
+        const workspaces = listHostWorkspaces(ctx);
+        const nightlySchedule = await inspectNightlySchedule(ctx, workspaces, loaded.configPath);
         const nightlyReview = buildNightlyReviewState(
           nightlySchedule,
-          readNightlyPluginState(loadOrBootstrapConfig(configPath).configPath),
+          readNightlyPluginState(loaded.configPath),
           nightlySchedule.lastError
         );
-        return { status: 200, body: { ok: true, runResult, nightlySchedule, nightlyReview } };
+        return { status: 200, body: { ok: true, runResult, nightlySchedule, nightlyReview, workspaces } };
       }
 
       default:

@@ -69,6 +69,7 @@ import {
   createOakFetchHandler,
   createOakHttpHandler,
   markNightlyCompleted,
+  rotateWeeklyNightlySessionIfNeeded,
   OAK_API_PATH,
 } from "./dsh-api.js";
 
@@ -400,6 +401,7 @@ export function apply(ctx: any): void {
       });
       if (rawArgs.nightlyCompleted === true) {
         const nightlyCompletedAt = markNightlyCompleted(loaded.configPath);
+        await rotateWeeklyNightlySessionIfNeeded(ctx, loaded.configPath);
         const nightlyGitCommit = commitVaultChangesIfRepo(
           loaded.resolvedVaultPath,
           `chore(nightly): review & prep daily (${result.date})`
@@ -1169,6 +1171,21 @@ export function apply(ctx: any): void {
 
   // 注册可视化面板 HTTP / IPC 传输路由（同时支持 DSH Desktop connection.fetch 与 DSH Web webServer）
   if (typeof ctx.inject === "function") {
+    ctx.inject(["schedule"], (schedCtx: any) => {
+      const checkRotate = () => {
+        const cfgPath = initialLoaded?.configPath ?? defaultCfgPath;
+        void rotateWeeklyNightlySessionIfNeeded(schedCtx, cfgPath);
+      };
+      checkRotate();
+      if (typeof schedCtx.effect === "function") {
+        schedCtx.effect(() => {
+          const timer = setInterval(checkRotate, 30 * 60 * 1000);
+          if (typeof (timer as any).unref === "function") (timer as any).unref();
+          return () => clearInterval(timer);
+        }, "obsidian-agent-kit: weekly nightly session rotation");
+      }
+    });
+
     const fetchHandler = createOakFetchHandler(ctx);
     let registeredViaConnection = false;
 

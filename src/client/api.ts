@@ -1,6 +1,7 @@
 import type {
   OakNightlyReviewState,
   OakNightlyScheduleState,
+  OakNightlySessionPolicy,
   OakPanelSnapshot,
   OakReviewableNoteItem,
 } from "../adapters/dsh-api.js";
@@ -139,18 +140,36 @@ export const oakClientApi = {
     active: boolean;
     time: string;
     timeZone: string;
-  }): Promise<{ ok: boolean; nightlySchedule: OakNightlyScheduleState; nightlyReview: OakNightlyReviewState }> {
+    sessionPolicy?: OakNightlySessionPolicy;
+    weeklyReportEnabled?: boolean;
+    targetKind?: "new" | "session" | "ungrouped";
+    targetCwd?: string;
+    targetSessionId?: string;
+    currentSessionId?: string;
+  }): Promise<{
+    ok: boolean;
+    nightlySchedule: OakNightlyScheduleState;
+    nightlyReview: OakNightlyReviewState;
+    workspaces?: OakPanelSnapshot["workspaces"];
+  }> {
     return callOakAction("scheduleConfigure", params);
   },
 
   runScheduleNow(params?: {
     time?: string;
     timeZone?: string;
+    sessionPolicy?: OakNightlySessionPolicy;
+    weeklyReportEnabled?: boolean;
+    targetKind?: "new" | "session" | "ungrouped";
+    targetCwd?: string;
+    targetSessionId?: string;
+    currentSessionId?: string;
   }): Promise<{
     ok: boolean;
     runResult: Record<string, any>;
     nightlySchedule: OakNightlyScheduleState;
     nightlyReview: OakNightlyReviewState;
+    workspaces?: OakPanelSnapshot["workspaces"];
   }> {
     return callOakAction("scheduleRunNow", params ?? {});
   },
@@ -186,6 +205,7 @@ export const oakClientApi = {
     relPosixPath: string;
     reason?: string;
     extractRule?: boolean;
+    currentSessionId?: string;
   }): Promise<{
     ok: boolean;
     deletedRelPosixPath: string;
@@ -246,6 +266,7 @@ export const oakClientApi = {
     promoteToSpec?: boolean;
     customRule?: string;
     runNow?: boolean;
+    currentSessionId?: string;
   }): Promise<{
     ok: boolean;
     item: OakDocFeedbackItem;
@@ -256,13 +277,13 @@ export const oakClientApi = {
     return callOakAction("feedbackAdd", params);
   },
 
-  extractSpecFromFeedback(id: string): Promise<{
+  extractSpecFromFeedback(id: string, currentSessionId?: string): Promise<{
     ok: boolean;
     item: OakDocFeedbackItem;
     feedback: OakDocFeedbackItem[];
     dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
   }> {
-    return callOakAction("feedbackExtractSpec", { id });
+    return callOakAction("feedbackExtractSpec", { id, ...(currentSessionId ? { currentSessionId } : {}) });
   },
 
   updateFeedback(params: {
@@ -311,6 +332,7 @@ export const oakClientApi = {
   dispatchCollaboration(params?: {
     mode?: "all" | "feedback" | "questions";
     feedbackId?: string;
+    currentSessionId?: string;
   }): Promise<{
     ok: boolean;
     dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };

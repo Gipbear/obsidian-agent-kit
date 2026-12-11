@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, KeyboardEvent, MouseEvent, ReactNode } from "react";
-import type { OakPanelSnapshot, OakReviewableNoteItem } from "../adapters/dsh-api.js";
+import type {
+  OakNightlySessionPolicy,
+  OakPanelSnapshot,
+  OakReviewableNoteItem,
+} from "../adapters/dsh-api.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import type {
   FeedbackScope,
@@ -505,9 +509,11 @@ const DIR_LABELS: Array<{ key: keyof ObsidianKitConfig["vault"]["dirs"]; label: 
 export function ObsidianPanel({
   mode = "page",
   defaultTab = "today",
+  currentSessionId,
 }: {
   mode?: OakSurfaceMode;
   defaultTab?: OakTabKey;
+  currentSessionId?: string;
 }): ReactNode {
   const [tab, setTab] = useState<OakTabKey>(defaultTab);
   const [snapshot, setSnapshot] = useState<OakPanelSnapshot | null>(null);
@@ -524,6 +530,8 @@ export function ObsidianPanel({
   const [schedActive, setSchedActive] = useState<boolean>(false);
   const [schedTime, setSchedTime] = useState<string>("03:30");
   const [schedTz, setSchedTz] = useState<string>("Asia/Shanghai");
+  const [schedPolicy, setSchedPolicy] = useState<OakNightlySessionPolicy>("new");
+  const [schedWeeklyReport, setSchedWeeklyReport] = useState<boolean>(false);
 
   // Config tab editable draft
   const [cfgDraft, setCfgDraft] = useState<ObsidianKitConfig | null>(null);
@@ -589,6 +597,8 @@ export function ObsidianPanel({
       setSchedActive(snap.nightlySchedule.configured && snap.nightlySchedule.status === "active");
       setSchedTime(snap.nightlySchedule.time || "03:30");
       setSchedTz(snap.nightlySchedule.timeZone || "Asia/Shanghai");
+      setSchedPolicy(snap.nightlySchedule.sessionPolicy ?? "new");
+      setSchedWeeklyReport(Boolean(snap.nightlySchedule.weeklyReportEnabled));
       setCfgDraft(JSON.parse(JSON.stringify(snap.config)) as ObsidianKitConfig);
       setCustomVaultPath(snap.config.vault.path);
 
@@ -611,7 +621,7 @@ export function ObsidianPanel({
         });
       }
     },
-    [navSmartInitialized]
+    [navSmartInitialized, currentSessionId]
   );
 
   const refresh = useCallback(
@@ -773,8 +783,22 @@ export function ObsidianPanel({
     }
   };
 
-  const handleSaveSchedule = async (overrideActive?: boolean) => {
-    const nextActive = overrideActive !== undefined ? overrideActive : schedActive;
+  const formatPolicyLabel = (policy: OakNightlySessionPolicy) =>
+    policy === "weekly"
+      ? "每周一个会话"
+      : policy === "reuse"
+        ? "始终复用旧会话"
+        : "每次新建会话";
+
+  const handleSaveSchedule = async (overrides?: {
+    active?: boolean;
+    sessionPolicy?: OakNightlySessionPolicy;
+    weeklyReportEnabled?: boolean;
+  }) => {
+    const nextActive = overrides?.active !== undefined ? overrides.active : schedActive;
+    const nextPolicy = overrides?.sessionPolicy !== undefined ? overrides.sessionPolicy : schedPolicy;
+    const nextWeekly =
+      overrides?.weeklyReportEnabled !== undefined ? overrides.weeklyReportEnabled : schedWeeklyReport;
     setBusy(true);
     setBanner(null);
     try {
@@ -782,16 +806,30 @@ export function ObsidianPanel({
         active: nextActive,
         time: schedTime,
         timeZone: schedTz,
+        sessionPolicy: nextPolicy,
+        weeklyReportEnabled: nextWeekly,
+        ...(currentSessionId ? { currentSessionId } : {}),
       });
       setSchedActive(res.nightlySchedule.status === "active");
+      setSchedPolicy(res.nightlySchedule.sessionPolicy ?? "new");
+      setSchedWeeklyReport(Boolean(res.nightlySchedule.weeklyReportEnabled));
       setSnapshot((prev) =>
-        prev ? { ...prev, nightlySchedule: res.nightlySchedule, nightlyReview: res.nightlyReview } : prev
+        prev
+          ? {
+              ...prev,
+              nightlySchedule: res.nightlySchedule,
+              nightlyReview: res.nightlyReview,
+              ...(res.workspaces ? { workspaces: res.workspaces } : {}),
+            }
+          : prev
       );
+      const policyText = formatPolicyLabel(res.nightlySchedule.sessionPolicy ?? nextPolicy);
+      const weeklyText = res.nightlySchedule.weeklyReportEnabled ? " + 周日自动周报" : "";
       setBanner({
         kind: "ok",
         text: nextActive
-          ? `已开启每日 ${res.nightlySchedule.time} (${res.nightlySchedule.timeZone}) 跨会话自动复盘`
-          : "已暂停每日凌晨自动复盘定时任务",
+          ? `已开启每日 ${res.nightlySchedule.time} (${res.nightlySchedule.timeZone}) 自动复盘（${policyText}${weeklyText}）`
+          : `已保存定时任务配置（${policyText}${weeklyText}，当前暂停）`,
       });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -807,9 +845,19 @@ export function ObsidianPanel({
       const res = await oakClientApi.runScheduleNow({
         time: schedTime,
         timeZone: schedTz,
+        sessionPolicy: schedPolicy,
+        weeklyReportEnabled: schedWeeklyReport,
+        ...(currentSessionId ? { currentSessionId } : {}),
       });
       setSnapshot((prev) =>
-        prev ? { ...prev, nightlySchedule: res.nightlySchedule, nightlyReview: res.nightlyReview } : prev
+        prev
+          ? {
+              ...prev,
+              nightlySchedule: res.nightlySchedule,
+              nightlyReview: res.nightlyReview,
+              ...(res.workspaces ? { workspaces: res.workspaces } : {}),
+            }
+          : prev
       );
       if (res.runResult?.code === "schedule_execution_pending") {
         setBanner({
@@ -1145,6 +1193,7 @@ export function ObsidianPanel({
         comment,
         promoteToSpec: fbPromoteSpec,
         runNow,
+        ...(currentSessionId ? { currentSessionId } : {}),
       });
       syncFeedbackState(res.feedback, res.conventions);
       setFbComment("");
@@ -1175,7 +1224,11 @@ export function ObsidianPanel({
     setBusy(true);
     setBanner(null);
     try {
-      const res = await oakClientApi.dispatchCollaboration({ mode, feedbackId });
+      const res = await oakClientApi.dispatchCollaboration({
+        mode,
+        feedbackId,
+        ...(currentSessionId ? { currentSessionId } : {}),
+      });
       setBanner({
         kind: "ok",
         text: "已拉起独立 DSH 后台会话执行改稿与决策落地，完成后点击右上角「刷新」即可查看更新结果。",
@@ -1206,7 +1259,7 @@ export function ObsidianPanel({
     setBusy(true);
     setBanner(null);
     try {
-      const res = await oakClientApi.extractSpecFromFeedback(item.id);
+      const res = await oakClientApi.extractSpecFromFeedback(item.id, currentSessionId);
       syncFeedbackState(res.feedback);
       setBanner({
         kind: "ok",
@@ -1544,6 +1597,7 @@ export function ObsidianPanel({
         relPosixPath: targetPath,
         reason: cleanReason || undefined,
         extractRule: shouldExtract,
+        ...(currentSessionId ? { currentSessionId } : {}),
       });
       applyIncomingSnapshot(res.snapshot);
       setShowDiscardBox(false);
@@ -1829,7 +1883,7 @@ export function ObsidianPanel({
                 schedule={snapshot.nightlySchedule}
                 time={snapshot.nightlySchedule.time || "03:30"}
                 busy={busy}
-                onEnable={() => void handleSaveSchedule(true)}
+                onEnable={() => void handleSaveSchedule({ active: true })}
               />
             </div>
 
@@ -3168,7 +3222,7 @@ export function ObsidianPanel({
               <div>
                 <div style={{ fontWeight: 600 }}>启用每日定时自动汇总</div>
                 <div className="oak-ui-card-desc">
-                  每次触发独立创建干净后台会话（target: new），不污染现有开发窗口上下文
+                  所有复盘会话均自动归入「{snapshot.nightlySchedule.targetWorkspaceTitle || "Obsidian 知识库"}」专属会话组，不落入未分组
                 </div>
               </div>
               <SwitchControl
@@ -3177,7 +3231,7 @@ export function ObsidianPanel({
                 disabled={busy || !snapshot.nightlySchedule.available}
                 onChange={(next) => {
                   setSchedActive(next);
-                  void handleSaveSchedule(next);
+                  void handleSaveSchedule({ active: next });
                 }}
               />
             </div>
@@ -3217,9 +3271,52 @@ export function ObsidianPanel({
               </div>
             </div>
 
+            <div className="oak-ui-field">
+              <label className="oak-ui-label">会话复用策略（配置一次，后续全自动）</label>
+              <select
+                className="oak-ui-select"
+                value={schedPolicy}
+                disabled={busy || !snapshot.nightlySchedule.available}
+                onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                  setSchedPolicy(e.target.value as OakNightlySessionPolicy)
+                }
+              >
+                <option value="new">每次新建会话（每天全新干净上下文，最省 Token）</option>
+                <option value="reuse">始终复用旧会话（首次自动建 1 个专属复盘会话，后续持续复用）</option>
+                <option value="weekly">每周一个会话（周一～周日复用同一会话，每周自动换新）</option>
+              </select>
+              <div className="oak-ui-card-desc">
+                {schedPolicy === "weekly"
+                  ? `当前策略：每周一个会话（本周周期 ${snapshot.nightlySchedule.weeklySessionIsoWeek || "自动追踪"}），兼顾整周上下文连贯性与控制长度。`
+                  : schedPolicy === "reuse"
+                    ? "当前策略：始终复用同一个复盘会话，所有每日复盘记录集中在一处对话中。"
+                    : "当前策略：每次触发独立新建干净会话，不累积历史上下文。"}
+              </div>
+            </div>
+
+            <div className="oak-ui-switch-row" style={{ borderTop: "0.5px solid var(--oak-border)", paddingTop: 10 }}>
+              <div>
+                <div style={{ fontWeight: 600 }}>周日自动总结周报</div>
+                <div className="oak-ui-card-desc">
+                  每周日凌晨复盘时，顺带汇总本周一～周日全部日记与新沉淀卡片，在 50_Daily/ 生成本周周报（YYYY-Www-周报.md）
+                </div>
+              </div>
+              <SwitchControl
+                label="周日自动总结周报"
+                checked={schedWeeklyReport}
+                disabled={busy || !snapshot.nightlySchedule.available}
+                onChange={(next) => {
+                  setSchedWeeklyReport(next);
+                  void handleSaveSchedule({ weeklyReportEnabled: next });
+                }}
+              />
+            </div>
+
             <div className="oak-ui-row" style={{ justifyContent: "space-between", paddingTop: 4 }}>
               <div className="oak-ui-card-desc">
-                下次计划触发：{formatLocalTimestamp(snapshot.nightlySchedule.scheduledAt)} ｜ 上次投递：
+                策略：{formatPolicyLabel(snapshot.nightlySchedule.sessionPolicy ?? schedPolicy)}
+                {snapshot.nightlySchedule.weeklyReportEnabled ? " ｜ 周日周报已开" : ""} ｜ 下次计划触发：
+                {formatLocalTimestamp(snapshot.nightlySchedule.scheduledAt)} ｜ 上次投递：
                 {formatLocalTimestamp(snapshot.nightlySchedule.lastDeliveredAt)}
               </div>
               <button
@@ -3228,7 +3325,7 @@ export function ObsidianPanel({
                 disabled={busy || !snapshot.nightlySchedule.available}
                 onClick={() => void handleSaveSchedule()}
               >
-                保存触发时间配置
+                保存定时任务配置
               </button>
             </div>
           </div>
