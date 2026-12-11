@@ -2540,6 +2540,29 @@ describe("DSH schedule workspace and session targeting", () => {
     expect((cfgSessionRes.body as any).nightlySchedule.targetKind).toBe("session");
     expect((cfgSessionRes.body as any).nightlySchedule.targetSessionId).toBe("sess-beta-1");
     expect((cfgSessionRes.body as any).nightlySchedule.targetWorkspaceTitle).toBe("Beta 项目");
+
+    // 8. Investigate note in a target project workspace
+    const devNoteRel = "40_AI_Drafts/Dev/2026-12-11-retry-check.md";
+    const devNoteAbs = path.join(vaultDir, devNoteRel);
+    fs.mkdirSync(path.dirname(devNoteAbs), { recursive: true });
+    fs.writeFileSync(devNoteAbs, "# 重试策略说明\n\n默认重试 5 次。\n", "utf8");
+
+    const invRes = await dispatchOakPanelAction(ctx, "noteInvestigateInWorkspace", {
+      configPath,
+      relPosixPath: devNoteRel,
+      workspaceCwd: wsBeta,
+      question: "源码里默认重试次数好像是 3 次不是 5 次，请核对并修正",
+      alsoRecordFeedback: true,
+    });
+    expect(invRes.status).toBe(200);
+    const invBody = invRes.body as any;
+    expect(invBody.dispatched.scheduled).toBe(true);
+    expect(invBody.feedbackId).toBeTruthy();
+    const invTask = entries[entries.length - 1]!;
+    expect(invTask.target).toEqual({ kind: "new_once", create: { cwd: wsBeta } });
+    expect(invTask.prompt).toContain(devNoteRel);
+    expect(invTask.prompt).toContain("默认重试次数好像是 3 次不是 5 次");
+    expect(invTask.prompt).toContain(invBody.feedbackId);
   });
 });
 

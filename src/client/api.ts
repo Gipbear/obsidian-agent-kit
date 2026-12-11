@@ -216,6 +216,20 @@ export const oakClientApi = {
     return callOakAction("noteArchiveDiscard", params);
   },
 
+  investigateNoteInWorkspace(params: {
+    relPosixPath: string;
+    workspaceCwd: string;
+    question: string;
+    alsoRecordFeedback?: boolean;
+  }): Promise<{
+    ok: boolean;
+    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+    feedback?: OakDocFeedbackItem[];
+    feedbackId?: string;
+  }> {
+    return callOakAction("noteInvestigateInWorkspace", params);
+  },
+
   searchNotes(params: {
     query: string;
     folder?: string;

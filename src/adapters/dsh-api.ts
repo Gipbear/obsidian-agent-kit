@@ -1735,6 +1735,76 @@ export async function dispatchOakPanelAction(
         };
       }
 
+      case "noteInvestigateInWorkspace": {
+        const relPosixPath = typeof payload.relPosixPath === "string" ? payload.relPosixPath.trim() : "";
+        const workspaceCwd = typeof payload.workspaceCwd === "string" ? payload.workspaceCwd.trim() : "";
+        const question = typeof payload.question === "string" ? payload.question.trim() : "";
+        const alsoRecordFeedback = payload.alsoRecordFeedback !== false;
+        if (!relPosixPath) {
+          return { status: 400, body: { error: "relPosixPath 不能为空" } };
+        }
+        if (!workspaceCwd) {
+          return { status: 400, body: { error: "请先选择要排查的目标项目工作区" } };
+        }
+        if (!question) {
+          return { status: 400, body: { error: "请填写需要排查的疑点说明" } };
+        }
+
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const resolved = guard.assertCanRead(relPosixPath);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const content = await backend.readNote(resolved.relPosixPath);
+        if (content === null) {
+          return { status: 404, body: { error: `笔记不存在: ${resolved.relPosixPath}` } };
+        }
+        const parsed = parseMarkdownNote(content);
+        const h1 = parsed.body.match(/^#\s+(.+)$/m)?.[1]?.trim();
+        const title =
+          (typeof parsed.frontmatter.title === "string" && parsed.frontmatter.title.trim()) ||
+          h1 ||
+          path.posix.basename(resolved.relPosixPath, ".md");
+        const excerpt = parsed.body.replace(/\s+/g, " ").trim().slice(0, 1000);
+
+        let feedbackList: OakDocFeedbackItem[] | undefined;
+        let feedbackId: string | undefined;
+        if (alsoRecordFeedback) {
+          const added = await addDocFeedback(loaded.config, guard, backend, {
+            targetPath: resolved.relPosixPath,
+            scope: "content",
+            comment: `[待项目排查] ${question}`,
+            promoteToSpec: false,
+          });
+          feedbackList = added.all;
+          feedbackId = added.item.id;
+        }
+
+        const fbHint = feedbackId
+          ? `修正文档后请调用 oak_feedback（action="mark_applied", id="${feedbackId}"）将对应待改批注闭环。`
+          : "";
+        const prompt = `${OAK_DISPATCH_MARKER} 用户在审阅 Obsidian 文档《${title}》（路径：\`${resolved.relPosixPath}\`）时发现疑似问题，需要在当前项目工作区（\`${workspaceCwd}\`）中核查定位：\n\n【用户疑点】\n${question}\n\n【文档正文摘要】\n${excerpt}\n\n【执行要求】\n1. 先调用 oak_note_read 读取 \`${resolved.relPosixPath}\` 的完整内容；\n2. 在当前项目工作区中对照真实源码、配置、实验记录或论文原文进行核查定位，不要猜测；\n3. 给出明确的核查结论（事实依据 + 文件路径/行号或论文依据）；\n4. 如确认文档有误或遗漏，先调用 oak_conventions 读取编写规范，再用 oak_note_edit 修正该文档。${fbHint}`;
+
+        const dispatched = await dispatchOneShotAgentTask(
+          ctx,
+          `项目排查：${title}`,
+          prompt,
+          { targetCwd: workspaceCwd, resolvedVaultPath: loaded.resolvedVaultPath }
+        );
+        if (!dispatched.scheduled) {
+          return { status: 503, body: { error: dispatched.error ?? "无法在目标项目中创建排查会话" } };
+        }
+
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            dispatched,
+            ...(feedbackList ? { feedback: feedbackList } : {}),
+            ...(feedbackId ? { feedbackId } : {}),
+          },
+        };
+      }
+
       case "noteSearch": {
         const query = typeof payload.query === "string" ? payload.query : "";
         const folder = typeof payload.folder === "string" ? payload.folder : undefined;

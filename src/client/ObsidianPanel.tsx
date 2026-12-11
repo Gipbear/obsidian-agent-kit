@@ -573,6 +573,10 @@ export function ObsidianPanel({
   const [showDiscardBox, setShowDiscardBox] = useState<boolean>(false);
   const [discardReason, setDiscardReason] = useState<string>("");
   const [discardExtractRule, setDiscardExtractRule] = useState<boolean>(true);
+  const [showInvestigateBox, setShowInvestigateBox] = useState<boolean>(false);
+  const [investigateWorkspaceCwd, setInvestigateWorkspaceCwd] = useState<string>("");
+  const [investigateQuestion, setInvestigateQuestion] = useState<string>("");
+  const [investigateRecordFeedback, setInvestigateRecordFeedback] = useState<boolean>(true);
 
   const [fbScope, setFbScope] = useState<FeedbackScope>("general");
   const [fbComment, setFbComment] = useState<string>("");
@@ -1571,6 +1575,66 @@ export function ObsidianPanel({
           text: `已将《${curTitle}》放回待审状态`,
         });
       }
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openInvestigateBox = () => {
+    setShowInvestigateBox((prev) => {
+      const next = !prev;
+      if (next) {
+        setShowDiscardBox(false);
+        if (!investigateWorkspaceCwd && snapshot) {
+          const workspaces = snapshot.workspaces ?? [];
+          const curWs = currentSessionId
+            ? workspaces.find((w) => w.sessionIds.includes(currentSessionId))
+            : undefined;
+          const nonVaultWs = workspaces.find(
+            (w) => w.path.toLowerCase() !== snapshot.resolvedVaultPath.toLowerCase()
+          );
+          const pick = curWs ?? nonVaultWs ?? workspaces[0];
+          if (pick) setInvestigateWorkspaceCwd(pick.path);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleInvestigateInWorkspace = async () => {
+    if (!notePreview) return;
+    const cwd = investigateWorkspaceCwd.trim();
+    const q = investigateQuestion.trim();
+    if (!cwd) {
+      setBanner({ kind: "err", text: "请先选择要排查的目标项目工作区" });
+      return;
+    }
+    if (!q) {
+      setBanner({ kind: "err", text: "请先填写需要排查的疑点说明" });
+      return;
+    }
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.investigateNoteInWorkspace({
+        relPosixPath: notePreview.relPosixPath,
+        workspaceCwd: cwd,
+        question: q,
+        alsoRecordFeedback: investigateRecordFeedback,
+      });
+      if (res.feedback) {
+        syncFeedbackState(res.feedback);
+      }
+      const wsTitle =
+        (snapshot?.workspaces ?? []).find((w) => w.path === cwd)?.title ?? cwd;
+      setShowInvestigateBox(false);
+      setInvestigateQuestion("");
+      setBanner({
+        kind: "ok",
+        text: `已在项目「${wsTitle}」中拉起排查会话！Agent 将对照源码/论文核查《${notePreview.title}》并在确认后回写修正。`,
+      });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -2776,6 +2840,15 @@ export function ObsidianPanel({
                               </button>
                             </>
                           )}
+                          <button
+                            type="button"
+                            className="oak-ui-btn oak-ui-btn-sm"
+                            disabled={busy}
+                            onClick={() => openInvestigateBox()}
+                            title="带着本文疑点，在指定的源码或论文项目工作区里拉起排查会话核实根因并回写修正"
+                          >
+                            {showInvestigateBox ? "取消排查" : "去项目排查"}
+                          </button>
                           {notePreview.writable ? (
                             <>
                               <button
@@ -2883,6 +2956,95 @@ export function ObsidianPanel({
                               className="oak-ui-btn oak-ui-btn-sm"
                               disabled={busy}
                               onClick={() => setShowDiscardBox(false)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {/* Inline Investigate-in-Project Box */}
+                      {showInvestigateBox ? (
+                        <div
+                          style={{
+                            border: "1px solid var(--oak-border)",
+                            borderRadius: 8,
+                            padding: 10,
+                            background: "var(--oak-surface-2)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            带本文疑点去项目工作区排查（自动对照源码 / 论文核实并回写文档）
+                          </div>
+                          <div className="oak-ui-field">
+                            <label className="oak-ui-label">选择目标项目工作区（会话组）</label>
+                            {(snapshot.workspaces ?? []).length > 0 ? (
+                              <select
+                                className="oak-ui-select"
+                                value={investigateWorkspaceCwd}
+                                disabled={busy}
+                                onChange={(e: ChangeEvent<HTMLSelectElement>) =>
+                                  setInvestigateWorkspaceCwd(e.target.value)
+                                }
+                              >
+                                <option value="">请选择一个项目工作区...</option>
+                                {(snapshot.workspaces ?? []).map((w) => (
+                                  <option key={w.id} value={w.path}>
+                                    {w.title}（{w.path}）
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type="text"
+                                className="oak-ui-input oak-ui-mono"
+                                placeholder="请输入目标项目本地目录路径"
+                                value={investigateWorkspaceCwd}
+                                disabled={busy}
+                                onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                                  setInvestigateWorkspaceCwd(e.target.value)
+                                }
+                              />
+                            )}
+                          </div>
+                          <textarea
+                            className="oak-ui-textarea"
+                            placeholder="写下你发现的疑点或要核查的问题（例如：第 2 节写的重试逻辑和源码不一致，请核对真实代码实现并修正本文）"
+                            value={investigateQuestion}
+                            disabled={busy}
+                            onChange={(e: ChangeEvent<HTMLTextAreaElement>) =>
+                              setInvestigateQuestion(e.target.value)
+                            }
+                          />
+                          <label className="oak-ui-row" style={{ cursor: "pointer", fontSize: 12 }}>
+                            <input
+                              type="checkbox"
+                              className="oak-ui-todo-check"
+                              style={{ marginTop: 0 }}
+                              checked={investigateRecordFeedback}
+                              onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                                setInvestigateRecordFeedback(Boolean(e.target.checked))
+                              }
+                            />
+                            <span>同步记入「待改队列」，排查并修正文档后自动标记闭环</span>
+                          </label>
+                          <div className="oak-ui-row">
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
+                              disabled={busy || !investigateWorkspaceCwd.trim() || !investigateQuestion.trim()}
+                              onClick={() => void handleInvestigateInWorkspace()}
+                            >
+                              在该项目中拉起排查会话
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy}
+                              onClick={() => setShowInvestigateBox(false)}
                             >
                               取消
                             </button>
