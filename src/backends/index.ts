@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -16,17 +17,46 @@ export interface BackendStatus {
 
 export interface ObsidianBackend {
   readonly kind: BackendKind;
+  /** Vault 根目录的绝对路径（用作索引缓存的命名空间） */
+  readonly vaultRoot: string;
   exists(relPosixPath: string): Promise<boolean>;
+  /**
+   * 笔记的修改戳（mtime + 大小），用于“读-改-写”前后比对：戳变了说明期间有人（Obsidian、面板、
+   * 另一个 Agent 工具）改过文件，调用方应重新读取并重算，而不是用旧内容覆盖。文件不存在返回 undefined。
+   */
+  stampNote(relPosixPath: string): Promise<string | undefined>;
   readNote(relPosixPath: string): Promise<string>;
   writeNote(relPosixPath: string, content: string): Promise<{ absPath: string; relPosixPath: string }>;
   deleteNote(relPosixPath: string): Promise<{ absPath: string; relPosixPath: string }>;
   listMarkdownFiles(): Promise<string[]>;
 }
 
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Windows 上目标文件被 Obsidian / 杀毒软件短暂占用时 rename 会报 EBUSY/EPERM/EACCES，稍等重试。 */
+function renameWithRetry(from: string, to: string, attempts = 6): void {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= attempts || (code !== "EBUSY" && code !== "EPERM" && code !== "EACCES")) throw error;
+      sleepSync(30 * attempt);
+    }
+  }
+}
+
 export class FilesystemBackend implements ObsidianBackend {
   public readonly kind: BackendKind = "filesystem";
 
   constructor(private readonly guard: VaultSecurityGuard) {}
+
+  public get vaultRoot(): string {
+    return this.guard.vaultRoot;
+  }
 
   public async exists(relPosixPath: string): Promise<boolean> {
     const { absPath } = this.guard.assertCanRead(relPosixPath);
@@ -43,11 +73,37 @@ export class FilesystemBackend implements ObsidianBackend {
     content: string
   ): Promise<{ absPath: string; relPosixPath: string }> {
     const resolved = this.guard.assertCanWrite(relPosixPath);
-    fs.mkdirSync(path.dirname(resolved.absPath), { recursive: true });
-    const tmpPath = `${resolved.absPath}.oak-tmp-${process.pid}`;
-    fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, resolved.absPath);
+    const dir = path.dirname(resolved.absPath);
+    fs.mkdirSync(dir, { recursive: true });
+    // 临时文件放在同目录（保证 rename 原子）、以点号开头（Obsidian 与多数同步工具会忽略），
+    // 名字带随机后缀，避免同一进程内并发写同一笔记时互相覆盖。
+    const tmpPath = path.join(
+      dir,
+      `.${path.basename(resolved.absPath)}.oak-tmp-${process.pid}-${randomUUID().slice(0, 8)}`
+    );
+    try {
+      fs.writeFileSync(tmpPath, content, "utf8");
+      renameWithRetry(tmpPath, resolved.absPath);
+    } catch (error) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // 临时文件可能尚未创建
+      }
+      throw error;
+    }
     return resolved;
+  }
+
+  public async stampNote(relPosixPath: string): Promise<string | undefined> {
+    const { absPath } = this.guard.assertCanRead(relPosixPath);
+    try {
+      const stat = fs.statSync(absPath);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw error;
+    }
   }
 
   public async deleteNote(
@@ -97,6 +153,10 @@ export class LocalRestApiBackend implements ObsidianBackend {
     this.fsFallback = new FilesystemBackend(guard);
   }
 
+  public get vaultRoot(): string {
+    return this.guard.vaultRoot;
+  }
+
   public async probe(): Promise<BackendStatus> {
     const apiKey = process.env[this.config.backend.restApi.apiKeyEnv];
     if (!apiKey) {
@@ -113,7 +173,7 @@ export class LocalRestApiBackend implements ObsidianBackend {
         return {
           kind: "rest-api",
           available: true,
-          detail: `已连接 Obsidian Local REST API (${this.config.backend.restApi.baseUrl})`,
+          detail: `已连接 Obsidian Local REST API (${this.config.backend.restApi.baseUrl})；笔记读写走 REST，目录枚举走本地文件`,
         };
       }
       return {
@@ -134,7 +194,14 @@ export class LocalRestApiBackend implements ObsidianBackend {
     this.guard.assertCanRead(relPosixPath);
     const encoded = relPosixPath.split("/").map(encodeURIComponent).join("/");
     const res = await this.request("GET", `/vault/${encoded}`);
-    return res.statusCode === 200;
+    if (res.statusCode === 200) return true;
+    // 只有明确的 404 才代表“不存在”；401/5xx 等一律报错，避免调用方误以为文件不在而整篇覆盖。
+    if (res.statusCode === 404) return false;
+    throw new Error(`Local REST API 判断笔记是否存在失败 (${res.statusCode}): ${relPosixPath}`);
+  }
+
+  public async stampNote(relPosixPath: string): Promise<string | undefined> {
+    return this.fsFallback.stampNote(relPosixPath);
   }
 
   public async readNote(relPosixPath: string): Promise<string> {
@@ -263,7 +330,7 @@ export function probeObsidianCli(config: ObsidianKitConfig): BackendStatus {
       return {
         kind: "obsidian-cli",
         available: true,
-        detail: `检测到官方 CLI (${bin}: ${output || "available"})`,
+        detail: `检测到官方 CLI (${bin}: ${output || "available"})；目前仅用于探测，笔记读写仍由安全文件引擎完成`,
       };
     } catch {
       // Try next candidate
@@ -283,16 +350,43 @@ export class ObsidianCliBackend extends FilesystemBackend {
   public override readonly kind: BackendKind = "obsidian-cli";
 }
 
+/**
+ * 后端探测要发一次 HTTP 请求并同步拉起 `obsidian version` 子进程（最长数秒），
+ * 面板每次刷新和每个 oak_* 工具调用都会走到这里，所以按“配置 + Vault”缓存一小段时间。
+ * 需要实时结果的场景（doctor）传 `{ fresh: true }`。
+ */
+const PROBE_CACHE_TTL_MS = 30_000;
+const probeCache = new Map<string, { at: number; rest: BackendStatus; cli: BackendStatus }>();
+
+export function clearBackendProbeCache(): void {
+  probeCache.clear();
+}
+
 export async function resolveBackend(
   config: ObsidianKitConfig,
-  guard: VaultSecurityGuard
+  guard: VaultSecurityGuard,
+  options?: { fresh?: boolean }
 ): Promise<{ backend: ObsidianBackend; statuses: BackendStatus[] }> {
   const restBackend = new LocalRestApiBackend(config, guard);
   const cliBackend = new ObsidianCliBackend(guard);
   const fsBackend = new FilesystemBackend(guard);
 
-  const restStatus = await restBackend.probe();
-  const cliStatus = probeObsidianCli(config);
+  const cacheKey = JSON.stringify([
+    config.backend,
+    guard.vaultRoot,
+    Boolean(process.env[config.backend.restApi.apiKeyEnv]),
+  ]);
+  const cached = probeCache.get(cacheKey);
+  let restStatus: BackendStatus;
+  let cliStatus: BackendStatus;
+  if (cached && !options?.fresh && Date.now() - cached.at < PROBE_CACHE_TTL_MS) {
+    restStatus = cached.rest;
+    cliStatus = cached.cli;
+  } else {
+    restStatus = await restBackend.probe();
+    cliStatus = probeObsidianCli(config);
+    probeCache.set(cacheKey, { at: Date.now(), rest: restStatus, cli: cliStatus });
+  }
   const fsStatus: BackendStatus = {
     kind: "filesystem",
     available: fs.existsSync(guard.vaultRoot),
@@ -318,13 +412,10 @@ export async function resolveBackend(
     return { backend: cliBackend, statuses };
   }
 
-  if (mode === "auto") {
-    if (restStatus.available) {
-      return { backend: restBackend, statuses };
-    }
-    if (cliStatus.available) {
-      return { backend: cliBackend, statuses };
-    }
+  // auto 只在 REST 可用时走 REST；官方 CLI 目前只用于探测，读写与文件引擎完全一致，
+  // 自动模式下不再把它当作独立通道（否则面板会显示“obsidian-cli”，实际仍是文件读写）。
+  if (mode === "auto" && restStatus.available) {
+    return { backend: restBackend, statuses };
   }
 
   return { backend: fsBackend, statuses };

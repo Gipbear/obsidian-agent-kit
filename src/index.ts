@@ -6,6 +6,8 @@ export * from "./core/markdown.js";
 export * from "./core/cards.js";
 export * from "./core/daily.js";
 export * from "./core/notes.js";
+export * from "./core/modify.js";
+export * from "./core/note-index.js";
 export * from "./core/collaboration.js";
 export * from "./core/session-digest.js";
 export * from "./core/vault.js";

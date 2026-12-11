@@ -134,6 +134,20 @@ function isAutomatedReviewPrompt(text: string): boolean {
   );
 }
 
+const SESSION_READ_CONCURRENCY = 6;
+
+/** 有限并发地处理列表：会话很多时避免串行读取拖慢复盘，也避免一次性打开全部会话。 */
+async function runWithConcurrency<T>(items: T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const index = cursor++;
+      await worker(items[index]!);
+    }
+  });
+  await Promise.all(runners);
+}
+
 export async function buildCrossWorkspaceSessionsDigest(
   queryEngine: DshSessionQueryLike,
   options: SessionDigestOptions = {}
@@ -160,17 +174,21 @@ export async function buildCrossWorkspaceSessionsDigest(
   const allRecords = await queryEngine.listSessions();
   const digests: Array<SingleSessionDigest & { _sortTime: number }> = [];
 
-  for (const rec of allRecords) {
+  const processRecord = async (rec: RawDshSessionRecord): Promise<void> => {
     const sessionId = rec.header?.id;
     if (!sessionId || sessionId === options.excludeSessionId) {
-      continue;
+      return;
+    }
+    // 窗口结束之后才创建的会话不可能含有窗口内事件，直接跳过，省掉一次完整读取
+    if (typeof rec.header.createdAt === "number" && rec.header.createdAt >= endBoundary.epochMs) {
+      return;
     }
 
     let snapshot: { session: RawDshSessionHeader; events: RawDshSessionEvent[] };
     try {
       snapshot = await queryEngine.readSession(sessionId);
     } catch {
-      continue;
+      return;
     }
 
     const windowEvents = snapshot.events.filter((ev) => {
@@ -179,7 +197,7 @@ export async function buildCrossWorkspaceSessionsDigest(
     });
 
     if (windowEvents.length === 0) {
-      continue;
+      return;
     }
 
     const userRequests: string[] = [];
@@ -204,10 +222,10 @@ export async function buildCrossWorkspaceSessionsDigest(
     }
 
     if (userRequests.length === 0) {
-      continue;
+      return;
     }
     if (userRequests.length === 1 && isAutomatedReviewPrompt(userRequests[0]!)) {
-      continue;
+      return;
     }
 
     // Extract latest todo/write state across the session up to endBoundary
@@ -263,7 +281,9 @@ export async function buildCrossWorkspaceSessionsDigest(
       todos: latestTodos,
       _sortTime: lastTime,
     });
-  }
+  };
+
+  await runWithConcurrency(allRecords, SESSION_READ_CONCURRENCY, processRecord);
 
   digests.sort((a, b) => b._sortTime - a._sortTime);
   const top = digests.slice(0, maxSessions).map(({ _sortTime: _ignored, ...item }) => item);

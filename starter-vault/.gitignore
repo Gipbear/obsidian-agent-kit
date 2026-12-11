@@ -8,6 +8,9 @@
 .smtcmp_vector_db*
 .copilot-index/
 
+# oak 原子写入的临时文件（异常中断时可能残留）
+.*.oak-tmp-*
+
 # 敏感插件本地配置与密钥文件（防 API Key 泄露）
 .obsidian/plugins/obsidian-local-rest-api/data.json
 .obsidian/plugins/copilot/data.json

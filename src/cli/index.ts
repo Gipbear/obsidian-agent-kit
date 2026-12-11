@@ -345,7 +345,7 @@ async function cmdDoctor(rawArgs: string[]): Promise<void> {
 
   const loaded = loadOrBootstrapConfig(values.config);
   const guard = new VaultSecurityGuard(loaded.config);
-  const { backend, statuses } = await resolveBackend(loaded.config, guard);
+  const { backend, statuses } = await resolveBackend(loaded.config, guard, { fresh: true });
 
   const adapterChecks = await Promise.all(
     listAdapters().map((adapter) =>
@@ -607,6 +607,7 @@ async function cmdSearch(rawArgs: string[]): Promise<void> {
   const hits = await searchVaultNotes(backend, query, {
     domain: values.domain,
     limit: Number.parseInt(values.limit ?? "10", 10) || 10,
+    excludeDirs: [loaded.config.vault.dirs.archive, loaded.config.vault.dirs.templates],
   });
 
   if (values.json) {

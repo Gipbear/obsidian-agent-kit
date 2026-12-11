@@ -45,6 +45,9 @@ import {
   writeNightlyPluginState,
 } from "../src/index.js";
 
+// 测试需要通过工具参数 / 面板请求传入隔离用的 configPath；生产环境默认忽略这些覆盖项（见 toolOverridesAllowed）。
+process.env.OAK_ALLOW_TOOL_OVERRIDES = "1";
+
 const tempDirs: string[] = [];
 
 function makeTempDir(prefix: string): string {
@@ -277,6 +280,8 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       brokenLinkCount: 1,
       staleDrafts: ["40_AI_Drafts/Dev/Old.md"],
       staleDraftCount: 1,
+      reviewDue: [],
+      reviewDueCount: 0,
       score: 94,
     });
 

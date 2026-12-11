@@ -52,6 +52,12 @@ export const ObsidianKitConfigSchema = z.object({
       readOnlyDirs: z.array(z.string()).default(["10_Sources", "20_Permanent"]),
       denyDirs: z.array(z.string()).default(["Private", "Finance", ".git", ".obsidian"]),
       blockSecretsOnWrite: z.boolean().default(true),
+      /**
+       * Vault 根目录下的元文件：它们会被注入 Agent 的系统提示词或决定协作规则，
+       * 通用写入工具（oak_note_write / update / move / delete）一律拒绝修改，
+       * 只能经专用工具（oak_conventions、oak_questions 等）或用户在 Obsidian 中编辑。
+       */
+      protectedFiles: z.array(z.string()).default(["AGENTS.md", "CLAUDE.md", "Writing_Spec.md"]),
     })
     .default({}),
   backend: z

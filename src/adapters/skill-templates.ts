@@ -67,9 +67,9 @@ export function buildCanonicalSkills(
 
 ## 一、 执行步骤
 
-1. **查重**：调用 \`oak_vault_search\`（\`domain: "dev"\`）。
+1. **查重**：调用 \`oak_vault_search\`（\`domain: "dev"\`）。命中同主题旧卡时，优先用 \`oak_note_update\` 补充旧卡，不要再新建一张；\`oak_card_create\` 返回的 \`similarCards\` 也是同样的提示。
 2. **提炼并脱敏**：从会话提取真实报错、改前 vs 改后的核心代码（去掉业务私有函数名与真实密钥，浓缩为 15 行内最小示例）和底层机制。
-3. **落盘**：调用 \`oak_card_create\`，传 \`domain: "dev"\`，\`kind\` 三选一（\`troubleshooting\` / \`pattern\` / \`mechanism\`），结构化字段为 \`title\`、\`tldr\`、\`scenario\`、\`solution\`、\`boundaries\`（可选 \`rationale\`、\`verification\`、\`stack\`、\`tags\`、\`links\`），或直接传完整 \`rawMarkdown\`。工具会校验标题结构、拦截泄露密钥并自动补全库内 \`[[双链]]\`。
+3. **落盘**：调用 \`oak_card_create\`，传 \`domain: "dev"\`，\`kind\` 三选一（\`troubleshooting\` / \`pattern\` / \`mechanism\`），结构化字段为 \`title\`、\`tldr\`、\`scenario\`、\`solution\`、\`boundaries\`（可选 \`rationale\`、\`verification\`、\`stack\`、\`source\`（来源会话或提交）、\`confidence\`（high / medium / low，没验证过选 low）、\`tags\`、\`links\`）；做过方案取舍时，把放弃的备选方案和理由写进 \`boundaries\`；也可以直接传完整 \`rawMarkdown\`。工具会校验标题结构、拦截泄露密钥并自动补全库内 \`[[双链]]\`。
 
 ## 二、 卡片结构
 
@@ -107,8 +107,8 @@ ${cardFallbackNote}`,
 
 ## 一、 执行步骤
 
-1. **查重**：调用 \`oak_vault_search\`（\`domain: "work"\`）。
-2. **落盘**：调用 \`oak_card_create\`，传 \`domain: "work"\`，\`kind\` 四选一（\`sop\` / \`communication\` / \`retro\` / \`efficiency\`），字段同 dev 卡：\`title\`、\`tldr\`、\`scenario\`（开什么会、面对谁、出现什么信号）、\`solution\`（步骤与可直接照用的话术 / 检查项）、\`boundaries\`（例外情况）、可选 \`verification\`。即使会话运行在远程 Ubuntu，也会写入本机 Obsidian。
+1. **查重**：调用 \`oak_vault_search\`（\`domain: "work"\`）。命中同主题旧卡时，优先用 \`oak_note_update\` 补充旧卡，不要再新建一张；\`oak_card_create\` 返回的 \`similarCards\` 也是同样的提示。
+2. **落盘**：调用 \`oak_card_create\`，传 \`domain: "work"\`，\`kind\` 四选一（\`sop\` / \`communication\` / \`retro\` / \`efficiency\`），字段同 dev 卡：\`title\`、\`tldr\`、\`scenario\`（开什么会、面对谁、出现什么信号）、\`solution\`（步骤与可直接照用的话术 / 检查项）、\`boundaries\`（例外情况）、可选 \`verification\`、\`source\`、\`confidence\`。即使会话运行在远程 Ubuntu，也会写入本机 Obsidian。
 
 ## 二、 卡片结构
 

@@ -12,7 +12,7 @@ import {
 } from "../config/loader.js";
 import type { ObsidianBackend } from "../backends/index.js";
 import { VaultSecurityGuard } from "../security/guard.js";
-import { parseMarkdownNote } from "./markdown.js";
+import { buildQueryGroups, getNoteMeta, groupHitRatio } from "./note-index.js";
 import {
   buildDefaultWritingSpecMarkdown,
   getLedgerRelPaths,
@@ -28,58 +28,58 @@ export interface VaultSearchHit {
   score: number;
 }
 
+export interface SearchVaultNotesOptions {
+  domain?: string;
+  limit?: number;
+  /** 不参与检索的目录（如归档区、模板区），相对 Vault 根目录 */
+  excludeDirs?: string[];
+}
+
 export async function searchVaultNotes(
   backend: ObsidianBackend,
   query: string,
-  options?: { domain?: string; limit?: number }
+  options?: SearchVaultNotesOptions
 ): Promise<VaultSearchHit[]> {
-  const q = query.trim().toLowerCase();
-  const terms = q.split(/\s+/).filter(Boolean);
+  const groups = buildQueryGroups(query);
   const files = await backend.listMarkdownFiles();
+  const excluded = (options?.excludeDirs ?? [])
+    .map((dir) => dir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase())
+    .filter(Boolean);
   const hits: VaultSearchHit[] = [];
 
   for (const relPosixPath of files) {
-    let raw: string;
+    const lowerRel = relPosixPath.toLowerCase();
+    if (excluded.some((dir) => lowerRel === dir || lowerRel.startsWith(`${dir}/`))) continue;
+
+    let meta;
     try {
-      raw = await backend.readNote(relPosixPath);
+      meta = await getNoteMeta(backend, relPosixPath);
     } catch {
       continue;
     }
-
-    const { frontmatter, body } = parseMarkdownNote(raw);
-    if (options?.domain && frontmatter.domain !== options.domain) {
-      continue;
-    }
-
-    const h1 = body.match(/^#\s+(.+)$/m)?.[1]?.trim();
-    const title = h1 || path.basename(relPosixPath, ".md");
-    const tldr = typeof frontmatter.tldr === "string" ? frontmatter.tldr : typeof frontmatter.focus === "string" ? frontmatter.focus : undefined;
-    const tagsStr = Array.isArray(frontmatter.tags) ? frontmatter.tags.join(" ") : "";
+    if (!meta) continue;
+    if (options?.domain && meta.domain !== options.domain) continue;
 
     let score = 0;
-    if (terms.length === 0) {
+    if (groups.length === 0) {
       score = 1;
     } else {
-      const titleLower = title.toLowerCase();
-      const tldrLower = (tldr ?? "").toLowerCase();
-      const tagsLower = tagsStr.toLowerCase();
-      const bodyLower = body.toLowerCase();
-
-      for (const term of terms) {
-        if (titleLower.includes(term)) score += 10;
-        if (tagsLower.includes(term)) score += 6;
-        if (tldrLower.includes(term)) score += 5;
-        if (bodyLower.includes(term)) score += 2;
+      for (const group of groups) {
+        score += 10 * groupHitRatio(group, meta.titleLower);
+        score += 6 * groupHitRatio(group, meta.tagsLower);
+        score += 5 * groupHitRatio(group, meta.tldrLower);
+        score += 2 * groupHitRatio(group, meta.bodyLower);
       }
+      score = Math.round(score * 10) / 10;
     }
 
     if (score > 0) {
       hits.push({
         relPosixPath,
-        title,
-        domain: typeof frontmatter.domain === "string" ? frontmatter.domain : undefined,
-        kind: typeof frontmatter.kind === "string" ? frontmatter.kind : typeof frontmatter.type === "string" ? frontmatter.type : undefined,
-        tldr,
+        title: meta.title,
+        domain: meta.domain,
+        kind: meta.kind,
+        tldr: meta.tldr,
         score,
       });
     }
@@ -101,8 +101,8 @@ const WORK_OS_BASE_YAML = `views:
       - kind
       - tldr
       - created
-  - type: kanban
-    name: 经验分类看板
+  - type: table
+    name: 经验分类看板（按 kind 分组）
     filters:
       and:
         - 'domain != ""'
@@ -139,6 +139,7 @@ const VAULT_GITIGNORE = `.obsidian/workspace.json
 .smart-env/
 .smtcmp_vector_db*
 .copilot-index/
+.*.oak-tmp-*
 .obsidian/plugins/obsidian-local-rest-api/data.json
 .obsidian/plugins/copilot/data.json
 .obsidian/plugins/obsidian-yolo/data.json

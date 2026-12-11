@@ -31,7 +31,8 @@ import {
   updateDailyMeta,
   type DailyNoteSnapshot,
 } from "../core/daily.js";
-import { formatLocalDate, parseMarkdownNote, serializeMarkdownNote } from "../core/markdown.js";
+import { formatLocalDate, parseMarkdownNote, patchMarkdownFrontmatter, serializeMarkdownNote } from "../core/markdown.js";
+import { modifyNote } from "../core/modify.js";
 import { deleteVaultNote, listVaultNotes } from "../core/notes.js";
 import {
   addDocFeedback,
@@ -262,12 +263,28 @@ export function readNightlyPluginState(configPath: string): OakNightlyPluginStat
   }
 }
 
+/** 先写临时文件再改名：进程中途退出不会留下写了一半的状态文件。 */
+function writeJsonFileAtomic(filePath: string, value: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+    throw error;
+  }
+}
+
 export function writeNightlyPluginState(configPath: string, patch: Partial<OakNightlyPluginState>): OakNightlyPluginState {
   const filePath = getNightlyStatePath(configPath);
   const prev = readNightlyPluginState(configPath);
   const next: OakNightlyPluginState = { ...prev, ...patch };
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  writeJsonFileAtomic(filePath, next);
   return next;
 }
 
@@ -278,8 +295,7 @@ export function markNightlyCompleted(configPath: string, now: Date = new Date())
   const lastCompletedAt = now.toISOString();
   const next: OakNightlyPluginState = { ...prev, lastCompletedAt };
   delete next.lastError;
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  writeJsonFileAtomic(filePath, next);
   return lastCompletedAt;
 }
 
@@ -1035,8 +1051,7 @@ function readVaultReviewState(vaultAbsPath: string): Record<string, number> {
 
 function writeVaultReviewState(vaultAbsPath: string, state: Record<string, number>): void {
   const filePath = path.join(vaultAbsPath, REVIEW_STATE_REL_PATH);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  writeJsonFileAtomic(filePath, state);
 }
 
 function isNoteReviewedAtMtime(
@@ -1473,16 +1488,14 @@ async function promoteDraftCard(
 ): Promise<{ fromRelPosixPath: string; toRelPosixPath: string; status: string }> {
   const { backend } = await resolveBackend(config, guard);
   const normalized = relPosixPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!(await backend.exists(normalized))) {
-    throw new Error(`未找到草稿笔记: ${normalized}`);
-  }
-  const raw = await backend.readNote(normalized);
-  const parsed = parseMarkdownNote(raw);
-  parsed.frontmatter.status = "verified";
-
-  const updatedMd = serializeMarkdownNote(parsed.frontmatter, parsed.body);
-  guard.assertContentSafeForWrite(updatedMd, { allowProcessNotes: false });
-  await backend.writeNote(normalized, updatedMd);
+  guard.assertCanWrite(normalized);
+  // 只改 status / last_reviewed 两个字段，其余 frontmatter（顺序、注释）与正文原样保留
+  await modifyNote(backend, normalized, (raw) => {
+    if (raw === undefined) throw new Error(`未找到草稿笔记: ${normalized}`);
+    const updatedMd = patchMarkdownFrontmatter(raw, { status: "verified", last_reviewed: formatLocalDate() });
+    guard.assertContentSafeForWrite(updatedMd, { allowProcessNotes: false });
+    return { content: updatedMd === raw ? undefined : updatedMd, result: undefined };
+  });
   return {
     fromRelPosixPath: normalized,
     toRelPosixPath: normalized,
@@ -1546,8 +1559,9 @@ export async function dispatchOakPanelAction(
             }
           }
         } else {
-          if (typeof payload.uri !== "string" || !payload.uri.startsWith("obsidian://") || /[\p{Cc}\u2028\u2029]/u.test(payload.uri)) {
-            return { status: 400, body: { error: "uri 必须以 obsidian:// 开头且不能包含控制字符" } };
+          // 只放行 obsidian://open?...：其他 obsidian:// 动作（如社区插件注册的命令类 URI）不应由面板触发
+          if (typeof payload.uri !== "string" || !/^obsidian:\/\/open\?/i.test(payload.uri) || /[\p{Cc}\u2028\u2029]/u.test(payload.uri)) {
+            return { status: 400, body: { error: "uri 必须以 obsidian://open? 开头且不能包含控制字符" } };
           }
           uri = payload.uri;
         }
@@ -1615,7 +1629,8 @@ export async function dispatchOakPanelAction(
         const loaded = loadOrBootstrapConfig(configPath);
         const guard = new VaultSecurityGuard(loaded.config);
         const { backend } = await resolveBackend(loaded.config, guard);
-        const daily = await toggleDailyTodo(loaded.config, guard, backend, { date, index, checked });
+        const text = typeof payload.text === "string" ? payload.text : undefined;
+        const daily = await toggleDailyTodo(loaded.config, guard, backend, { date, index, checked, text });
         return { status: 200, body: { ok: true, daily } };
       }
 
@@ -1636,7 +1651,8 @@ export async function dispatchOakPanelAction(
         const loaded = loadOrBootstrapConfig(configPath);
         const guard = new VaultSecurityGuard(loaded.config);
         const { backend } = await resolveBackend(loaded.config, guard);
-        const daily = await removeDailyTodo(loaded.config, guard, backend, { date, index });
+        const text = typeof payload.text === "string" ? payload.text : undefined;
+        const daily = await removeDailyTodo(loaded.config, guard, backend, { date, index, text });
         return { status: 200, body: { ok: true, daily } };
       }
 
@@ -2510,6 +2526,52 @@ export async function dispatchOakPanelAction(
   }
 }
 
+/** 允许走 GET 的只读动作；其余动作（写文件、改配置、启动任务）必须用 POST。 */
+const READ_ONLY_GET_ACTIONS = new Set(["status", "dispatchTasksStatus", "noteRead", "noteSearch"]);
+
+/**
+ * 面板 API 只服务 DSH 自己的前端，浏览器里的其他网页不应能驱动它（CSRF / 跨站请求）：
+ * - 跨站请求（Sec-Fetch-Site: cross-site，或 Origin 的主机与 Host 不一致）直接拒绝；
+ * - POST 必须是 application/json，这会让跨站表单和 text/plain 简单请求失效；
+ * - GET 只放行只读动作。
+ * 返回拒绝原因；通过时返回 undefined。
+ */
+export function rejectUntrustedPanelRequest(
+  method: string,
+  getHeader: (name: string) => string | null | undefined,
+  action: string | undefined
+): { status: number; error: string } | undefined {
+  if ((getHeader("sec-fetch-site") ?? "").toLowerCase() === "cross-site") {
+    return { status: 403, error: "拒绝跨站请求" };
+  }
+  const origin = getHeader("origin");
+  const host = getHeader("host");
+  if (origin && origin !== "null" && host) {
+    try {
+      const originUrl = new URL(origin);
+      if ((originUrl.protocol === "http:" || originUrl.protocol === "https:") && originUrl.host !== host) {
+        return { status: 403, error: "拒绝来源与服务地址不一致的请求" };
+      }
+    } catch {
+      return { status: 403, error: "Origin 头无效" };
+    }
+  }
+  if (method === "POST" && !/^application\/json\b/i.test(getHeader("content-type") ?? "")) {
+    return { status: 415, error: "POST 请求必须使用 Content-Type: application/json" };
+  }
+  if (method === "GET" && action !== undefined && !READ_ONLY_GET_ACTIONS.has(action)) {
+    return { status: 405, error: `动作 ${action} 不允许使用 GET，请改用 POST` };
+  }
+  return undefined;
+}
+
+/** 面板前端从不传 configPath；HTTP 入口一律丢弃它，避免请求方把后端指到任意配置文件。 */
+function sanitizePanelPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  if (process.env.OAK_ALLOW_TOOL_OVERRIDES === "1" || !("configPath" in payload)) return payload;
+  const { configPath: _ignored, ...rest } = payload;
+  return rest;
+}
+
 export function createOakFetchHandler(ctx: any): (request: Request) => Promise<Response> {
   return async (request: Request): Promise<Response> => {
     const jsonResponse = (status: number, body: unknown) =>
@@ -2526,19 +2588,23 @@ export function createOakFetchHandler(ctx: any): (request: Request) => Promise<R
       const url = new URL(request.url, "http://127.0.0.1");
       if (method === "GET") {
         const action = url.searchParams.get("action") || "status";
+        const rejected = rejectUntrustedPanelRequest(method, (name) => request.headers.get(name), action);
+        if (rejected) return jsonResponse(rejected.status, { error: rejected.error });
         const payload: Record<string, unknown> = {};
         for (const [k, v] of url.searchParams.entries()) {
           payload[k] = v;
         }
-        const res = await dispatchOakPanelAction(ctx, action, payload);
+        const res = await dispatchOakPanelAction(ctx, action, sanitizePanelPayload(payload));
         return jsonResponse(res.status, res.body);
       }
 
       if (method === "POST") {
+        const rejected = rejectUntrustedPanelRequest(method, (name) => request.headers.get(name), undefined);
+        if (rejected) return jsonResponse(rejected.status, { error: rejected.error });
         const text = await request.text();
         const parsed = (text ? JSON.parse(text) : {}) as Record<string, unknown>;
         const action = typeof parsed.action === "string" && parsed.action ? parsed.action : "status";
-        const res = await dispatchOakPanelAction(ctx, action, parsed);
+        const res = await dispatchOakPanelAction(ctx, action, sanitizePanelPayload(parsed));
         return jsonResponse(res.status, res.body);
       }
 
@@ -2568,18 +2634,32 @@ export function createOakHttpHandler(
     try {
       const method = (req.method || "GET").toUpperCase();
       const url = new URL(req.url || OAK_API_PATH, "http://127.0.0.1");
+      const getHeader = (name: string) => {
+        const value = req.headers[name.toLowerCase()];
+        return Array.isArray(value) ? value[0] : value;
+      };
       if (method === "GET") {
         const action = url.searchParams.get("action") || "status";
+        const rejected = rejectUntrustedPanelRequest(method, getHeader, action);
+        if (rejected) {
+          sendJson(res, rejected.status, { error: rejected.error });
+          return;
+        }
         const payload: Record<string, unknown> = {};
         for (const [k, v] of url.searchParams.entries()) {
           payload[k] = v;
         }
-        const out = await dispatchOakPanelAction(ctx, action, payload);
+        const out = await dispatchOakPanelAction(ctx, action, sanitizePanelPayload(payload));
         sendJson(res, out.status, out.body);
         return;
       }
 
       if (method === "POST") {
+        const rejected = rejectUntrustedPanelRequest(method, getHeader, undefined);
+        if (rejected) {
+          sendJson(res, rejected.status, { error: rejected.error });
+          return;
+        }
         const chunks: Buffer[] = [];
         for await (const chunk of req) {
           chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -2587,7 +2667,7 @@ export function createOakHttpHandler(
         const raw = Buffer.concat(chunks).toString("utf8");
         const parsed = (raw ? JSON.parse(raw) : {}) as Record<string, unknown>;
         const action = typeof parsed.action === "string" && parsed.action ? parsed.action : "status";
-        const out = await dispatchOakPanelAction(ctx, action, parsed);
+        const out = await dispatchOakPanelAction(ctx, action, sanitizePanelPayload(parsed));
         sendJson(res, out.status, out.body);
         return;
       }

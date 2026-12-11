@@ -2,12 +2,18 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import { expandHome } from "../config/loader.js";
+import { COLLABORATION_LEDGER_BASENAMES } from "../core/collaboration.js";
 
 const SECRET_PATTERNS: Array<{ name: string; regex: RegExp }> = [
   { name: "OpenAI / DeepSeek / Generic sk- API Key", regex: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: "AWS Access Key ID", regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: "GitHub Personal Access Token", regex: /\bgh[pousr]_[A-Za-z0-9]{30,}\b/ },
   { name: "PEM Private Key", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+  { name: "Slack Token", regex: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
+  { name: "Google API Key", regex: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+  { name: "npm Access Token", regex: /\bnpm_[A-Za-z0-9]{36}\b/ },
+  { name: "JSON Web Token (JWT)", regex: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/ },
+  { name: "HTTP Authorization Bearer 凭据", regex: /\bAuthorization:\s*Bearer\s+(?!<|\$|\{|your|xxx)[A-Za-z0-9._~+/=-]{24,}/i },
 ];
 
 export interface ContentInspectionResult {
@@ -98,6 +104,31 @@ export class VaultSecurityGuard {
       throw new Error(`软链接越界拦截: "${vaultRelativePath}" 指向了知识库外部目录`);
     }
     return path.join(relative, path.relative(cursor, absPath)).split(path.sep).join("/");
+  }
+
+  /** 受保护的元文件：Vault 根目录的 protectedFiles，以及协作台账（任意目录下的同名文件）。 */
+  public isProtectedSystemFile(relPosixPath: string): boolean {
+    const normalized = relPosixPath.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase();
+    if (this.config.security.protectedFiles.some((name) => name.replace(/\\/g, "/").replace(/^\/+/, "").toLowerCase() === normalized)) {
+      return true;
+    }
+    const base = path.posix.basename(normalized);
+    return [...COLLABORATION_LEDGER_BASENAMES].some((ledger) => ledger.toLowerCase() === base);
+  }
+
+  /**
+   * 通用写入入口（oak_note_write / update / move / delete）使用：在常规读写权限之外，
+   * 额外拒绝修改受保护的元文件，防止提示词注入把指令持久化进 AGENTS.md / Writing_Spec.md。
+   */
+  public assertCanModifyGeneral(vaultRelativePath: string): { absPath: string; relPosixPath: string } {
+    const resolved = this.assertCanWrite(vaultRelativePath);
+    if (this.isProtectedSystemFile(resolved.relPosixPath)) {
+      throw new Error(
+        `受保护元文件拦截: "${resolved.relPosixPath}" 会影响 Agent 的系统提示词或协作规则，` +
+          "请使用 oak_conventions / oak_questions / oak_feedback 等专用工具，或由用户在 Obsidian 中直接编辑"
+      );
+    }
+    return resolved;
   }
 
   public isReadableRelPath(relPosixPath: string): boolean {

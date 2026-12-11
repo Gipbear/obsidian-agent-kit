@@ -89,6 +89,19 @@ function asOptionalString(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 }
 
+/**
+ * 模型可调用的工具默认不允许改变安全配置的来源：`configPath` / `force` 这类参数只有在宿主显式设置
+ * 环境变量 OAK_ALLOW_TOOL_OVERRIDES=1（例如测试、脚本化运维）时才生效，否则一律忽略并使用默认配置。
+ * 这样即使模型自己写了一份把 denyDirs 置空的 config.yaml，也无法让工具改用它。
+ */
+export function toolOverridesAllowed(): boolean {
+  return process.env.OAK_ALLOW_TOOL_OVERRIDES === "1";
+}
+
+function toolConfigPath(rawArgs: Record<string, unknown> | undefined): string | undefined {
+  return toolOverridesAllowed() ? asOptionalString(rawArgs?.configPath) : undefined;
+}
+
 function asOptionalStringArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   const items = v.filter((x): x is string => typeof x === "string").map((s) => s.trim()).filter(Boolean);
@@ -116,7 +129,7 @@ export function apply(ctx: any): void {
     ctx.tools.register({
       ...def,
       async execute(rawArgs: Record<string, unknown> = {}, exec?: any) {
-        const explicit = asOptionalString(rawArgs?.configPath);
+        const explicit = toolConfigPath(rawArgs);
         const candidates = resolveConfigCandidates(explicit);
         const targetConfigPath = explicit
           ? candidates[0]
@@ -170,7 +183,7 @@ export function apply(ctx: any): void {
   registerTool({
     name: "oak_init",
     description:
-      "自动探测本机 Obsidian 已注册的知识库（obsidian.json），完成首次零配置初始化或切换目标 Vault，创建标准目录/模板/WorkOS.base 视图，并自动对齐 Obsidian 日记、模板与 Bases 核心插件配置。",
+      "自动探测本机 Obsidian 已注册的知识库（obsidian.json），完成首次零配置初始化（已有配置时只补齐缺失目录，不会改绑 Vault；切换 Vault 由用户在面板中操作），创建标准目录/模板/WorkOS.base 视图，并自动对齐 Obsidian 日记、模板与 Bases 核心插件配置。",
     presentCall: (args: Record<string, unknown> = {}) => {
       const vault = shortLabel(args.vaultPath);
       return presentGeneric("write", vault ? `初始化知识库: ${vault}` : "初始化 Obsidian 知识库");
@@ -185,26 +198,38 @@ export function apply(ctx: any): void {
         },
         force: {
           type: "boolean",
-          description: "可选：是否强制重写已有 config.yaml 与内置模板/视图（默认 false，无损增量补齐）",
+          description: "已弃用：模型调用时会被忽略，强制重写请由用户在面板中操作",
         },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 保存路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const targetConfigPath = resolveConfigCandidates(asOptionalString(rawArgs.configPath) ?? defaultCfgPath)[0];
+      const targetConfigPath = resolveConfigCandidates(toolConfigPath(rawArgs) ?? defaultCfgPath)[0];
+      const overrides = toolOverridesAllowed();
       const explicitVault = asOptionalString(rawArgs.vaultPath);
-      const force = Boolean(rawArgs.force);
+      const force = overrides && Boolean(rawArgs.force);
       const discoveredVaults = discoverSystemObsidianVaults();
+      const configExists = fs.existsSync(targetConfigPath);
 
-      if (!force && !explicitVault && fs.existsSync(targetConfigPath)) {
+      // 已有配置时，模型无权改绑 Vault 或强制重写模板：这类操作只能由用户在 DSH 面板里完成。
+      if (configExists && (!overrides || (!force && !explicitVault))) {
         const loaded = loadOrBootstrapConfig(targetConfigPath);
         const guard = new VaultSecurityGuard(loaded.config);
         const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force: false });
+        const ignored = [
+          ...(explicitVault ? ["vaultPath"] : []),
+          ...(rawArgs.force ? ["force"] : []),
+        ];
         return JSON.stringify(
           {
             initialized: true,
             reusedExistingConfig: true,
+            ...(ignored.length > 0 && !overrides
+              ? {
+                  ignoredArguments: ignored,
+                  notice: "已存在配置，已忽略 vaultPath / force。切换 Vault 或重写模板请让用户在 DSH「插件 → obsidian-agent-kit」面板中操作。",
+                }
+              : {}),
             configPath: loaded.configPath,
             vaultPath: loaded.resolvedVaultPath,
             ...scaffolded,
@@ -288,18 +313,19 @@ export function apply(ctx: any): void {
         boundaries: { type: "string", description: "「边界与坑」：适用前提、不适用情况与易错点" },
         verification: { type: "string", description: "可选：「来源与验证」，写来源与验证方式；未验证写“待验证”" },
         stack: { type: "array", items: { type: "string" }, description: "涉及的技术栈列表（dev 卡片可选）" },
+        source: { type: "string", description: "可选：知识来源（会话日期、提交号、文档链接），写入 frontmatter source，便于日后追溯" },
+        confidence: { type: "string", enum: ["high", "medium", "low"], description: "可选：把握程度，写入 frontmatter confidence；没验证过选 low" },
         tags: { type: "array", items: { type: "string" }, description: "标签列表（最多5个）" },
         links: { type: "array", items: { type: "string" }, description: "手动指定的关联卡片标题列表" },
         rawMarkdown: { type: "string", description: "可选：直接传入完整包含 6 个固定标题与 YAML Frontmatter 的 Markdown 原文" },
         overwrite: { type: "boolean", description: "若同名卡片已存在是否允许覆盖（默认 false）" },
         strict: { type: "boolean", description: "是否对命中官腔黑名单直接硬拦截报错（默认 false）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
       const domain = rawArgs.domain === "work" ? "work" : ("dev" as CardDomain);
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -336,6 +362,10 @@ export function apply(ctx: any): void {
           boundaries,
           verification: asOptionalString(rawArgs.verification),
           stack: asOptionalStringArray(rawArgs.stack),
+          source: asOptionalString(rawArgs.source),
+          confidence: ["high", "medium", "low"].includes(String(rawArgs.confidence))
+            ? (rawArgs.confidence as "high" | "medium" | "low")
+            : undefined,
           tags: asOptionalStringArray(rawArgs.tags),
           relatedLinks: asOptionalStringArray(rawArgs.links),
           strictStyle: Boolean(rawArgs.strict),
@@ -378,12 +408,11 @@ export function apply(ctx: any): void {
           type: "boolean",
           description: "仅每晚复盘（nightly-review）收尾时传 true：只追加待办，成功后记录完成时间并提交 Vault Git 变更",
         },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const result = await appendDailyLog(loaded.config, guard, backend, {
@@ -485,19 +514,19 @@ export function apply(ctx: any): void {
         domain: { type: "string", enum: ["dev", "work"], description: "可选：限定 dev 或 work 卡片" },
         limit: { type: "number", description: "返回条数上限（默认 8）" },
         readTopHit: { type: "boolean", description: "是否同时返回第一条命中笔记的完整 Markdown 正文" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
       const query = typeof rawArgs.query === "string" ? rawArgs.query : "";
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const limit = typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit) ? rawArgs.limit : 8;
       const hits = await searchVaultNotes(backend, query, {
         domain: asOptionalString(rawArgs.domain),
         limit,
+        excludeDirs: [loaded.config.vault.dirs.archive, loaded.config.vault.dirs.templates],
       });
 
       let topHitContent: string | undefined;
@@ -523,12 +552,11 @@ export function apply(ctx: any): void {
       properties: {
         dir: { type: "string", description: "可选：限定子目录前缀（例如 '40_AI_Drafts/Dev' 或 '30_Projects'）" },
         limit: { type: "number", description: "可选：返回数量上限（默认 200）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const limit = typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit) ? rawArgs.limit : 200;
@@ -554,7 +582,6 @@ export function apply(ctx: any): void {
       required: ["path"],
       properties: {
         path: { type: "string", description: "相对于 Vault 根目录的路径（如 '20_Permanent/xxx.md' 或 '40_AI_Drafts/Dev/xxx.md'）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
@@ -563,7 +590,7 @@ export function apply(ctx: any): void {
       if (!notePath) {
         throw new Error("oak_note_read 必须提供非空的 path");
       }
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await readVaultNote(guard, backend, notePath);
@@ -588,7 +615,6 @@ export function apply(ctx: any): void {
         content: { type: "string", description: "完整的 Markdown 笔记内容" },
         overwrite: { type: "boolean", description: "若目标笔记已存在是否允许全文覆盖（默认 false）" },
         strict: { type: "boolean", description: "是否启用严格官腔黑名单拦截（默认 false）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
@@ -598,7 +624,7 @@ export function apply(ctx: any): void {
       if (!notePath || content === undefined) {
         throw new Error("oak_note_write 必须提供 path 与 content");
       }
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await writeVaultNote(guard, backend, {
@@ -636,7 +662,6 @@ export function apply(ctx: any): void {
         content: { type: "string", description: "mode 为 append / prepend / overwrite 时必填的新增或完整 Markdown 文本" },
         heading: { type: "string", description: "mode='append' 时可选：追加到指定章节标题末尾（如 '## 进展'，不存在时自动新建该章节）" },
         strict: { type: "boolean", description: "是否启用严格官腔黑名单拦截（默认 false）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
@@ -646,7 +671,7 @@ export function apply(ctx: any): void {
       if (!notePath || !mode) {
         throw new Error("oak_note_update 必须提供 path 与 mode");
       }
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await updateVaultNote(guard, backend, {
@@ -680,7 +705,6 @@ export function apply(ctx: any): void {
         fromPath: { type: "string", description: "原笔记相对路径" },
         toPath: { type: "string", description: "目标笔记相对路径" },
         overwrite: { type: "boolean", description: "目标路径已存在时是否允许覆盖（默认 false）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
@@ -690,7 +714,7 @@ export function apply(ctx: any): void {
       if (!fromPath || !toPath) {
         throw new Error("oak_note_move 必须同时提供 fromPath 与 toPath");
       }
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await moveVaultNote(guard, backend, {
@@ -720,7 +744,6 @@ export function apply(ctx: any): void {
           type: "boolean",
           description: "是否彻底物理删除而不留归档副本（默认 false，推荐仅在用户明确要求物理删除时设为 true）",
         },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
@@ -729,7 +752,7 @@ export function apply(ctx: any): void {
       if (!notePath) {
         throw new Error("oak_note_delete 必须提供 path");
       }
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
       const res = await deleteVaultNote(loaded.config, guard, backend, {
@@ -748,14 +771,13 @@ export function apply(ctx: any): void {
       type: "object",
       additionalProperties: false,
       properties: {
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
-      const { backend, statuses } = await resolveBackend(loaded.config, guard);
+      const { backend, statuses } = await resolveBackend(loaded.config, guard, { fresh: true });
       return JSON.stringify(
         {
           configPath: loaded.configPath,
@@ -814,13 +836,12 @@ export function apply(ctx: any): void {
         reply: { type: "string", description: "用户的拍板结论或回复内容" },
         resolve: { type: "boolean", description: "reply 时是否同时标为已解决（默认 true）" },
         source: { type: "string", enum: ["ai", "user"], description: "提问来源（默认 ai）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
       const action = asOptionalString(rawArgs.action) ?? "list";
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -920,13 +941,12 @@ export function apply(ctx: any): void {
         },
         id: { type: "string", description: "建议 ID（如 F-20261207-01；mark_applied/reopen/remove 必填）" },
         resolution: { type: "string", description: "可选：mark_applied 时简述如何修改了目标文档" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
       const action = asOptionalString(rawArgs.action) ?? "list";
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
 
@@ -1023,13 +1043,12 @@ export function apply(ctx: any): void {
         },
         source: { type: "string", description: "可选：来源标记（如 session:2026-12-08 / feedback:F-...）" },
         id: { type: "string", description: "规范条目 ID（如 S-20261208-01；update/remove 必填）" },
-        configPath: { type: "string", description: "可选：显式指定 config.yaml 路径" },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
     async execute(rawArgs: Record<string, unknown> = {}) {
       const action = asOptionalString(rawArgs.action) ?? "list";
-      const loaded = loadOrBootstrapConfig(asOptionalString(rawArgs.configPath));
+      const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
 

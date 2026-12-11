@@ -10,8 +10,8 @@ views:
       - kind
       - tldr
       - created
-  - type: kanban
-    name: 经验分类看板
+  - type: table
+    name: 经验分类看板（按 kind 分组）
     filters:
       and:
         - 'domain != ""'

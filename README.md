@@ -96,6 +96,25 @@ node ./bin/oak.js doctor
 
 ---
 
+## 安全与数据保护约定
+
+- **日记不丢内容**：`oak daily append` 与面板操作只改动对应板块的目标行，你手写的板块、段落、YAML 注释和嵌套列表会原样保留；勾选 / 删除待办会校验文本，日记在 Obsidian 里被改过时会拒绝并提示刷新，不会误改别的行。
+- **并发写入保护**：读-改-写期间如果笔记被 Obsidian 或其他工具改动，会基于最新内容重算后再写，多次冲突则放弃并报错，不覆盖你的修改。
+- **受保护元文件**：`Writing_Spec.md`（会注入系统提示词）与 `Pending_Questions.md` / `Doc_Feedback.md` 等协作台账，只能通过 `oak_conventions` / `oak_questions` / `oak_feedback` 或在 Obsidian 里手动编辑；`oak_note_write` / `update` / `move` / `delete` 会拦截。可在 `security.protectedFiles` 追加自定义路径。
+- **工具参数不可改绑 Vault**：模型传入的 `configPath`、`force`、`oak_init` 的 Vault 切换默认被忽略，切换 Vault 请在插件面板操作。仅测试 / 自动化场景可设置环境变量 `OAK_ALLOW_TOOL_OVERRIDES=1` 开启。
+- **面板 HTTP 接口**：拒绝跨站请求与 Origin 不一致的请求，写操作必须 `POST` + `application/json`，`GET` 只开放只读动作。
+- **改名同步双链**：`oak_note_move` 会把其他笔记里指向旧名字的 `[[链接]]`（含别名与 `#小节` 写法）一并改到新名字。
+- **通道状态如实显示**：`auto` 模式只会选择 Local REST API 或文件系统；`obsidian-cli` 通道只是文件系统的别名，不再被误报为“经 CLI 写入”。
+
+## 知识管理约定
+
+- `oak card create` 返回 `similarCards`：同领域已有相似卡片时，优先用 `oak_note_update` 补充旧卡，避免重复建卡。
+- 卡片 frontmatter 支持 `source`（来源）与 `confidence`（`high` / `medium` / `low`）；修改卡片时自动刷新 `updated`。
+- 搜索对中文使用二字切分打分，并默认跳过归档与模板目录。
+- 健康度新增「待复审」：已转正（`status: verified`）且超过 180 天未复核（取 `last_reviewed` → `updated` → `created` → 文件修改时间）的卡片会在面板里列出。
+
+---
+
 ## 开发与测试
 
 ```bash

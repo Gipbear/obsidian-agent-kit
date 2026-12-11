@@ -804,18 +804,21 @@ export function ObsidianPanel({
     }
   };
 
-  const handleToggleTodo = async (index: number, checked: boolean) => {
+  const handleToggleTodo = async (index: number, checked: boolean, text?: string) => {
     setBusy(true);
     setBanner(null);
     try {
       const res = await oakClientApi.toggleTodo({
         date: selectedDate || undefined,
         index,
+        text,
         checked,
       });
       applyUpdatedDaily(res.daily);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      // 日记可能已在 Obsidian 中改动：静默刷新数据（保留错误提示），让面板回到最新状态
+      void oakClientApi.getStatus(selectedDate || undefined).then(applyIncomingSnapshot, () => undefined);
     } finally {
       setBusy(false);
     }
@@ -840,17 +843,19 @@ export function ObsidianPanel({
     }
   };
 
-  const handleRemoveTodo = async (index: number) => {
+  const handleRemoveTodo = async (index: number, text?: string) => {
     setBusy(true);
     setBanner(null);
     try {
       const res = await oakClientApi.removeTodo({
         date: selectedDate || undefined,
         index,
+        text,
       });
       applyUpdatedDaily(res.daily);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      void oakClientApi.getStatus(selectedDate || undefined).then(applyIncomingSnapshot, () => undefined);
     } finally {
       setBusy(false);
     }
@@ -2295,8 +2300,13 @@ export function ObsidianPanel({
               const brokenLinks = health.brokenLinks ?? [];
               const orphans = health.orphans ?? [];
               const staleDrafts = health.staleDrafts ?? [];
+              const reviewDue = health.reviewDue ?? [];
+              const reviewDueCount = health.reviewDueCount ?? 0;
               const hasHealthIssues =
-                health.orphanCount > 0 || health.brokenLinkCount > 0 || health.staleDraftCount > 0;
+                health.orphanCount > 0 ||
+                health.brokenLinkCount > 0 ||
+                health.staleDraftCount > 0 ||
+                reviewDueCount > 0;
               const scoreBadgeClass =
                 health.score >= 85 ? "oak-ui-badge oak-ui-badge-ok" : "oak-ui-badge oak-ui-badge-warn";
               const topTools = (usage.byTool ?? []).slice(0, 6);
@@ -2332,6 +2342,9 @@ export function ObsidianPanel({
                         <span>
                           陈旧草稿 <strong>{health.staleDraftCount}</strong>
                         </span>
+                        <span>
+                          待复审 <strong>{reviewDueCount}</strong>
+                        </span>
                       </div>
                       {showHealthDetails && hasHealthIssues ? (
                         <div className="oak-ui-health-details">
@@ -2349,6 +2362,9 @@ export function ObsidianPanel({
                           ) : null}
                           {staleDrafts.length > 0 ? (
                             <div>陈旧草稿（&gt;14天）：{staleDrafts.slice(0, 4).join("、")}</div>
+                          ) : null}
+                          {reviewDue.length > 0 ? (
+                            <div>已转正超 180 天未复核：{reviewDue.slice(0, 4).join("、")}</div>
                           ) : null}
                         </div>
                       ) : null}
@@ -2734,7 +2750,7 @@ export function ObsidianPanel({
                         checked={item.checked}
                         disabled={busy}
                         onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                          void handleToggleTodo(item.index, Boolean(e.target.checked))
+                          void handleToggleTodo(item.index, Boolean(e.target.checked), item.text)
                         }
                       />
                       <span className={`oak-ui-todo-text ${item.checked ? "oak-ui-todo-done" : ""}`}>
@@ -2745,7 +2761,7 @@ export function ObsidianPanel({
                         className="oak-ui-chip-del"
                         disabled={busy}
                         title="删除该条待办"
-                        onClick={() => void handleRemoveTodo(item.index)}
+                        onClick={() => void handleRemoveTodo(item.index, item.text)}
                       >
                         ×
                       </button>

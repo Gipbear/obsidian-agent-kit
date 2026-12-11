@@ -13,6 +13,9 @@ export interface OakVaultHealthReport {
   brokenLinkCount: number;
   staleDrafts: string[];
   staleDraftCount: number;
+  /** 已转正（verified）但超过复审周期未复核的卡片：知识会过期，需要有人确认“现在还对” */
+  reviewDue?: string[];
+  reviewDueCount?: number;
   score: number;
 }
 
@@ -26,6 +29,7 @@ export interface OakActivityHeatmapDay {
 
 const SYSTEM_NOTES = new Set(["agents.md", "writing_spec.md", "pending_questions.md", "doc_feedback.md"]);
 const STALE_DRAFT_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+const REVIEW_INTERVAL_MS = 180 * 24 * 60 * 60 * 1000;
 const MAX_EXAMPLES = 20;
 
 const pathKey = (value: string) => value.replace(/\\/g, "/").toLowerCase();
@@ -166,7 +170,8 @@ export function buildVaultActivityHeatmap(
 
     try {
       const { absPath } = guard.assertCanRead(relPath);
-      const { frontmatter } = readHealthMarkdown(fs.readFileSync(absPath, "utf8"));
+      const stat = fs.statSync(absPath);
+      const { frontmatter } = readIndexedNote(absPath, stat);
       if (daily) {
         daily.hasDaily = true;
         daily.highlight ||= frontmatter.highlight === true;
@@ -174,7 +179,7 @@ export function buildVaultActivityHeatmap(
       }
 
       const recordedDate = [frontmatter.created, frontmatter.date].find(isCalendarDate);
-      const mtimeDate = formatLocalDate(fs.statSync(absPath).mtime);
+      const mtimeDate = formatLocalDate(stat.mtime);
       // Prefer an in-window modification; fall back to the recorded date and count each file once.
       const day = byDate.get(mtimeDate) ?? (recordedDate ? byDate.get(recordedDate) : undefined);
       if (day) day.notes++;
@@ -185,16 +190,51 @@ export function buildVaultActivityHeatmap(
   return days;
 }
 
+/** 最近一次复核时间：优先 last_reviewed，其次 updated / created，都没有就用文件修改时间。 */
+function lastReviewTime(frontmatter: Record<string, unknown>, mtimeMs: number): number {
+  for (const key of ["last_reviewed", "updated", "created"]) {
+    const value = frontmatter[key];
+    const text = value instanceof Date ? formatLocalDate(value) : value;
+    if (isCalendarDate(text)) return new Date(`${text}T00:00:00`).getTime();
+  }
+  return mtimeMs;
+}
+
 function readAliases(frontmatter: Record<string, unknown>): string[] {
   return [frontmatter.aliases, frontmatter.alias]
     .flat()
     .filter((alias): alias is string => typeof alias === "string" && alias.trim() !== "");
 }
 
+interface IndexedNote {
+  mtimeMs: number;
+  size: number;
+  frontmatter: Record<string, unknown>;
+  targets: string[];
+}
+
+/**
+ * 面板每次刷新都会做健康检查和活跃热力图两次全库扫描。按 (路径, mtime, 大小) 缓存每篇笔记解析出的
+ * frontmatter 与 [[链接]]，两次扫描共用，且未改动的笔记不再重复读盘和解析 YAML。
+ */
+const noteIndexCache = new Map<string, IndexedNote>();
+const NOTE_INDEX_CACHE_LIMIT = 20_000;
+
+function readIndexedNote(absPath: string, stat: fs.Stats): IndexedNote {
+  const cached = noteIndexCache.get(absPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached;
+  const { frontmatter, body } = readHealthMarkdown(fs.readFileSync(absPath, "utf8"));
+  const entry: IndexedNote = { mtimeMs: stat.mtimeMs, size: stat.size, frontmatter, targets: [...wikiTargets(body)] };
+  if (noteIndexCache.size >= NOTE_INDEX_CACHE_LIMIT) noteIndexCache.clear();
+  noteIndexCache.set(absPath, entry);
+  return entry;
+}
+
 interface HealthNote {
   relPath: string;
   daily: boolean;
   stale: boolean;
+  reviewDue: boolean;
   targets: string[];
 }
 
@@ -221,15 +261,20 @@ export function inspectVaultHealth(
     if (markdown) {
       try {
         const { absPath } = guard.assertCanRead(relPath);
-        const { frontmatter, body } = readHealthMarkdown(fs.readFileSync(absPath, "utf8"));
+        const stat = fs.statSync(absPath);
+        const { frontmatter, targets } = readIndexedNote(absPath, stat);
         const isDraft = draftDirs.some((draftDir) => within(key, draftDir));
         const isVerified =
           typeof frontmatter.status === "string" && frontmatter.status.trim().toLowerCase() === "verified";
         notes.push({
           relPath,
           daily: dailyDirs.some((dailyDir) => within(key, dailyDir)),
-          stale: isDraft && !isVerified && now.getTime() - fs.statSync(absPath).mtimeMs > STALE_DRAFT_AGE_MS,
-          targets: [...wikiTargets(body)],
+          stale: isDraft && !isVerified && now.getTime() - stat.mtimeMs > STALE_DRAFT_AGE_MS,
+          reviewDue:
+            isDraft &&
+            isVerified &&
+            now.getTime() - lastReviewTime(frontmatter, stat.mtimeMs) > REVIEW_INTERVAL_MS,
+          targets,
         });
         for (const alias of readAliases(frontmatter)) {
           addTarget(targetsByAlias, pathKey(alias.trim()), relPath);
@@ -280,7 +325,10 @@ export function inspectVaultHealth(
   const ordinaryNotes = notes.filter((note) => !note.daily);
   const orphans = ordinaryNotes.filter((note) => !linkedNotes.has(note.relPath)).map((note) => note.relPath);
   const staleDrafts = notes.filter((note) => note.stale).map((note) => note.relPath);
-  const score = Math.max(0, 100 - 3 * brokenLinkCount - orphans.length - 2 * staleDrafts.length);
+  const reviewDue = notes.filter((note) => note.reviewDue).map((note) => note.relPath);
+  // 扣分按库规模折算：不足 100 篇时与绝对扣分一致；大库按比例，避免几百篇笔记时分数恒为 0。
+  const penalty = ((3 * brokenLinkCount + orphans.length + 2 * staleDrafts.length) * 100) / Math.max(100, notes.length);
+  const score = Math.max(0, Math.round(100 - penalty));
   return {
     totalNotes: notes.length,
     orphans: orphans.slice(0, MAX_EXAMPLES),
@@ -289,6 +337,8 @@ export function inspectVaultHealth(
     brokenLinkCount,
     staleDrafts,
     staleDraftCount: staleDrafts.length,
+    reviewDue: reviewDue.slice(0, MAX_EXAMPLES),
+    reviewDueCount: reviewDue.length,
     score,
   };
 }

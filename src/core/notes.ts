@@ -2,7 +2,8 @@ import path from "node:path";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import type { ObsidianBackend } from "../backends/index.js";
 import type { VaultSecurityGuard } from "../security/guard.js";
-import { formatLocalDate, parseMarkdownNote } from "./markdown.js";
+import { formatLocalDate, parseMarkdownNote, patchMarkdownFrontmatter } from "./markdown.js";
+import { modifyNote } from "./modify.js";
 
 export interface VaultNoteEntry {
   relPosixPath: string;
@@ -68,6 +69,8 @@ export interface MoveVaultNoteResult {
   fromRelPosixPath: string;
   toRelPosixPath: string;
   absPath: string;
+  /** 因改名而同步修正了 [[链接]] 的笔记 */
+  updatedBacklinks?: Array<{ relPosixPath: string; count: number }>;
 }
 
 export interface DeleteVaultNoteOptions {
@@ -145,7 +148,7 @@ export async function readVaultNote(
   }
 
   const content = await backend.readNote(relPosixPath);
-  const { frontmatter } = parseMarkdownNote(content);
+  const { frontmatter } = parseMarkdownNote(content, { lenient: true });
   const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
 
   return {
@@ -164,7 +167,7 @@ export async function writeVaultNote(
   options: WriteVaultNoteOptions
 ): Promise<WriteVaultNoteResult> {
   const relCandidate = normalizeNoteRelPath(options.path);
-  const { relPosixPath } = guard.assertCanWrite(relCandidate);
+  const { relPosixPath } = guard.assertCanModifyGeneral(relCandidate);
   const inspection = guard.assertContentSafeForWrite(options.content, {
     strictStyle: options.strictStyle,
   });
@@ -264,19 +267,11 @@ function prependAfterFrontmatter(fullMarkdown: string, addition: string): string
   return `${addition.trim()}\n\n${normalized.replace(/^\n+/, "")}`.replace(/\s+$/, "\n");
 }
 
-export async function updateVaultNote(
-  guard: VaultSecurityGuard,
-  backend: ObsidianBackend,
+function computeNoteUpdate(
+  existingRaw: string,
+  relPosixPath: string,
   options: UpdateVaultNoteOptions
-): Promise<UpdateVaultNoteResult> {
-  const relCandidate = normalizeNoteRelPath(options.path);
-  const { relPosixPath } = guard.assertCanWrite(relCandidate);
-
-  if (!(await backend.exists(relPosixPath))) {
-    throw new Error(`待更新笔记不存在: "${relPosixPath}"`);
-  }
-
-  const existingRaw = await backend.readNote(relPosixPath);
+): { nextContent: string; replacementsCount?: number } {
   let nextContent: string;
   let replacementsCount: number | undefined;
 
@@ -344,17 +339,51 @@ export async function updateVaultNote(
     throw new Error(`不支持的更新模式: "${String(options.mode)}"`);
   }
 
-  const inspection = guard.assertContentSafeForWrite(nextContent, {
-    strictStyle: options.strictStyle,
+  return { nextContent, ...(replacementsCount !== undefined ? { replacementsCount } : {}) };
+}
+
+export async function updateVaultNote(
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  options: UpdateVaultNoteOptions
+): Promise<UpdateVaultNoteResult> {
+  const relCandidate = normalizeNoteRelPath(options.path);
+  const { absPath, relPosixPath } = guard.assertCanModifyGeneral(relCandidate);
+
+  // 读-改-写期间笔记被 Obsidian 或其他工具改动时，基于最新内容重新计算，避免覆盖对方的修改。
+  const outcome = await modifyNote(backend, relPosixPath, (existingRaw) => {
+    if (existingRaw === undefined) {
+      throw new Error(`待更新笔记不存在: "${relPosixPath}"`);
+    }
+    const computed = computeNoteUpdate(existingRaw, relPosixPath, options);
+    const { replacementsCount } = computed;
+    let nextContent = computed.nextContent;
+    // 知识卡片（有 domain + tldr）被修改时顺手刷新 `updated`，便于按时效筛选与复审
+    if (nextContent !== existingRaw) {
+      try {
+        const { frontmatter } = parseMarkdownNote(nextContent);
+        if (typeof frontmatter.domain === "string" && frontmatter.tldr !== undefined) {
+          nextContent = patchMarkdownFrontmatter(nextContent, { updated: formatLocalDate() });
+        }
+      } catch {
+        // frontmatter 不规范的笔记保持原样，不因此阻断编辑
+      }
+    }
+    const inspection = guard.assertContentSafeForWrite(nextContent, {
+      strictStyle: options.strictStyle,
+    });
+    return {
+      content: nextContent,
+      result: { replacementsCount, styleWarnings: inspection.matchedForbiddenPhrases },
+    };
   });
-  const written = await backend.writeNote(relPosixPath, nextContent);
 
   return {
-    absPath: written.absPath,
-    relPosixPath: written.relPosixPath,
+    absPath,
+    relPosixPath,
     mode: options.mode,
-    ...(replacementsCount !== undefined ? { replacementsCount } : {}),
-    styleWarnings: inspection.matchedForbiddenPhrases,
+    ...(outcome.result.replacementsCount !== undefined ? { replacementsCount: outcome.result.replacementsCount } : {}),
+    styleWarnings: outcome.result.styleWarnings,
   };
 }
 
@@ -366,8 +395,8 @@ export async function moveVaultNote(
   const fromCandidate = normalizeNoteRelPath(options.fromPath);
   const toCandidate = normalizeNoteRelPath(options.toPath);
 
-  const fromResolved = guard.assertCanWrite(fromCandidate);
-  const toResolved = guard.assertCanWrite(toCandidate);
+  const fromResolved = guard.assertCanModifyGeneral(fromCandidate);
+  const toResolved = guard.assertCanModifyGeneral(toCandidate);
 
   if (fromResolved.relPosixPath === toResolved.relPosixPath) {
     return {
@@ -388,11 +417,109 @@ export async function moveVaultNote(
   const written = await backend.writeNote(toResolved.relPosixPath, content);
   await backend.deleteNote(fromResolved.relPosixPath);
 
+  // 改名后同步更新其他笔记里的 [[链接]]（Obsidian 自己改名时会做，文件引擎需要自己补上）
+  let updatedBacklinks: Array<{ relPosixPath: string; count: number }> = [];
+  try {
+    updatedBacklinks = await rewriteBacklinksAfterMove(
+      guard,
+      backend,
+      fromResolved.relPosixPath,
+      written.relPosixPath
+    );
+  } catch {
+    // 链接修复是尽力而为：移动本身已完成，不因此回滚或报错
+  }
+
   return {
     fromRelPosixPath: fromResolved.relPosixPath,
     toRelPosixPath: written.relPosixPath,
     absPath: written.absPath,
+    ...(updatedBacklinks.length > 0 ? { updatedBacklinks } : {}),
   };
+}
+
+const stripMd = (value: string) => value.replace(/\.md$/i, "");
+
+/**
+ * 把 `[[旧名]]` / `[[旧路径]]`（含 `|别名`、`#标题` 后缀与 `![[嵌入]]`）改指向新名字。
+ * 跳过代码围栏与行内代码；只改可写、非受保护的笔记。仅当文件名变化或链接带完整路径时才需要改。
+ */
+export async function rewriteBacklinksAfterMove(
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  fromRelPosixPath: string,
+  toRelPosixPath: string
+): Promise<Array<{ relPosixPath: string; count: number }>> {
+  const oldPath = stripMd(fromRelPosixPath);
+  const newPath = stripMd(toRelPosixPath);
+  const oldName = path.posix.basename(oldPath);
+  const newName = path.posix.basename(newPath);
+  const caseFold = (value: string) => value.toLowerCase();
+  const names = await backend.listMarkdownFiles();
+  const sameNameElsewhere = names.some(
+    (rel) => rel !== toRelPosixPath && caseFold(path.posix.basename(stripMd(rel))) === caseFold(oldName)
+  );
+
+  const rewriteTarget = (target: string): string | undefined => {
+    const trimmed = target.trim();
+    const key = caseFold(stripMd(trimmed));
+    if (key === caseFold(oldPath)) return newPath;
+    // 只写文件名的链接：若库里还有同名笔记，无法确定指向，保持不动
+    if (!trimmed.includes("/") && key === caseFold(oldName) && !sameNameElsewhere) {
+      return newName === oldName ? undefined : newName;
+    }
+    return undefined;
+  };
+
+  const results: Array<{ relPosixPath: string; count: number }> = [];
+  for (const rel of names) {
+    if (rel === toRelPosixPath || !guard.isWritableRelPath(rel) || guard.isProtectedSystemFile(rel)) continue;
+    let raw: string;
+    try {
+      raw = await backend.readNote(rel);
+    } catch {
+      continue;
+    }
+    if (!raw.includes("[[")) continue;
+
+    let count = 0;
+    let fence: string | undefined;
+    const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+    const rewritten = raw
+      .split(/\r?\n/)
+      .map((line) => {
+        const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+        if (fence) {
+          if (fenceMatch && fenceMatch[1]![0] === fence[0] && fenceMatch[1]!.length >= fence.length) fence = undefined;
+          return line;
+        }
+        if (fenceMatch) {
+          fence = fenceMatch[1]!;
+          return line;
+        }
+        // 奇数段位于行内反引号之间，属于代码，不改
+        return line
+          .split("`")
+          .map((segment, index) =>
+            index % 2 === 1
+              ? segment
+              : segment.replace(/(\[\[)([^\[\]|#\n]+)([|#][^\]\n]*)?(\]\])/g, (whole, open, target, tail = "", close) => {
+                  const next = rewriteTarget(target);
+                  if (next === undefined) return whole;
+                  count += 1;
+                  return `${open}${next}${tail}${close}`;
+                })
+          )
+          .join("`");
+      })
+      .join(eol);
+
+    if (count > 0 && rewritten !== raw) {
+      await backend.writeNote(rel, rewritten);
+      results.push({ relPosixPath: rel, count });
+    }
+  }
+  return results;
 }
 
 export async function deleteVaultNote(
@@ -402,7 +529,7 @@ export async function deleteVaultNote(
   options: DeleteVaultNoteOptions
 ): Promise<DeleteVaultNoteResult> {
   const relCandidate = normalizeNoteRelPath(options.path);
-  const resolved = guard.assertCanWrite(relCandidate);
+  const resolved = guard.assertCanModifyGeneral(relCandidate);
 
   if (!(await backend.exists(resolved.relPosixPath))) {
     throw new Error(`待删除笔记不存在: "${resolved.relPosixPath}"`);
