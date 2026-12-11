@@ -265,7 +265,14 @@ export const oakClientApi = {
     question?: string;
     context?: string;
     followupHandled?: boolean;
-  }): Promise<{ ok: boolean; item: OakQuestionItem; questions: OakQuestionItem[] }> {
+    dispatchNow?: boolean;
+    currentSessionId?: string;
+  }): Promise<{
+    ok: boolean;
+    item: OakQuestionItem;
+    questions: OakQuestionItem[];
+    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+  }> {
     return callOakAction("questionUpdate", params);
   },
 

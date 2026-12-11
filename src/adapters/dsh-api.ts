@@ -1889,7 +1889,39 @@ export async function dispatchOakPanelAction(
           context,
           followupHandled,
         });
-        return { status: 200, body: { ok: true, item: res.item, questions: res.all } };
+
+        let dispatched:
+          | { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }
+          | undefined;
+        if (
+          Boolean(payload.dispatchNow) &&
+          res.item.status === "resolved" &&
+          !res.item.followupHandled &&
+          res.item.reply.trim().length > 0
+        ) {
+          const relHint = res.item.relatedPath ? `（关联文档：\`${res.item.relatedPath}\`）` : "";
+          const prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_questions（action="list", status="unhandled_resolved"）读取用户刚刚回复拍板的全部待落地决策（重点包含 [${res.item.id}]「${res.item.question}」${relHint} -> 用户决策：「${res.item.reply}」），按决策同步更新关联文档与今日工作日记，最后逐条调用 oak_questions（action="mark_handled"）标记闭环。`;
+          dispatched = await dispatchOneShotAgentTask(
+            ctx,
+            `落地用户决策：${res.item.id}`,
+            prompt,
+            {
+              currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
+              targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
+              resolvedVaultPath: loaded.resolvedVaultPath,
+            }
+          );
+        }
+
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            item: res.item,
+            questions: res.all,
+            ...(dispatched ? { dispatched } : {}),
+          },
+        };
       }
 
       case "questionRemove": {

@@ -1118,15 +1118,25 @@ export function ObsidianPanel({
       const res = await oakClientApi.updateQuestion({
         id: item.id,
         reply: replyText,
-        ...(markResolved ? { status: "resolved" } : {}),
+        ...(markResolved ? { status: "resolved", dispatchNow: Boolean(replyText) } : {}),
+        ...(currentSessionId ? { currentSessionId } : {}),
       });
       syncQuestionsState(res.questions);
-      setBanner({
-        kind: "ok",
-        text: markResolved
-          ? `已保存回复并将 [${item.id}] 标为已解决`
-          : `已保存 [${item.id}] 的回复草稿`,
-      });
+      if (markResolved && replyText) {
+        setBanner({
+          kind: res.dispatched?.scheduled ? "ok" : "ok",
+          text: res.dispatched?.scheduled
+            ? `已保存 [${item.id}] 决策并拉起 DSH 后台会话落地执行，完成后点「刷新」查看`
+            : `已保存 [${item.id}] 决策（${res.dispatched?.error || "将在下次会话或凌晨复盘中自动落地"}）`,
+        });
+      } else {
+        setBanner({
+          kind: "ok",
+          text: markResolved
+            ? `已关闭 [${item.id}]`
+            : `已保存 [${item.id}] 的回复草稿（未触发落地）`,
+        });
+      }
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -2132,7 +2142,7 @@ export function ObsidianPanel({
                     onClick={() => setShowAllQuestions((v) => !v)}
                   >
                     {showAllQuestions
-                      ? `只看待回答 (${openQuestionsCount})`
+                      ? `只看待处理 (${openQuestionsCount + unhandledResolvedCount})`
                       : `查看全部 (${snapshot.collaboration.questions.length})`}
                   </button>
                   <button
@@ -2204,13 +2214,15 @@ export function ObsidianPanel({
               {(() => {
                 const visibleQuestions = showAllQuestions
                   ? snapshot.collaboration.questions
-                  : snapshot.collaboration.questions.filter((q) => q.status === "open");
+                  : snapshot.collaboration.questions.filter(
+                      (q) => q.status === "open" || (q.status === "resolved" && !q.followupHandled)
+                    );
                 if (visibleQuestions.length === 0) {
                   return (
                     <div className="oak-ui-card-desc">
                       {snapshot.collaboration.questions.length === 0
                         ? "当前没有待你拍板的问题。凌晨复盘或日常任务遇到需要你定夺的分叉时会自动汇总到这里。"
-                        : "当前待回答问题已全部清零！可点击右上角「查看全部」回顾历史决策。"}
+                        : "当前待回答及待落地决策已全部清零！可点击右上角「查看全部」回顾历史决策。"}
                     </div>
                   );
                 }
@@ -2275,7 +2287,7 @@ export function ObsidianPanel({
                               type="text"
                               className="oak-ui-input"
                               style={{ flex: 1, minWidth: 180 }}
-                              placeholder="直接输入你的决策或回复（按 Enter 保存并标为已解决）"
+                              placeholder="直接输入你的决策或回复（按 Enter 保存并立即派发落地）"
                               value={draftVal}
                               disabled={busy}
                               onChange={(e: ChangeEvent<HTMLInputElement>) =>
@@ -2293,14 +2305,16 @@ export function ObsidianPanel({
                               className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
                               disabled={busy || !draftVal.trim()}
                               onClick={() => void handleReplyQuestion(q, true)}
+                              title="保存回复并自动拉起 DSH 后台会话按你的决策同步更新文档与日记"
                             >
-                              回复并解决
+                              回复并立即落地
                             </button>
                             <button
                               type="button"
                               className="oak-ui-btn oak-ui-btn-sm"
                               disabled={busy}
                               onClick={() => void handleReplyQuestion(q, false)}
+                              title="先存为回复草稿，暂不触发后台落地"
                             >
                               仅存回复
                             </button>
@@ -2309,8 +2323,13 @@ export function ObsidianPanel({
                               className="oak-ui-btn oak-ui-btn-sm"
                               disabled={busy}
                               onClick={() => void handleToggleQuestionStatus(q)}
+                              title={
+                                q.status === "resolved"
+                                  ? "重新放回待回答状态"
+                                  : "无需 AI 落地处理，直接关闭该问题"
+                              }
                             >
-                              {q.status === "resolved" ? "重新打开" : "直接标为解决"}
+                              {q.status === "resolved" ? "重新打开" : "仅关闭（无需处理）"}
                             </button>
                           </div>
                         </div>

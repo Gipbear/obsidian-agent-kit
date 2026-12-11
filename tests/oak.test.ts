@@ -26,10 +26,12 @@ import {
   loadConfig,
   NIGHTLY_SCHEDULE_MARKER,
   NIGHTLY_WEEKLY_REPORT_MARKER,
+  parseQuestionsMarkdown,
   parseWritingSpecMarkdown,
   readOakUsageDailyMap,
   readOakUsageSummary,
   recordOakToolUsage,
+  renderPromptConventionsBlock,
   resolveBackend,
   rotateWeeklyNightlySessionIfNeeded,
   saveStructuredCard,
@@ -2563,6 +2565,47 @@ describe("DSH schedule workspace and session targeting", () => {
     expect(invTask.prompt).toContain(devNoteRel);
     expect(invTask.prompt).toContain("默认重试次数好像是 3 次不是 5 次");
     expect(invTask.prompt).toContain(invBody.feedbackId);
+
+    // 9. questionUpdate with dispatchNow auto-dispatches execution, and manual Obsidian edits default followupHandled=false
+    const qAddRes = await dispatchOakPanelAction(ctx, "questionAdd", {
+      configPath,
+      question: "旧日记按方案 A 还是方案 B 迁移？",
+      source: "ai",
+    });
+    expect(qAddRes.status).toBe(200);
+    const qId = (qAddRes.body as any).item.id as string;
+
+    const qReplyRes = await dispatchOakPanelAction(ctx, "questionUpdate", {
+      configPath,
+      id: qId,
+      reply: "按方案 A 迁移",
+      status: "resolved",
+      dispatchNow: true,
+    });
+    expect(qReplyRes.status).toBe(200);
+    expect((qReplyRes.body as any).dispatched?.scheduled).toBe(true);
+    expect(entries[entries.length - 1]!.prompt).toContain(qId);
+    expect(entries[entries.length - 1]!.prompt).toContain("按方案 A 迁移");
+
+    const manualParsed = parseQuestionsMarkdown(
+      "## 已解决\n\n### [Q-20261211-99] 手工回复测试\n- 回复：按方案 B 执行\n"
+    );
+    expect(manualParsed).toHaveLength(1);
+    expect(manualParsed[0]!.status).toBe("resolved");
+    expect(manualParsed[0]!.followupHandled).toBe(false);
+
+    const manyQuestions = Array.from({ length: 10 }, (_, idx) => ({
+      id: `Q-20261211-${String(idx + 1).padStart(2, "0")}`,
+      question: `问题 ${idx + 1}`,
+      context: "",
+      reply: `决策 ${idx + 1}`,
+      status: "resolved" as const,
+      source: "ai" as const,
+      followupHandled: false,
+      createdAt: "2026-12-11",
+    }));
+    const renderedPrompt = renderPromptConventionsBlock([], manyQuestions);
+    expect(renderedPrompt).toContain("另有 2 条待落地决策未展开");
   });
 });
 

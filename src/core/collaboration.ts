@@ -211,7 +211,9 @@ export function parseQuestionsMarkdown(raw: string): OakQuestionItem[] {
         status: sectionDefaultStatus,
         source: "ai",
         reply: "",
-        followupHandled: sectionDefaultStatus === "resolved",
+        // 手工在 Obsidian 移动至「已解决」且省略「已落地」行时，默认未落地，避免静默吞掉用户手写回复；
+        // 插件写出的条目都会显式包含「- 已落地：true/false」行。
+        followupHandled: false,
         createdAt: "",
       };
       continue;
@@ -1133,6 +1135,11 @@ export function renderPromptConventionsBlock(
     for (const q of unhandledResolvedQuestions.slice(0, 8)) {
       const rel = q.relatedPath ? `（关联：\`${q.relatedPath}\`）` : "";
       lines.push(`- [${q.id}] 问题：${q.question}${rel} -> 用户决策：${q.reply}`);
+    }
+    if (unhandledResolvedQuestions.length > 8) {
+      lines.push(
+        `- （另有 ${unhandledResolvedQuestions.length - 8} 条待落地决策未展开，请调用 \`oak_questions\`（action="list", status="unhandled_resolved"）查看全部）`
+      );
     }
     lines.push("");
   }
