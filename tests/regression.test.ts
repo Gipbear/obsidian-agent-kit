@@ -403,3 +403,23 @@ describe("health review cadence", () => {
     expect(report.reviewDueCount).toBe(1);
   });
 });
+describe("starter-vault stays in sync with built-in templates", () => {
+  const norm = (s: string) => s.replace(/\r\n/g, "\n").trimEnd();
+  // starter-vault/AGENTS.md 是内容更完整的参考版宪章，与内置精简版有意不同，不在比对范围内
+  it("matches what scaffoldVaultDirectories writes", () => {
+    const { vaultDir } = makeVault();
+    const starter = path.resolve(__dirname, "..", "starter-vault");
+    const pairs: Array<[string, string]> = [
+      ["WorkOS.base", "WorkOS.base"],
+      [".gitignore", ".gitignore"],
+      ...["daily-work-log.md", "knowledge-card.md", "knowledge-doc.md", "tech-doc.md"].map(
+        (name): [string, string] => [`templates/${name}`, `99_Templates/${name}`]
+      ),
+    ];
+    for (const [src, written] of pairs) {
+      expect(norm(fs.readFileSync(path.join(vaultDir, written), "utf8")), `${src} 与内置版本不一致`).toBe(
+        norm(fs.readFileSync(path.join(starter, src), "utf8"))
+      );
+    }
+  });
+});

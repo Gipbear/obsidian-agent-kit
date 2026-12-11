@@ -5,7 +5,7 @@ kind: troubleshooting # dev: troubleshooting | pattern | mechanism；work: sop |
 stack: [] # 仅 dev 填写
 tags:
   - knowledge-card
-tldr: 一句话结论（45 字以内，会显示在 Bases 表格里）
+tldr: 一句话结论（45 字以内，会显示在 WorkOS.base 表格里）
 ai_assisted: false
 ---
 

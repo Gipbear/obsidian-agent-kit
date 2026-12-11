@@ -73,6 +73,11 @@ import {
 } from "../core/health.js";
 import { readOakUsageSummary, type OakUsageSummary } from "../core/usage.js";
 import { VaultSecurityGuard } from "../security/guard.js";
+import { type OakNightlySessionPolicy, type OakNightlyScheduleState, type OakNightlyReviewState, getNightlyStatePath, readNightlyPluginState, writeNightlyPluginState, buildNightlyReviewState, writeJsonFileAtomic } from "./nightly-state.js";
+import { rejectUntrustedPanelRequest, sanitizePanelPayload } from "./panel-guard.js";
+
+export * from "./nightly-state.js";
+export { rejectUntrustedPanelRequest } from "./panel-guard.js";
 
 export const OAK_API_PATH = "/api/obsidian-agent-kit";
 
@@ -179,147 +184,6 @@ export interface OakWorkspaceItem {
   title: string;
   path: string;
   sessionIds: string[];
-}
-
-export type OakNightlySessionPolicy = "new" | "reuse" | "weekly";
-
-export interface OakNightlyScheduleState {
-  available: boolean;
-  configured: boolean;
-  id?: string;
-  title?: string;
-  status?: "active" | "paused" | "ended";
-  time: string;
-  timeZone: string;
-  scheduledAt?: string;
-  lastDeliveredAt?: string;
-  lastTargetSessionId?: string;
-  sessionPolicy: OakNightlySessionPolicy;
-  weeklyReportEnabled: boolean;
-  weeklySessionIsoWeek?: string;
-  targetKind?: "new" | "new_once" | "session";
-  targetCwd?: string;
-  targetSessionId?: string;
-  targetWorkspaceId?: string;
-  targetWorkspaceTitle?: string;
-  executionActive?: boolean;
-  lastError?: string;
-}
-
-export type OakNightlyReviewStatus = "active" | "paused" | "missing";
-
-/** 面板首页状态条使用的每晚复盘紧凑状态（由 schedule 记录 + 插件状态文件合成） */
-export interface OakNightlyReviewState {
-  status: OakNightlyReviewStatus;
-  /** schedule 服务是否可用（不可用时 status 为 missing，且无法创建/恢复） */
-  available: boolean;
-  nextRunAt?: string;
-  lastDeliveredAt?: string;
-  /** 复盘 agent 调用 oak_daily_append(nightlyCompleted: true) 回写的时间（ISO） */
-  lastCompletedAt?: string;
-  lastError?: string;
-  executionActive?: boolean;
-}
-
-export interface OakNightlyPluginState {
-  lastCompletedAt?: string;
-  lastError?: string;
-  sessionPolicy?: OakNightlySessionPolicy;
-  weeklyReportEnabled?: boolean;
-  weeklySessionIsoWeek?: string;
-}
-
-const NIGHTLY_STATE_FILE_NAME = "nightly-state.json";
-
-/** 插件状态文件放在配置文件同目录（默认 ~/.config/obsidian-agent-kit/），位于 Vault 之外 */
-export function getNightlyStatePath(configPath: string): string {
-  return path.join(path.dirname(path.resolve(configPath)), NIGHTLY_STATE_FILE_NAME);
-}
-
-export function readNightlyPluginState(configPath: string): OakNightlyPluginState {
-  const filePath = getNightlyStatePath(configPath);
-  try {
-    if (!fs.existsSync(filePath)) return {};
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-    const rec = raw as Record<string, unknown>;
-    const sessionPolicy =
-      rec.sessionPolicy === "new" || rec.sessionPolicy === "reuse" || rec.sessionPolicy === "weekly"
-        ? (rec.sessionPolicy as OakNightlySessionPolicy)
-        : undefined;
-    return {
-      ...(typeof rec.lastCompletedAt === "string" ? { lastCompletedAt: rec.lastCompletedAt } : {}),
-      ...(typeof rec.lastError === "string" && rec.lastError ? { lastError: rec.lastError } : {}),
-      ...(sessionPolicy ? { sessionPolicy } : {}),
-      ...(typeof rec.weeklyReportEnabled === "boolean"
-        ? { weeklyReportEnabled: rec.weeklyReportEnabled }
-        : {}),
-      ...(typeof rec.weeklySessionIsoWeek === "string" && rec.weeklySessionIsoWeek.trim()
-        ? { weeklySessionIsoWeek: rec.weeklySessionIsoWeek.trim() }
-        : {}),
-    };
-  } catch {
-    return {};
-  }
-}
-
-/** 先写临时文件再改名：进程中途退出不会留下写了一半的状态文件。 */
-function writeJsonFileAtomic(filePath: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  try {
-    fs.renameSync(tmp, filePath);
-  } catch (error) {
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      // ignore cleanup failure
-    }
-    throw error;
-  }
-}
-
-export function writeNightlyPluginState(configPath: string, patch: Partial<OakNightlyPluginState>): OakNightlyPluginState {
-  const filePath = getNightlyStatePath(configPath);
-  const prev = readNightlyPluginState(configPath);
-  const next: OakNightlyPluginState = { ...prev, ...patch };
-  writeJsonFileAtomic(filePath, next);
-  return next;
-}
-
-/** 记录每晚复盘完成时间（同时清除 lastError），返回写入的时间戳 */
-export function markNightlyCompleted(configPath: string, now: Date = new Date()): string {
-  const filePath = getNightlyStatePath(configPath);
-  const prev = readNightlyPluginState(configPath);
-  const lastCompletedAt = now.toISOString();
-  const next: OakNightlyPluginState = { ...prev, lastCompletedAt };
-  delete next.lastError;
-  writeJsonFileAtomic(filePath, next);
-  return lastCompletedAt;
-}
-
-export function buildNightlyReviewState(
-  schedule: OakNightlyScheduleState,
-  pluginState: OakNightlyPluginState,
-  scheduleError?: string
-): OakNightlyReviewState {
-  const status: OakNightlyReviewStatus =
-    schedule.available && schedule.configured
-      ? schedule.status === "active"
-        ? "active"
-        : "paused"
-      : "missing";
-  const lastError = scheduleError ?? pluginState.lastError;
-  return {
-    status,
-    available: schedule.available,
-    ...(status === "active" && schedule.scheduledAt ? { nextRunAt: schedule.scheduledAt } : {}),
-    ...(schedule.lastDeliveredAt ? { lastDeliveredAt: schedule.lastDeliveredAt } : {}),
-    ...(pluginState.lastCompletedAt ? { lastCompletedAt: pluginState.lastCompletedAt } : {}),
-    ...(lastError ? { lastError } : {}),
-    ...(schedule.executionActive ? { executionActive: true } : {}),
-  };
 }
 
 export type OakDispatchedTaskState = "queued" | "running" | "done" | "error";
@@ -2524,52 +2388,6 @@ export async function dispatchOakPanelAction(
       },
     };
   }
-}
-
-/** 允许走 GET 的只读动作；其余动作（写文件、改配置、启动任务）必须用 POST。 */
-const READ_ONLY_GET_ACTIONS = new Set(["status", "dispatchTasksStatus", "noteRead", "noteSearch"]);
-
-/**
- * 面板 API 只服务 DSH 自己的前端，浏览器里的其他网页不应能驱动它（CSRF / 跨站请求）：
- * - 跨站请求（Sec-Fetch-Site: cross-site，或 Origin 的主机与 Host 不一致）直接拒绝；
- * - POST 必须是 application/json，这会让跨站表单和 text/plain 简单请求失效；
- * - GET 只放行只读动作。
- * 返回拒绝原因；通过时返回 undefined。
- */
-export function rejectUntrustedPanelRequest(
-  method: string,
-  getHeader: (name: string) => string | null | undefined,
-  action: string | undefined
-): { status: number; error: string } | undefined {
-  if ((getHeader("sec-fetch-site") ?? "").toLowerCase() === "cross-site") {
-    return { status: 403, error: "拒绝跨站请求" };
-  }
-  const origin = getHeader("origin");
-  const host = getHeader("host");
-  if (origin && origin !== "null" && host) {
-    try {
-      const originUrl = new URL(origin);
-      if ((originUrl.protocol === "http:" || originUrl.protocol === "https:") && originUrl.host !== host) {
-        return { status: 403, error: "拒绝来源与服务地址不一致的请求" };
-      }
-    } catch {
-      return { status: 403, error: "Origin 头无效" };
-    }
-  }
-  if (method === "POST" && !/^application\/json\b/i.test(getHeader("content-type") ?? "")) {
-    return { status: 415, error: "POST 请求必须使用 Content-Type: application/json" };
-  }
-  if (method === "GET" && action !== undefined && !READ_ONLY_GET_ACTIONS.has(action)) {
-    return { status: 405, error: `动作 ${action} 不允许使用 GET，请改用 POST` };
-  }
-  return undefined;
-}
-
-/** 面板前端从不传 configPath；HTTP 入口一律丢弃它，避免请求方把后端指到任意配置文件。 */
-function sanitizePanelPayload(payload: Record<string, unknown>): Record<string, unknown> {
-  if (process.env.OAK_ALLOW_TOOL_OVERRIDES === "1" || !("configPath" in payload)) return payload;
-  const { configPath: _ignored, ...rest } = payload;
-  return rest;
 }
 
 export function createOakFetchHandler(ctx: any): (request: Request) => Promise<Response> {

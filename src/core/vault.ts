@@ -133,17 +133,27 @@ const WORK_OS_BASE_YAML = `views:
       - date
 `;
 
-const VAULT_GITIGNORE = `.obsidian/workspace.json
+const VAULT_GITIGNORE = `# Obsidian 工作区高频变动状态（防止多设备 Git 频繁冲突）
+.obsidian/workspace.json
 .obsidian/workspace-mobile.json
 .obsidian/cache
+
+# 本地 AI 向量索引缓存（体积大且可在本地自动重建，不入 Git 库）
 .smart-env/
 .smtcmp_vector_db*
 .copilot-index/
+
+# oak 原子写入的临时文件（异常中断时可能残留）
 .*.oak-tmp-*
+
+# 敏感插件本地配置与密钥文件（防 API Key 泄露）
 .obsidian/plugins/obsidian-local-rest-api/data.json
 .obsidian/plugins/copilot/data.json
+.obsidian/plugins/obsidian-smart-composer/data.json
 .obsidian/plugins/obsidian-yolo/data.json
 .obsidian/plugins/remotely-save/data.json
+
+# 操作系统冗余文件
 .DS_Store
 Thumbs.db
 `;
