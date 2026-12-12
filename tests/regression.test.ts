@@ -8,6 +8,7 @@ import { toolOverridesAllowed } from "../src/adapters/dsh-plugin.js";
 import {
   appendDailyLog,
   clearNoteIndexCache,
+  DshAdapter,
   FilesystemBackend,
   findSimilarCards,
   inspectDailyNote,
@@ -24,6 +25,7 @@ import {
   searchVaultNotes,
   toggleDailyTodo,
   updateVaultNote,
+  upsertManagedAgentsBlock,
   VaultSecurityGuard,
   writeConfigFile,
   writeVaultNote,
@@ -421,5 +423,76 @@ describe("starter-vault stays in sync with built-in templates", () => {
         norm(fs.readFileSync(path.join(starter, src), "utf8"))
       );
     }
+  });
+});
+describe("DSH global AGENTS.md managed block", () => {
+  const START = "<!-- OAK-MANAGED:START -->";
+  const END = "<!-- OAK-MANAGED:END -->";
+  const count = (text: string, token: string) => text.split(token).length - 1;
+
+  it("replaces only the managed block and keeps surrounding user content", () => {
+    const first = upsertManagedAgentsBlock("# 我的规则\n\n- 用中文\n", "v1");
+    const second = upsertManagedAgentsBlock(`${first}\n## 我追加的\n`, "v2");
+    expect(second).toContain("# 我的规则");
+    expect(second).toContain("## 我追加的");
+    expect(second).toContain("v2");
+    expect(second).not.toContain("v1");
+    expect(count(second, START)).toBe(1);
+    expect(upsertManagedAgentsBlock(second, "v2")).toBe(second);
+  });
+
+  it("repairs dangling or duplicated markers without eating user text", () => {
+    const dangling = upsertManagedAgentsBlock(`前文\n${START}\n残留\n`, "新内容");
+    expect(count(dangling, START)).toBe(1);
+    expect(count(dangling, END)).toBe(1);
+    expect(dangling).toContain("前文");
+    expect(dangling).toContain("残留");
+
+    const reversed = upsertManagedAgentsBlock(`${END}\n中间\n${START}\n`, "新内容");
+    expect(count(reversed, START)).toBe(1);
+    expect(count(reversed, END)).toBe(1);
+    expect(reversed).toContain("中间");
+
+    const dup = upsertManagedAgentsBlock(`${START}\na\n${END}\n用户段\n${START}\nb\n${END}\n`, "c");
+    expect(count(dup, START)).toBe(1);
+    expect(dup).toContain("用户段");
+    expect(dup).toContain("c");
+    expect(dup).not.toMatch(/\bb\b/);
+  });
+
+  it("backs up files before overwriting and never loses the original", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "oak-reg-dsh-"));
+    tempDirs.push(root);
+    const dshHome = path.join(root, ".dsh");
+    fs.mkdirSync(path.join(dshHome, "skills", "dev-note"), { recursive: true });
+    fs.writeFileSync(path.join(dshHome, "AGENTS.md"), "# 我原有的全局规则\n", "utf8");
+    fs.writeFileSync(path.join(dshHome, "skills", "dev-note", "SKILL.md"), "我手改过的技能\n", "utf8");
+
+    const { config, configPath, resolvedVaultPath } = writeConfigFile(path.join(root, "config.yaml"), {
+      vault: { path: path.join(root, "Vault") },
+      agents: {
+        dsh: { enabled: true, dshHome, manageGlobalAgentsMd: true, sandboxAllowedDirKeys: ["devNotes"] },
+        opencode: { enabled: false, configDir: "~/.config/opencode" },
+        cursor: { enabled: false, rulesDir: ".cursor/rules" },
+      },
+    });
+    const ctx = { config, configPath, resolvedVaultPath, oakCliInvocation: "oak" };
+    const adapter = new DshAdapter();
+
+    const dry = await adapter.sync({ ...ctx, dryRun: true });
+    expect(dry.notes.join("\n")).not.toContain(".oak-backups");
+    expect(fs.existsSync(path.join(dshHome, ".oak-backups"))).toBe(false);
+
+    const res = await adapter.sync(ctx);
+    expect(res.notes.join("\n")).toContain(".oak-backups");
+    const backups = path.join(dshHome, ".oak-backups");
+    expect(fs.readFileSync(path.join(backups, "AGENTS.md.orig"), "utf8")).toBe("# 我原有的全局规则\n");
+    expect(fs.readFileSync(path.join(backups, "skills", "dev-note.SKILL.md.orig"), "utf8")).toBe("我手改过的技能\n");
+    expect(fs.readFileSync(path.join(dshHome, "AGENTS.md"), "utf8")).toContain("# 我原有的全局规则");
+
+    // 第二次同步内容没变：不再产生新备份，.orig 保持首次接管前的原貌
+    await adapter.sync(ctx);
+    expect(fs.readFileSync(path.join(backups, "AGENTS.md.orig"), "utf8")).toBe("# 我原有的全局规则\n");
+    expect(fs.readdirSync(dshHome).filter((n) => n.endsWith(".tmp"))).toEqual([]);
   });
 });

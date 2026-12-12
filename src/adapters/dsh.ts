@@ -35,23 +35,73 @@ export function renderDshSkillFile(spec: CanonicalSkillSpec): string {
   return `---\n${yamlHeader}\n---\n\n${spec.bodyMarkdown.trim()}\n`;
 }
 
+/**
+ * 把受管区块写进已有的 AGENTS.md，区块以外的用户内容原样保留：
+ * - 已有一个完整区块：只替换它；多余的完整区块（重复运行或手工复制产生）一并清掉；
+ * - 标记残缺（只有 START 或 END、顺序颠倒）：先清掉游离的标记再追加新区块，避免留下无法识别的残片；
+ * - 没有区块：追加到末尾。
+ */
 export function upsertManagedAgentsBlock(existingContent: string, managedBody: string): string {
   const wrapped = `${MANAGED_START}\n${managedBody.trim()}\n${MANAGED_END}`;
-  const startIdx = existingContent.indexOf(MANAGED_START);
-  const endIdx = existingContent.indexOf(MANAGED_END);
 
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+  const startIdx = existingContent.indexOf(MANAGED_START);
+  const endIdx = startIdx === -1 ? -1 : existingContent.indexOf(MANAGED_END, startIdx + MANAGED_START.length);
+
+  if (startIdx !== -1 && endIdx !== -1) {
     const before = existingContent.slice(0, startIdx).trimEnd();
-    const after = existingContent.slice(endIdx + MANAGED_END.length).trimStart();
+    const after = stripManagedMarkers(existingContent.slice(endIdx + MANAGED_END.length)).trim();
     const parts = [before, wrapped, after].filter((part) => part.length > 0);
     return `${parts.join("\n\n")}\n`;
   }
 
-  const trimmed = existingContent.trimEnd();
-  if (!trimmed) {
-    return `${wrapped}\n`;
+  const cleaned = stripManagedMarkers(existingContent).trimEnd();
+  return cleaned ? `${cleaned}\n\n${wrapped}\n` : `${wrapped}\n`;
+}
+
+/** 删除内容里所有完整的受管区块和游离的单个标记。 */
+function stripManagedMarkers(content: string): string {
+  let out = content;
+  for (;;) {
+    const start = out.indexOf(MANAGED_START);
+    if (start === -1) break;
+    const end = out.indexOf(MANAGED_END, start + MANAGED_START.length);
+    if (end === -1) {
+      out = out.slice(0, start) + out.slice(start + MANAGED_START.length);
+    } else {
+      out = out.slice(0, start) + out.slice(end + MANAGED_END.length);
+    }
   }
-  return `${trimmed}\n\n${wrapped}\n`;
+  return out.split(MANAGED_END).join("");
+}
+
+/** 先写临时文件再改名，进程中途退出也不会留下写了一半的文件。 */
+function writeFileAtomic(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, content, "utf8");
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    fs.rmSync(tmp, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * 覆盖前备份：内容有变化时，把旧内容存到 <dshHome>/.oak-backups/<name>.last（只保留最近一次），
+ * 首次接管时再额外存一份永不覆盖的 <name>.orig。备份放在技能目录之外，不会被 DSH 当作技能加载。
+ */
+function backupBeforeOverwrite(dshHome: string, backupName: string, existing: string, next: string): boolean {
+  if (existing === next || !existing.trim()) return false;
+  const dir = path.join(dshHome, ".oak-backups");
+  const last = path.join(dir, `${backupName}.last`);
+  const orig = path.join(dir, `${backupName}.orig`);
+  fs.mkdirSync(path.dirname(last), { recursive: true });
+  fs.writeFileSync(last, existing, "utf8");
+  if (!fs.existsSync(orig)) {
+    fs.writeFileSync(orig, existing, "utf8");
+  }
+  return true;
 }
 
 export class DshAdapter implements AgentAdapter {
@@ -64,13 +114,17 @@ export class DshAdapter implements AgentAdapter {
     const skillsRoot = path.join(dshHome, "skills");
     const specs = buildCanonicalSkills(ctx.config, ctx.oakCliInvocation, ctx.configPath);
     const writtenFiles: string[] = [];
+    const backedUp: string[] = [];
 
     for (const spec of specs) {
       const skillFile = path.join(skillsRoot, spec.name, "SKILL.md");
       const rendered = renderDshSkillFile(spec);
       if (!ctx.dryRun) {
-        fs.mkdirSync(path.dirname(skillFile), { recursive: true });
-        fs.writeFileSync(skillFile, rendered, "utf8");
+        const previous = fs.existsSync(skillFile) ? fs.readFileSync(skillFile, "utf8") : "";
+        if (backupBeforeOverwrite(dshHome, `skills/${spec.name}.SKILL.md`, previous, rendered)) {
+          backedUp.push(`skills/${spec.name}`);
+        }
+        writeFileAtomic(skillFile, rendered);
       }
       writtenFiles.push(skillFile);
     }
@@ -99,8 +153,10 @@ export class DshAdapter implements AgentAdapter {
 
       const updated = upsertManagedAgentsBlock(existing, managedBody);
       if (!ctx.dryRun) {
-        fs.mkdirSync(dshHome, { recursive: true });
-        fs.writeFileSync(agentsMdPath, updated, "utf8");
+        if (backupBeforeOverwrite(dshHome, "AGENTS.md", existing, updated)) {
+          backedUp.push("AGENTS.md");
+        }
+        writeFileAtomic(agentsMdPath, updated);
       }
       writtenFiles.push(agentsMdPath);
     }
@@ -116,6 +172,9 @@ export class DshAdapter implements AgentAdapter {
       writtenFiles,
       recommendedLaunchCommand,
       notes: [
+        ...(backedUp.length > 0
+          ? [`已将被改写文件的旧内容备份到 ${path.join(dshHome, ".oak-backups")}：${backedUp.join("、")}（仅保留最近一次，首次接管前的原始内容另存为 .orig）`]
+          : []),
         `已同步 ${specs.length} 个 DSH 原生技能 (${specs.map((s) => s.name).join(", ")})`,
         "在任意业务代码仓库启动 dsh 时附带上方 --add-dir 参数，即可在 workspace-write 沙盒下直接写入 Obsidian 指定目录",
         "使用 DeepSeek-V4.1-Flash 生成卡片或日记时，建议在 dsh 内切换 `/effort low` 提速并避免学术化过度发散",
