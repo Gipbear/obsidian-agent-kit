@@ -67,7 +67,6 @@ import { commitVaultChangesIfRepo } from "../core/vault-git.js";
 import { buildCanonicalSkills } from "./skill-templates.js";
 import {
   createOakFetchHandler,
-  createOakHttpHandler,
   markNightlyCompleted,
   reportPromptInjectionStatus,
   rotateWeeklyNightlySessionIfNeeded,
@@ -1208,7 +1207,7 @@ export function apply(ctx: any): void {
     });
   }
 
-  // 注册可视化面板 HTTP / IPC 传输路由（同时支持 DSH Desktop connection.fetch 与 DSH Web webServer）
+  // 注册可视化面板路由（仅通过 DSH 宿主 connection.fetch.register，由宿主执行 Peer 准入校验）
   if (typeof ctx.inject === "function") {
     ctx.inject(["schedule"], (schedCtx: any) => {
       const checkRotate = () => {
@@ -1226,12 +1225,9 @@ export function apply(ctx: any): void {
     });
 
     const fetchHandler = createOakFetchHandler(ctx);
-    let registeredViaConnection = false;
-
     ctx.inject(["connection"], (connCtx: any) => {
       const fetchRegistry = connCtx?.connection?.fetch;
       if (!fetchRegistry || typeof fetchRegistry.register !== "function") return;
-      registeredViaConnection = true;
       connCtx.effect(
         () =>
           fetchRegistry.register({
@@ -1241,22 +1237,6 @@ export function apply(ctx: any): void {
             fetch: fetchHandler,
           }),
         "obsidian-agent-kit: connection fetch api"
-      );
-    });
-
-    const httpHandler = createOakHttpHandler(ctx);
-    ctx.inject(["webServer"], (webCtx: any) => {
-      if (registeredViaConnection || !webCtx?.webServer || typeof webCtx.webServer.register !== "function") {
-        return;
-      }
-      webCtx.effect(
-        () =>
-          webCtx.webServer.register({
-            kind: "prefix",
-            path: OAK_API_PATH,
-            handler: httpHandler,
-          }),
-        "obsidian-agent-kit: webserver fallback api"
       );
     });
   }

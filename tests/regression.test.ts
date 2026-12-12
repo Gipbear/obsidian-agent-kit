@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import http from "node:http";
-import { rejectUntrustedPanelRequest } from "../src/adapters/dsh-api.js";
-import { toolOverridesAllowed } from "../src/adapters/dsh-plugin.js";
+import { OAK_API_PATH, rejectUntrustedPanelRequest } from "../src/adapters/dsh-api.js";
+import { apply as applyDshPlugin, toolOverridesAllowed } from "../src/adapters/dsh-plugin.js";
 import {
   appendDailyLog,
   clearNoteIndexCache,
@@ -494,5 +494,54 @@ describe("DSH global AGENTS.md managed block", () => {
     await adapter.sync(ctx);
     expect(fs.readFileSync(path.join(backups, "AGENTS.md.orig"), "utf8")).toBe("# 我原有的全局规则\n");
     expect(fs.readdirSync(dshHome).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+});
+
+describe("DSH plugin panel route registration", () => {
+  it("registers panel API exclusively via connection.fetch.register and never touches webServer.register", () => {
+    const injectedServices: string[][] = [];
+    const fetchRegistrations: Array<{ path: string; methods: string[] }> = [];
+    const webServerRegistrations: unknown[] = [];
+
+    const mockCtx: any = {
+      tools: { register: () => () => {} },
+      skills: { register: () => () => {} },
+      effect: (fn: () => unknown) => fn(),
+      inject: (deps: string[], cb: (subCtx: any) => void) => {
+        injectedServices.push(deps);
+        if (deps.includes("connection")) {
+          cb({
+            effect: (fn: () => unknown) => fn(),
+            connection: {
+              fetch: {
+                register: (opts: { path: string; methods: string[] }) => {
+                  fetchRegistrations.push(opts);
+                  return () => {};
+                },
+              },
+            },
+          });
+        }
+        if (deps.includes("webServer")) {
+          cb({
+            effect: (fn: () => unknown) => fn(),
+            webServer: {
+              register: (opts: unknown) => {
+                webServerRegistrations.push(opts);
+                return () => {};
+              },
+            },
+          });
+        }
+      },
+    };
+
+    applyDshPlugin(mockCtx);
+
+    expect(injectedServices.some((deps) => deps.includes("webServer"))).toBe(false);
+    expect(webServerRegistrations).toHaveLength(0);
+    expect(fetchRegistrations).toHaveLength(1);
+    expect(fetchRegistrations[0].path).toBe(OAK_API_PATH);
+    expect(fetchRegistrations[0].methods).toEqual(["GET", "POST"]);
   });
 });

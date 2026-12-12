@@ -1,6 +1,6 @@
 {
   "name": "obsidian-agent-kit",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "description": "Configuration-driven Obsidian toolkit, visual WorkOS console, deterministic note engine, and multi-agent skill compiler (DSH first, extensible to OpenCode & Cursor)",
   "license": "MIT",
   "homepage": "https://github.com/Gipbear/obsidian-agent-kit",
