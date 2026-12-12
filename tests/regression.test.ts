@@ -405,11 +405,11 @@ describe("health review cadence", () => {
 });
 describe("starter-vault stays in sync with built-in templates", () => {
   const norm = (s: string) => s.replace(/\r\n/g, "\n").trimEnd();
-  // starter-vault/AGENTS.md 是内容更完整的参考版宪章，与内置精简版有意不同，不在比对范围内
   it("matches what scaffoldVaultDirectories writes", () => {
     const { vaultDir } = makeVault();
     const starter = path.resolve(__dirname, "..", "starter-vault");
     const pairs: Array<[string, string]> = [
+      ["AGENTS.md", "AGENTS.md"],
       ["WorkOS.base", "WorkOS.base"],
       [".gitignore", ".gitignore"],
       ...["daily-work-log.md", "knowledge-card.md", "knowledge-doc.md", "tech-doc.md"].map(
