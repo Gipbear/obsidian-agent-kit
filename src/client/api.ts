@@ -219,7 +219,7 @@ export const oakClientApi = {
     deletedRelPosixPath: string;
     archivedRelPosixPath?: string;
     snapshot: OakPanelSnapshot;
-    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string };
   }> {
     return callOakAction("noteArchiveDiscard", params);
   },
@@ -231,7 +231,7 @@ export const oakClientApi = {
     alsoRecordFeedback?: boolean;
   }): Promise<{
     ok: boolean;
-    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string };
     feedback?: OakDocFeedbackItem[];
     feedbackId?: string;
   }> {
@@ -279,7 +279,7 @@ export const oakClientApi = {
     ok: boolean;
     item: OakQuestionItem;
     questions: OakQuestionItem[];
-    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string };
   }> {
     return callOakAction("questionUpdate", params);
   },
@@ -301,7 +301,7 @@ export const oakClientApi = {
     item: OakDocFeedbackItem;
     feedback: OakDocFeedbackItem[];
     conventions: OakWritingConvention[];
-    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+    dispatched?: { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string };
   }> {
     return callOakAction("feedbackAdd", params);
   },
@@ -310,7 +310,7 @@ export const oakClientApi = {
     ok: boolean;
     item: OakDocFeedbackItem;
     feedback: OakDocFeedbackItem[];
-    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string };
   }> {
     return callOakAction("feedbackExtractSpec", { id, ...(currentSessionId ? { currentSessionId } : {}) });
   },
@@ -364,7 +364,7 @@ export const oakClientApi = {
     currentSessionId?: string;
   }): Promise<{
     ok: boolean;
-    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string };
+    dispatched: { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string };
   }> {
     return callOakAction("dispatchCollaboration", params ?? {});
   },

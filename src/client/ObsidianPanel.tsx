@@ -723,27 +723,37 @@ export function ObsidianPanel({
     }
   };
 
-  const handleReplyQuestion = async (item: OakQuestionItem, markResolved: boolean) => {
+  const handleReplyQuestion = async (item: OakQuestionItem, mode: "queue" | "dispatch" | "draft") => {
     const replyText = (replyDrafts[item.id] ?? item.reply).trim();
+    const markResolved = mode === "queue" || mode === "dispatch";
+    const dispatchNow = mode === "dispatch" && Boolean(replyText);
     setBusy(true);
     setBanner(null);
     try {
       const res = await oakClientApi.updateQuestion({
         id: item.id,
         reply: replyText,
-        ...(markResolved ? { status: "resolved", dispatchNow: Boolean(replyText) } : {}),
+        ...(markResolved ? { status: "resolved", dispatchNow } : {}),
         ...(currentSessionId ? { currentSessionId } : {}),
       });
       syncQuestionsState(res.questions);
-      if (markResolved && replyText) {
+      if (dispatchNow) {
         if (res.dispatched?.scheduled) {
           void pollDispatchedTasks();
         }
+        const sessionHint = res.dispatched?.reusedSession
+          ? "本周复用的协作会话"
+          : "本周协作会话（后续同周任务将自动复用）";
         setBanner({
           kind: "ok",
           text: res.dispatched?.scheduled
-            ? `已保存 [${item.id}] 决策并拉起 DSH 后台会话落地执行（顶部状态条自动跟踪进度）`
+            ? `已保存 [${item.id}] 决策并派发至${sessionHint}落地执行（顶部状态条自动跟踪进度）`
             : `已保存 [${item.id}] 决策（${res.dispatched?.error || "将在下次会话或凌晨复盘中自动落地"}）`,
+        });
+      } else if (mode === "queue" && replyText) {
+        setBanner({
+          kind: "ok",
+          text: `已保存 [${item.id}] 决策并加入待落地队列（可攒批后点上方「让 DSH 落地已回复决策」统一处理，或等凌晨复盘自动落地）`,
         });
       } else {
         setBanner({
@@ -851,16 +861,19 @@ export function ObsidianPanel({
         if (res.dispatched?.scheduled) {
           void pollDispatchedTasks();
         }
+        const sessionHint = res.dispatched?.reusedSession
+          ? "本周复用的协作会话"
+          : "本周协作会话（后续同周任务将自动复用）";
         setBanner({
           kind: res.dispatched?.scheduled ? "ok" : "err",
           text: res.dispatched?.scheduled
-            ? `已拉起 DSH 后台会话按建议修改《${res.item.targetTitle || target}》${fbPromoteSpec ? "（并自动提炼候选规范供你确认）" : ""}（顶部状态条自动跟踪进度并在完成后刷新）`
+            ? `已派发至${sessionHint}按建议修改《${res.item.targetTitle || target}》${fbPromoteSpec ? "（并自动提炼候选规范供你确认）" : ""}（顶部状态条自动跟踪进度并在完成后刷新）`
             : res.dispatched?.error || "批注已保存，将在下次复盘中处理",
         });
       } else {
         setBanner({
           kind: "ok",
-          text: `修改建议 [${res.item.id}] 已加入待改队列${fbPromoteSpec ? "（改稿时将同步提炼候选规范）" : ""}`,
+          text: `修改建议 [${res.item.id}] 已加入待改队列${fbPromoteSpec ? "（改稿时将同步提炼候选规范）" : ""}，可攒批后统一处理或等凌晨复盘自动消化`,
         });
       }
     } catch (err) {
@@ -883,11 +896,13 @@ export function ObsidianPanel({
         ...(currentSessionId ? { currentSessionId } : {}),
       });
       void pollDispatchedTasks();
+      const sessionHint = res.dispatched?.reusedSession
+        ? "本周复用的协作会话"
+        : "本周协作会话（后续同周任务将自动复用）";
       setBanner({
         kind: "ok",
-        text: "已拉起独立 DSH 后台会话执行改稿与决策落地（顶部状态条自动跟踪进度并在完成后刷新）。",
+        text: `已派发至${sessionHint}执行改稿与决策落地（顶部状态条自动跟踪进度并在完成后刷新）。`,
       });
-      void res;
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -1939,7 +1954,7 @@ export function ObsidianPanel({
                       className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
                       disabled={busy}
                       onClick={() => void handleDispatchCollaboration("questions")}
-                      title="启动独立 DSH 会话，将你刚拍板的结论同步更新到关联文档和今日日记"
+                      title="投递到本周复用的 DSH 协作会话，将已拍板结论同步更新到关联文档和今日日记"
                     >
                       让 DSH 落地已回复决策 ({unhandledResolvedCount})
                     </button>
@@ -2128,7 +2143,7 @@ export function ObsidianPanel({
                               type="text"
                               className="oak-ui-input"
                               style={{ flex: 1, minWidth: 180 }}
-                              placeholder="直接输入你的决策或回复（按 Enter 保存并立即派发落地）"
+                              placeholder="直接输入你的决策或回复（按 Enter 保存入队，攒批后统一落地或等凌晨复盘）"
                               value={draftVal}
                               disabled={busy}
                               onChange={(e: ChangeEvent<HTMLInputElement>) =>
@@ -2137,7 +2152,7 @@ export function ObsidianPanel({
                               onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
                                 if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
                                   e.preventDefault();
-                                  void handleReplyQuestion(q, true);
+                                  void handleReplyQuestion(q, "queue");
                                 }
                               }}
                             />
@@ -2145,19 +2160,19 @@ export function ObsidianPanel({
                               type="button"
                               className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
                               disabled={busy || !draftVal.trim()}
-                              onClick={() => void handleReplyQuestion(q, true)}
-                              title="保存回复并自动拉起 DSH 后台会话按你的决策同步更新文档与日记"
+                              onClick={() => void handleReplyQuestion(q, "queue")}
+                              title="保存决策并加入待落地队列（不立即拉起会话，可攒批后统一处理或等凌晨复盘自动落地）"
                             >
-                              回复并立即落地
+                              保存决策（入队）
                             </button>
                             <button
                               type="button"
                               className="oak-ui-btn oak-ui-btn-sm"
-                              disabled={busy}
-                              onClick={() => void handleReplyQuestion(q, false)}
-                              title="先存为回复草稿，暂不触发后台落地"
+                              disabled={busy || !draftVal.trim()}
+                              onClick={() => void handleReplyQuestion(q, "dispatch")}
+                              title="保存决策并立即投递到本周复用的 DSH 协作会话同步更新文档与日记"
                             >
-                              仅存回复
+                              立即落地
                             </button>
                             <button
                               type="button"
@@ -3077,18 +3092,19 @@ export function ObsidianPanel({
                         type="button"
                         className="oak-ui-btn oak-ui-btn-primary"
                         disabled={busy || !selectedNotePath || !fbComment.trim()}
-                        onClick={() => void handleSubmitFeedback(true)}
+                        onClick={() => void handleSubmitFeedback(false)}
+                        title="默认先记入待改队列，连续审阅多篇后点下方「批量处理」在复用会话中统一改稿，或等凌晨自动处理"
                       >
-                        立即让 DSH 按意见改稿
+                        加入待改队列
                       </button>
                       <button
                         type="button"
                         className="oak-ui-btn"
                         disabled={busy || !selectedNotePath || !fbComment.trim()}
-                        onClick={() => void handleSubmitFeedback(false)}
-                        title="先记入待改队列，方便连续审阅完多篇后一键批量处理或等凌晨自动处理"
+                        onClick={() => void handleSubmitFeedback(true)}
+                        title="立即投递到本周复用的 DSH 协作会话按本条意见改稿"
                       >
-                        加入待改队列
+                        立即改稿
                       </button>
                     </div>
                   </div>

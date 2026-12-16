@@ -698,9 +698,60 @@ async function inspectNightlySchedule(
 
 const DISPATCH_RECENT_WINDOW_MS = 30 * 60 * 1000;
 
+function isSameComparableCwd(a?: string, b?: string): boolean {
+  if (!a || !b) return true;
+  return normalizeComparablePath(a) === normalizeComparablePath(b);
+}
+
+function isProjectInvestigationEntry(entry: Record<string, any>): boolean {
+  const title = typeof entry?.title === "string" ? entry.title.trim() : "";
+  return title.startsWith("项目排查：");
+}
+
+function findRecentCollabSessionFromCatalog(
+  entries: Array<Record<string, any>>,
+  currentIsoWeek: string,
+  timeZone: string,
+  effectiveCwd?: string
+): { sessionId: string; cwd?: string } | undefined {
+  let best: { sessionId: string; cwd?: string; sortTs: number } | undefined;
+  for (const entry of entries) {
+    const prompt = typeof entry?.prompt === "string" ? entry.prompt : "";
+    if (!prompt.includes(OAK_DISPATCH_MARKER) || isProjectInvestigationEntry(entry)) continue;
+
+    const sid =
+      typeof entry.lastDelivery?.targetSessionId === "string" && entry.lastDelivery.targetSessionId.trim()
+        ? entry.lastDelivery.targetSessionId.trim()
+        : typeof entry.target?.sessionId === "string" && entry.target.sessionId.trim()
+          ? entry.target.sessionId.trim()
+          : "";
+    if (!sid) continue;
+
+    const entryCwd =
+      typeof entry.target?.create?.cwd === "string" && entry.target.create.cwd.trim()
+        ? entry.target.create.cwd.trim()
+        : undefined;
+    if (!isSameComparableCwd(entryCwd, effectiveCwd)) continue;
+
+    const rawTs = entry.lastDelivery?.deliveredAt ?? entry.createdAt ?? entry.scheduledAt;
+    const parsedTs = typeof rawTs === "string" ? Date.parse(rawTs) : NaN;
+    if (!Number.isNaN(parsedTs)) {
+      if (getIsoWeekKey(new Date(parsedTs), timeZone) !== currentIsoWeek) {
+        continue;
+      }
+    }
+    const sortTs = Number.isNaN(parsedTs) ? 0 : parsedTs;
+    if (!best || sortTs >= best.sortTs) {
+      best = { sessionId: sid, ...(entryCwd ? { cwd: entryCwd } : {}), sortTs };
+    }
+  }
+  return best ? { sessionId: best.sessionId, ...(best.cwd ? { cwd: best.cwd } : {}) } : undefined;
+}
+
 export async function inspectDispatchedTasks(
   ctx: any,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  configPath?: string
 ): Promise<OakDispatchedTaskItem[]> {
   const scheduleSvc = ctx?.get?.("schedule") ?? ctx?.schedule;
   if (!scheduleSvc || typeof scheduleSvc.catalog !== "function") {
@@ -762,6 +813,26 @@ export async function inspectDispatchedTasks(
       });
     }
 
+    if (configPath) {
+      try {
+        const timeZone = defaultSystemTimeZone();
+        const currentIsoWeek = getIsoWeekKey(new Date(nowMs), timeZone);
+        const prev = readNightlyPluginState(configPath);
+        if (!prev.collabSessionId || prev.collabSessionIsoWeek !== currentIsoWeek) {
+          const found = findRecentCollabSessionFromCatalog(entries, currentIsoWeek, timeZone);
+          if (found) {
+            writeNightlyPluginState(configPath, {
+              collabSessionId: found.sessionId,
+              collabSessionIsoWeek: currentIsoWeek,
+              ...(found.cwd ? { collabSessionCwd: found.cwd } : {}),
+            });
+          }
+        }
+      } catch {
+        // ignore state persistence error during polling
+      }
+    }
+
     const rank: Record<OakDispatchedTaskState, number> = { running: 0, queued: 1, error: 2, done: 3 };
     items.sort((a, b) => rank[a.state] - rank[b.state] || b._sortTs - a._sortTs);
     return items.slice(0, 8).map(({ _sortTs: _ignored, ...rest }) => rest);
@@ -774,38 +845,39 @@ async function dispatchOneShotAgentTask(
   ctx: any,
   title: string,
   prompt: string,
-  options?: { currentSessionId?: string; targetCwd?: string; resolvedVaultPath?: string }
-): Promise<{ scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }> {
+  options?: {
+    currentSessionId?: string;
+    targetCwd?: string;
+    resolvedVaultPath?: string;
+    configPath?: string;
+    reuseSession?: boolean;
+  }
+): Promise<{
+  scheduled: boolean;
+  scheduleId?: string;
+  sessionId?: string;
+  reusedSession?: boolean;
+  error?: string;
+}> {
   const scheduleSvc = ctx?.get?.("schedule") ?? ctx?.schedule;
   if (!scheduleSvc || typeof scheduleSvc.create !== "function") {
     return { scheduled: false, error: "当前 DSH 宿主未挂载 schedule 服务，已保存记录供下次会话或凌晨复盘处理" };
   }
 
   try {
+    const now = new Date();
+    const nowMs = now.getTime();
+    const timeZone = defaultSystemTimeZone();
+    const currentIsoWeek = getIsoWeekKey(now, timeZone);
+    const reuseSession = options?.reuseSession !== false;
+
     let nightlyCwd: string | undefined;
+    let catalogEntries: Array<Record<string, any>> = [];
     if (typeof scheduleSvc.catalog === "function") {
-      const entries: Array<Record<string, any>> = await scheduleSvc.catalog();
-      const nightlyEntry = entries.find(isOakNightlyEntry);
+      catalogEntries = await scheduleSvc.catalog();
+      const nightlyEntry = catalogEntries.find(isOakNightlyEntry);
       if (typeof nightlyEntry?.target?.create?.cwd === "string" && nightlyEntry.target.create.cwd.trim()) {
         nightlyCwd = nightlyEntry.target.create.cwd.trim();
-      }
-      if (typeof scheduleSvc.edit === "function") {
-        const nowMs = Date.now();
-        for (const entry of entries) {
-          const p = typeof entry.prompt === "string" ? entry.prompt : "";
-          if (p.includes(OAK_DISPATCH_MARKER) && entry.status === "ended" && entry.id) {
-            const ts = Date.parse(entry.lastDelivery?.deliveredAt ?? entry.createdAt ?? "") || 0;
-            // Keep recently completed tasks briefly so the UI progress monitor can show completion
-            if (ts > 0 && nowMs - ts < DISPATCH_RECENT_WINDOW_MS) {
-              continue;
-            }
-            try {
-              await scheduleSvc.edit({ id: entry.id, action: "delete" });
-            } catch {
-              // ignore cleanup error
-            }
-          }
-        }
       }
     }
 
@@ -817,16 +889,115 @@ async function dispatchOneShotAgentTask(
       resolveWorkspaceForSession(workspaces, options?.currentSessionId)?.path ||
       undefined;
 
-    const created = await scheduleSvc.create({
+    // Resolve weekly-reused collaboration session BEFORE cleaning up ended schedule entries
+    let reusableSessionId: string | undefined;
+    if (reuseSession) {
+      if (options?.configPath) {
+        const pluginState = readNightlyPluginState(options.configPath);
+        if (
+          pluginState.collabSessionId &&
+          pluginState.collabSessionIsoWeek === currentIsoWeek &&
+          isSameComparableCwd(pluginState.collabSessionCwd, effectiveCwd)
+        ) {
+          reusableSessionId = pluginState.collabSessionId;
+        }
+      }
+      if (!reusableSessionId && catalogEntries.length > 0) {
+        const discovered = findRecentCollabSessionFromCatalog(
+          catalogEntries,
+          currentIsoWeek,
+          timeZone,
+          effectiveCwd
+        );
+        if (discovered) {
+          reusableSessionId = discovered.sessionId;
+          if (options?.configPath) {
+            try {
+              writeNightlyPluginState(options.configPath, {
+                collabSessionId: discovered.sessionId,
+                collabSessionIsoWeek: currentIsoWeek,
+                ...(effectiveCwd || discovered.cwd
+                  ? { collabSessionCwd: effectiveCwd ?? discovered.cwd }
+                  : {}),
+              });
+            } catch {
+              // ignore state write error
+            }
+          }
+        }
+      }
+    }
+
+    if (typeof scheduleSvc.edit === "function" && catalogEntries.length > 0) {
+      for (const entry of catalogEntries) {
+        const p = typeof entry.prompt === "string" ? entry.prompt : "";
+        if (p.includes(OAK_DISPATCH_MARKER) && entry.status === "ended" && entry.id) {
+          const ts = Date.parse(entry.lastDelivery?.deliveredAt ?? entry.createdAt ?? "") || 0;
+          // Keep recently completed tasks briefly so the UI progress monitor can show completion
+          if (ts > 0 && nowMs - ts < DISPATCH_RECENT_WINDOW_MS) {
+            continue;
+          }
+          try {
+            await scheduleSvc.edit({ id: entry.id, action: "delete" });
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+    }
+
+    const baseRequest = {
       title: title.slice(0, 110),
       prompt,
-      timing: { kind: "after", after_seconds: 1 },
+      timing: { kind: "after" as const, after_seconds: 1 },
+    };
+
+    if (reusableSessionId) {
+      try {
+        const created = await scheduleSvc.create({
+          ...baseRequest,
+          target: { kind: "session", sessionId: reusableSessionId },
+        });
+        return {
+          scheduled: true,
+          reusedSession: true,
+          ...(created?.id ? { scheduleId: String(created.id) } : {}),
+          sessionId:
+            typeof created?.target?.sessionId === "string" && created.target.sessionId.trim()
+              ? created.target.sessionId.trim()
+              : reusableSessionId,
+        };
+      } catch {
+        // Cached collaboration session may have been deleted in DSH; fall back to creating a fresh weekly session
+      }
+    }
+
+    const created = await scheduleSvc.create({
+      ...baseRequest,
       target: effectiveCwd ? { kind: "new_once", create: { cwd: effectiveCwd } } : { kind: "new_once" },
     });
+    const createdSessionId =
+      typeof created?.target?.sessionId === "string" && created.target.sessionId.trim()
+        ? created.target.sessionId.trim()
+        : undefined;
+
+    if (reuseSession && options?.configPath && createdSessionId) {
+      try {
+        writeNightlyPluginState(options.configPath, {
+          collabSessionId: createdSessionId,
+          collabSessionIsoWeek: currentIsoWeek,
+          ...(effectiveCwd ? { collabSessionCwd: effectiveCwd } : {}),
+        });
+      } catch {
+        // ignore state write error
+      }
+    }
+
     return {
       scheduled: true,
+      reusedSession: false,
       ...(created?.id ? { scheduleId: String(created.id) } : {}),
-      ...(created?.target?.sessionId ? { sessionId: String(created.target.sessionId) } : {}),
+      ...(createdSessionId ? { sessionId: createdSessionId } : {}),
     };
   } catch (err) {
     return {
@@ -1230,7 +1401,7 @@ export async function buildOakPanelSnapshot(
   const workspaces = listHostWorkspaces(ctx);
   const [nightlySchedule, dispatchedTasks] = await Promise.all([
     inspectNightlySchedule(ctx, workspaces, configPath),
-    inspectDispatchedTasks(ctx),
+    inspectDispatchedTasks(ctx, Date.now(), configPath),
   ]);
 
   let activeBackend: BackendKind | undefined;
@@ -1388,7 +1559,7 @@ export async function dispatchOakPanelAction(
       }
 
       case "dispatchTasksStatus": {
-        const tasks = await inspectDispatchedTasks(ctx);
+        const tasks = await inspectDispatchedTasks(ctx, Date.now(), configPath);
         return { status: 200, body: { ok: true, tasks } };
       }
 
@@ -1709,7 +1880,7 @@ export async function dispatchOakPanelAction(
         }
 
         let dispatched:
-          | { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }
+          | { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string }
           | undefined;
         if (extractRule) {
           const prompt = `${OAK_DISPATCH_MARKER} 用户在审阅知识库时判定文档《${title}》（原路径：\`${resolved.relPosixPath}\`，内容摘要：「${excerpt}」）**没有必要沉淀**并已移入归档，原因：「${reason}」。请先调用 oak_conventions（action="list"）查看已有规范避免重复，再基于用户给出的原因抽象提炼一条**脱离单篇具体文件名的通用建档过滤边界规则**（明确以后哪些类型的琐碎/重复/低价值内容不要单独建文档或卡片），调用 oak_conventions（action="add", category="ban" 或 "content", rule=..., source="discard:${resolved.relPosixPath}", reason="提炼自归档放弃文档《${title}》：${reason}"）存入「候选规范」供用户确认启用。`;
@@ -1721,6 +1892,7 @@ export async function dispatchOakPanelAction(
               currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
               targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
               resolvedVaultPath: loaded.resolvedVaultPath,
+              configPath: loaded.configPath,
             }
           );
         }
@@ -1791,7 +1963,7 @@ export async function dispatchOakPanelAction(
           ctx,
           `项目排查：${title}`,
           prompt,
-          { targetCwd: workspaceCwd, resolvedVaultPath: loaded.resolvedVaultPath }
+          { targetCwd: workspaceCwd, resolvedVaultPath: loaded.resolvedVaultPath, reuseSession: false }
         );
         if (!dispatched.scheduled) {
           return { status: 503, body: { error: dispatched.error ?? "无法在目标项目中创建排查会话" } };
@@ -1894,7 +2066,7 @@ export async function dispatchOakPanelAction(
         });
 
         let dispatched:
-          | { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }
+          | { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string }
           | undefined;
         if (
           Boolean(payload.dispatchNow) &&
@@ -1912,6 +2084,7 @@ export async function dispatchOakPanelAction(
               currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
               targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
               resolvedVaultPath: loaded.resolvedVaultPath,
+              configPath: loaded.configPath,
             }
           );
         }
@@ -1974,7 +2147,7 @@ export async function dispatchOakPanelAction(
         }
 
         let dispatched:
-          | { scheduled: boolean; scheduleId?: string; sessionId?: string; error?: string }
+          | { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string }
           | undefined;
         if (runNow) {
           const specHint =
@@ -1990,6 +2163,7 @@ export async function dispatchOakPanelAction(
               currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
               targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
               resolvedVaultPath: loaded.resolvedVaultPath,
+              configPath: loaded.configPath,
             }
           );
         }
@@ -2028,6 +2202,7 @@ export async function dispatchOakPanelAction(
             currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
             targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
             resolvedVaultPath: loaded.resolvedVaultPath,
+            configPath: loaded.configPath,
           }
         );
         if (!dispatched.scheduled) {
@@ -2174,6 +2349,7 @@ export async function dispatchOakPanelAction(
           currentSessionId: typeof payload.currentSessionId === "string" ? payload.currentSessionId : undefined,
           targetCwd: typeof payload.targetCwd === "string" ? payload.targetCwd : undefined,
           resolvedVaultPath: loadedForDispatch?.resolvedVaultPath,
+          configPath: loadedForDispatch?.configPath ?? configPath,
         });
         if (!dispatched.scheduled) {
           return { status: 503, body: { error: dispatched.error ?? "无法创建后台处理会话" } };

@@ -47,6 +47,12 @@ export interface OakNightlyPluginState {
   sessionPolicy?: OakNightlySessionPolicy;
   weeklyReportEnabled?: boolean;
   weeklySessionIsoWeek?: string;
+  /** 工作台协作派发（改稿批注 / 决策落地 / 规范提炼）按周复用的专用 DSH 会话 ID */
+  collabSessionId?: string;
+  /** 与 collabSessionId 对应的 ISO 周次（如 2026-W51），跨周自动轮换 */
+  collabSessionIsoWeek?: string;
+  /** 与 collabSessionId 绑定的工作区路径，避免切换 Vault 后错投 */
+  collabSessionCwd?: string;
 }
 
 const NIGHTLY_STATE_FILE_NAME = "nightly-state.json";
@@ -76,6 +82,15 @@ export function readNightlyPluginState(configPath: string): OakNightlyPluginStat
         : {}),
       ...(typeof rec.weeklySessionIsoWeek === "string" && rec.weeklySessionIsoWeek.trim()
         ? { weeklySessionIsoWeek: rec.weeklySessionIsoWeek.trim() }
+        : {}),
+      ...(typeof rec.collabSessionId === "string" && rec.collabSessionId.trim()
+        ? { collabSessionId: rec.collabSessionId.trim() }
+        : {}),
+      ...(typeof rec.collabSessionIsoWeek === "string" && rec.collabSessionIsoWeek.trim()
+        ? { collabSessionIsoWeek: rec.collabSessionIsoWeek.trim() }
+        : {}),
+      ...(typeof rec.collabSessionCwd === "string" && rec.collabSessionCwd.trim()
+        ? { collabSessionCwd: rec.collabSessionCwd.trim() }
         : {}),
     };
   } catch {

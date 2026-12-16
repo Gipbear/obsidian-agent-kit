@@ -2686,5 +2686,166 @@ describe("DSH schedule workspace and session targeting", () => {
     const okSnapRes = await dispatchOakPanelAction(ctx, "status", { configPath });
     expect((okSnapRes.body as any).promptInjection?.ok).toBe(true);
   });
+
+  it("reuses a dedicated weekly collaboration session for one-shot dispatches, rotates weekly, and falls back if deleted", async () => {
+    const tmp = makeTempDir("oak-collab-reuse-");
+    const vaultDir = path.join(tmp, "Vault");
+    const projectDir = path.join(tmp, "ProjectX");
+    fs.mkdirSync(vaultDir, { recursive: true });
+    fs.mkdirSync(projectDir, { recursive: true });
+    const configPath = path.join(tmp, "config.yaml");
+
+    writeConfigFile(configPath, {
+      vault: { path: vaultDir },
+      backend: { mode: "filesystem", obsidianCli: { bin: path.join(tmp, "unused-obsidian") } },
+    });
+
+    const noteRel = "40_AI_Drafts/Work/2026-12-15-spec.md";
+    const noteAbs = path.join(vaultDir, noteRel);
+    fs.mkdirSync(path.dirname(noteAbs), { recursive: true });
+    fs.writeFileSync(noteAbs, "# 方案评审\n\n正文内容。\n", "utf8");
+
+    const entries: Array<Record<string, any>> = [];
+    let nextId = 1;
+    let rejectSessionId: string | undefined;
+
+    const scheduleSvc = {
+      async catalog() {
+        return entries;
+      },
+      async create(req: Record<string, any>) {
+        if (req.target?.kind === "session" && req.target?.sessionId === rejectSessionId) {
+          throw new Error("session not found");
+        }
+        const entry = {
+          id: `sched-${nextId++}`,
+          title: req.title,
+          prompt: req.prompt,
+          status: "active",
+          createdAt: new Date().toISOString(),
+          target: req.target,
+        };
+        entries.push(entry);
+        return entry;
+      },
+      async edit(req: Record<string, any>) {
+        const idx = entries.findIndex((e) => e.id === req.id);
+        if (idx >= 0 && req.action === "delete") {
+          entries.splice(idx, 1);
+        }
+        return { ok: true };
+      },
+    };
+    const registeredWorkspaces: Array<{ id: string; title: string; path: string; sessionIds: string[] }> = [];
+    const workspaceRegistry = {
+      list() {
+        return registeredWorkspaces;
+      },
+      async resolveByPath(p: string) {
+        return registeredWorkspaces.find((w) => path.resolve(w.path) === path.resolve(p));
+      },
+      async create(p: string, title?: string) {
+        const existing = registeredWorkspaces.find((w) => path.resolve(w.path) === path.resolve(p));
+        if (existing) return existing;
+        const ws = {
+          id: `ws-${registeredWorkspaces.length + 1}`,
+          title: title ?? path.basename(p),
+          path: path.resolve(p),
+          sessionIds: [],
+        };
+        registeredWorkspaces.push(ws);
+        return ws;
+      },
+    };
+    const ctx = { schedule: scheduleSvc, workspaceRegistry };
+
+    // 1. First collaboration dispatch creates this week's new_once session
+    const first = await dispatchOakPanelAction(ctx, "feedbackAdd", {
+      configPath,
+      targetPath: noteRel,
+      scope: "tone",
+      comment: "语气更紧凑些",
+      runNow: true,
+    });
+    expect(first.status).toBe(200);
+    expect((first.body as any).dispatched?.scheduled).toBe(true);
+    expect((first.body as any).dispatched?.reusedSession).toBe(false);
+    expect(entries[0]!.target).toEqual({ kind: "new_once", create: { cwd: path.resolve(vaultDir) } });
+
+    // Simulate DSH asynchronously delivering the first task to session "sess-collab-w1"
+    entries[0]!.status = "ended";
+    entries[0]!.lastDelivery = {
+      deliveredAt: new Date().toISOString(),
+      targetSessionId: "sess-collab-w1",
+    };
+
+    // 2. Second collaboration dispatch (decision) in the same week discovers & reuses "sess-collab-w1"
+    const qAdd = await dispatchOakPanelAction(ctx, "questionAdd", {
+      configPath,
+      question: "是否合并配置？",
+      source: "ai",
+    });
+    const qId = (qAdd.body as any).item.id;
+
+    // 2a. Saving decision with dispatchNow: false queues it without creating a schedule
+    const qQueue = await dispatchOakPanelAction(ctx, "questionUpdate", {
+      configPath,
+      id: qId,
+      reply: "合并到统一配置",
+      status: "resolved",
+      dispatchNow: false,
+    });
+    expect(qQueue.status).toBe(200);
+    expect((qQueue.body as any).dispatched).toBeUndefined();
+    expect(entries).toHaveLength(1);
+
+    // 2b. Dispatching collaboration reuses "sess-collab-w1"
+    const second = await dispatchOakPanelAction(ctx, "dispatchCollaboration", {
+      configPath,
+      mode: "questions",
+    });
+    expect(second.status).toBe(200);
+    expect((second.body as any).dispatched?.reusedSession).toBe(true);
+    expect((second.body as any).dispatched?.sessionId).toBe("sess-collab-w1");
+    expect(entries[1]!.target).toEqual({ kind: "session", sessionId: "sess-collab-w1" });
+
+    // 3. Project investigation still uses new_once in target project workspace (never reuses Vault collab session)
+    const inv = await dispatchOakPanelAction(ctx, "noteInvestigateInWorkspace", {
+      configPath,
+      relPosixPath: noteRel,
+      workspaceCwd: projectDir,
+      question: "核对项目源码",
+    });
+    expect(inv.status).toBe(200);
+    expect((inv.body as any).dispatched?.reusedSession).toBe(false);
+    expect(entries[2]!.target).toEqual({ kind: "new_once", create: { cwd: projectDir } });
+
+    // 4. If cached session was deleted in DSH, dispatch falls back to creating a fresh new_once session
+    rejectSessionId = "sess-collab-w1";
+    const fallback = await dispatchOakPanelAction(ctx, "dispatchCollaboration", {
+      configPath,
+      mode: "all",
+    });
+    expect(fallback.status).toBe(200);
+    expect((fallback.body as any).dispatched?.scheduled).toBe(true);
+    expect((fallback.body as any).dispatched?.reusedSession).toBe(false);
+    expect(entries[3]!.target).toEqual({ kind: "new_once", create: { cwd: path.resolve(vaultDir) } });
+
+    // 5. Rotating to a new ISO week ignores previous week's cached collabSessionId
+    rejectSessionId = undefined;
+    entries.length = 0;
+    writeNightlyPluginState(configPath, {
+      collabSessionId: "sess-old-week",
+      collabSessionIsoWeek: "2020-W01",
+      collabSessionCwd: path.resolve(vaultDir),
+    });
+    const nextWeek = await dispatchOakPanelAction(ctx, "dispatchCollaboration", {
+      configPath,
+      mode: "feedback",
+    });
+    expect(nextWeek.status).toBe(200);
+    expect((nextWeek.body as any).dispatched?.reusedSession).toBe(false);
+    expect(entries[0]!.target).toEqual({ kind: "new_once", create: { cwd: path.resolve(vaultDir) } });
+  });
 });
 
