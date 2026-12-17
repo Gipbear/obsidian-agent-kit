@@ -2326,16 +2326,16 @@ describe("DSH open in Obsidian", () => {
   });
 
   it.each([
-    ["win32", "rundll32.exe", ["url.dll,FileProtocolHandler"], { windowsHide: true }],
-    ["darwin", "open", [], {}],
-    ["linux", "xdg-open", [], {}],
-  ] as const)("launches on %s with the URI in one detached argument", async (platform, command, args, extraOptions) => {
+    ["win32", "rundll32.exe", ["url.dll,FileProtocolHandler"]],
+    ["darwin", "open", []],
+    ["linux", "xdg-open", []],
+  ] as const)("launches on %s with the URI in one detached argument without hiding the window", async (platform, command, args) => {
     const uri = "obsidian://open?vault=My%20Vault&file=Test.md";
     const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
     const spawnProcess = vi.fn().mockReturnValue(child);
     const launching = launchObsidianUri(uri, spawnProcess, platform);
     expect(spawnProcess).toHaveBeenCalledExactlyOnceWith(
-      command, [...args, uri], { detached: true, stdio: "ignore", ...extraOptions }
+      command, [...args, uri], { detached: true, stdio: "ignore" }
     );
     child.emit("spawn");
     await launching;

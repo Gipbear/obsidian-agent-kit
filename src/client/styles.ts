@@ -1040,11 +1040,19 @@ export const OAK_PANEL_CSS = `
   border-color: var(--oak-hm-gold);
 }
 
-.oak-hm-cell {
-  appearance: none;
+.oak-hm-cell,
+.oak-hm-spacer {
   width: 100%;
   aspect-ratio: 1 / 1;
   min-width: 9px;
+}
+
+.oak-hm-spacer {
+  pointer-events: none;
+}
+
+.oak-hm-cell {
+  appearance: none;
   min-height: 0;
   padding: 0;
   cursor: pointer;

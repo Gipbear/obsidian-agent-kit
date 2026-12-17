@@ -96,9 +96,27 @@ export const HEATMAP_DIMENSIONS = [
   { value: "ai", label: "AI 调用" },
 ] as const;
 export const HEATMAP_SPANS = [{ weeks: 26, label: "半年" }, { weeks: 52, label: "全年" }] as const;
-export const HEATMAP_WEEKDAYS = ["日", "一", "", "三", "", "五", ""];
+export const HEATMAP_WEEKDAYS = ["一", "", "三", "", "五", "", "日"];
 export const HEATMAP_LEVELS = [0, 1, 2, 3, 4];
 export type HeatmapDimension = (typeof HEATMAP_DIMENSIONS)[number]["value"];
+
+export function buildHeatmapCalendarLayout(days: OakActivityHeatmapDay[]): {
+  leadingBlanks: number;
+  weeks: number;
+  months: Array<{ key: string; column: number }>;
+} {
+  // Align columns to Monday–Sunday calendar weeks so weekday rows stay fixed
+  // and today lands on its actual weekday in the final partial week column.
+  const leadingBlanks = days.length ? (new Date(`${days[0].date}T00:00:00Z`).getUTCDay() + 6) % 7 : 0;
+  const weeks = Math.ceil((days.length + leadingBlanks) / 7);
+  const months: Array<{ key: string; column: number }> = [];
+  for (const [index, day] of days.entries()) {
+    const key = day.date.slice(0, 7);
+    if (months.at(-1)?.key !== key) months.push({ key, column: Math.floor((leadingBlanks + index) / 7) + 1 });
+  }
+  if (months.length > 1 && months[1].column < 3) months.shift();
+  return { leadingBlanks, weeks, months };
+}
 
 export function activityValue(day: OakActivityHeatmapDay, dimension: HeatmapDimension): number {
   if (dimension === "notes") return day.notes;
@@ -148,20 +166,11 @@ export function ActivityHeatmap({
     else if (bounds.left < viewport.left) scroll.scrollLeft -= viewport.left - bounds.left;
   }, [item?.date, span]);
 
-  // A rolling interval starts on an arbitrary weekday. Rotate the row labels to
-  // keep their dates accurate without adding an extra partial week column.
-  const firstWeekday = days.length ? new Date(`${days[0].date}T00:00:00Z`).getUTCDay() : 0;
-  const weeks = Math.ceil(days.length / 7);
+  const { leadingBlanks, weeks, months } = buildHeatmapCalendarLayout(days);
   const columns = `repeat(${weeks}, minmax(9px, 1fr))`;
-  const months: Array<{ key: string; column: number }> = [];
-  for (const [index, day] of days.entries()) {
-    const key = day.date.slice(0, 7);
-    if (months.at(-1)?.key !== key) months.push({ key, column: Math.floor(index / 7) + 1 });
-  }
-  if (months.length > 1 && months[1].column < 3) months.shift();
 
   const handleCellKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    const row = index % 7;
+    const row = (leadingBlanks + index) % 7;
     const next = event.key === "ArrowLeft" ? index - 7
       : event.key === "ArrowRight" ? index + 7
       : event.key === "ArrowUp" && row > 0 ? index - 1
@@ -215,11 +224,14 @@ export function ActivityHeatmap({
                 ))}
               </div>
               <div className="oak-hm-weekdays" aria-hidden="true">
-                {Array.from({ length: 7 }, (_, row) => (
-                  <span key={row}>{HEATMAP_WEEKDAYS[(firstWeekday + row) % 7]}</span>
+                {HEATMAP_WEEKDAYS.map((label, row) => (
+                  <span key={row}>{label}</span>
                 ))}
               </div>
               <div className="oak-hm-grid" style={{ gridTemplateColumns: columns }} role="group" aria-label="每日活跃记录">
+                {Array.from({ length: leadingBlanks }, (_, blank) => (
+                  <span key={`blank-${blank}`} className="oak-hm-spacer" aria-hidden="true" />
+                ))}
                 {days.map((day, index) => {
                   const selected = day.date === item.date;
                   const label = `${day.date} · ${day.hasDaily ? "已有日记" : "无日记"}${day.highlight ? " · 重点标记" : ""} · 新建/更新 ${day.notes} 篇 · AI 调用 ${day.aiCalls} 次`;

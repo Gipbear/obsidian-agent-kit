@@ -275,10 +275,12 @@ export function launchObsidianUri(
   // Keep the entire URI in one argument (including any '&') without a shell.
   const args = isWindows ? ["url.dll,FileProtocolHandler", uri] : [uri];
   return new Promise((resolve, reject) => {
+    // rundll32.exe is a GUI-subsystem binary and forwards STARTUPINFO.wShowWindow
+    // to FileProtocolHandler -> ShellExecute. Do NOT set windowsHide: true,
+    // otherwise Obsidian launches with SW_HIDE and its window is invisible.
     const child = spawnProcess(command, args, {
       detached: true,
       stdio: "ignore",
-      ...(isWindows ? { windowsHide: true } : {}),
     });
     child.once("error", reject);
     child.once("spawn", () => {
