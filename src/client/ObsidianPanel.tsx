@@ -726,17 +726,20 @@ export function ObsidianPanel({
     }
   };
 
-  const handleReplyQuestion = async (item: OakQuestionItem, mode: "queue" | "dispatch" | "draft") => {
+  const handleReplyQuestion = async (item: OakQuestionItem, mode: "queue" | "dispatch" | "discuss" | "draft") => {
     const replyText = (replyDrafts[item.id] ?? item.reply).trim();
-    const markResolved = mode === "queue" || mode === "dispatch";
+    const markDecided = mode === "queue" || mode === "dispatch";
     const dispatchNow = mode === "dispatch" && Boolean(replyText);
+    const nextStatus: QuestionStatus | undefined =
+      mode === "discuss" ? "discussing" : markDecided ? "decided" : undefined;
     setBusy(true);
     setBanner(null);
     try {
       const res = await oakClientApi.updateQuestion({
         id: item.id,
         reply: replyText,
-        ...(markResolved ? { status: "resolved", dispatchNow } : {}),
+        ...(nextStatus ? { status: nextStatus } : {}),
+        ...(markDecided ? { dispatchNow } : {}),
         ...(currentSessionId ? { currentSessionId } : {}),
       });
       syncQuestionsState(res.questions);
@@ -753,6 +756,11 @@ export function ObsidianPanel({
             ? `已保存 [${item.id}] 决策并派发至${sessionHint}落地执行（顶部状态条自动跟踪进度）`
             : `已保存 [${item.id}] 决策（${res.dispatched?.error || "将在下次会话或凌晨复盘中自动落地"}）`,
         });
+      } else if (mode === "discuss") {
+        setBanner({
+          kind: "ok",
+          text: `已将 [${item.id}] 标记为「讨论中」（不会提前注入系统提示词或关闭待办）`,
+        });
       } else if (mode === "queue" && replyText) {
         setBanner({
           kind: "ok",
@@ -761,11 +769,31 @@ export function ObsidianPanel({
       } else {
         setBanner({
           kind: "ok",
-          text: markResolved
+          text: markDecided
             ? `已关闭 [${item.id}]`
             : `已保存 [${item.id}] 的回复草稿（未触发落地）`,
         });
       }
+    } catch (err) {
+      setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleArchiveQuestions = async () => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await oakClientApi.archiveQuestions(14);
+      syncQuestionsState(res.questions);
+      setBanner({
+        kind: "ok",
+        text:
+          res.archivedCount > 0
+            ? `已归档 ${res.archivedCount} 条超 14 天已闭环问题至 ${res.archivePaths.join("、")}`
+            : "暂无超过 14 天的已闭环问题需要归档",
+      });
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -1996,6 +2024,15 @@ export function ObsidianPanel({
                   <button
                     type="button"
                     className="oak-ui-btn oak-ui-btn-sm"
+                    disabled={busy}
+                    title="将超过 14 天的已闭环问题归档到 90_Archive/Questions/"
+                    onClick={() => void handleArchiveQuestions()}
+                  >
+                    归档旧记录
+                  </button>
+                  <button
+                    type="button"
+                    className="oak-ui-btn oak-ui-btn-sm"
                     onClick={() => setShowNewQuestionForm((v) => !v)}
                   >
                     {showNewQuestionForm ? "收起" : "+ 新增问题"}
@@ -2194,6 +2231,15 @@ export function ObsidianPanel({
                               title="保存决策并立即投递到本周复用的 DSH 协作会话同步更新文档与日记"
                             >
                               立即落地
+                            </button>
+                            <button
+                              type="button"
+                              className="oak-ui-btn oak-ui-btn-sm"
+                              disabled={busy || !draftVal.trim()}
+                              onClick={() => void handleReplyQuestion(q, "discuss")}
+                              title="保存反问或讨论意见，保持在讨论中状态（不注入系统提示词，不关闭问题）"
+                            >
+                              讨论中
                             </button>
                             <button
                               type="button"

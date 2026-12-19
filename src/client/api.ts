@@ -293,6 +293,15 @@ export const oakClientApi = {
     return callOakAction("questionRemove", { id });
   },
 
+  archiveQuestions(olderThanDays = 14): Promise<{
+    ok: boolean;
+    archivedCount: number;
+    archivePaths: string[];
+    questions: OakQuestionItem[];
+  }> {
+    return callOakAction("questionArchive", { olderThanDays });
+  },
+
   addFeedback(params: {
     targetPath: string;
     scope?: FeedbackScope;

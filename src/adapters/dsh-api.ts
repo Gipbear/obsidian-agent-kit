@@ -40,6 +40,7 @@ import {
   addDocFeedback,
   addQuestion,
   addWritingConvention,
+  archiveOldQuestions,
   DEFAULT_WRITING_CONVENTIONS,
   getLedgerRelPaths,
   isCollaborationLedgerPath,
@@ -2147,6 +2148,27 @@ export async function dispatchOakPanelAction(
         const { backend } = await resolveBackend(loaded.config, guard);
         const questions = await removeQuestion(loaded.config, guard, backend, id);
         return { status: 200, body: { ok: true, questions } };
+      }
+
+      case "questionArchive": {
+        const olderThanDays =
+          typeof payload.olderThanDays === "number" && Number.isFinite(payload.olderThanDays)
+            ? payload.olderThanDays
+            : 14;
+        const loaded = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(loaded.config);
+        const { backend } = await resolveBackend(loaded.config, guard);
+        const archived = await archiveOldQuestions(loaded.config, guard, backend, { olderThanDays });
+        const questions = await listQuestions(loaded.config, guard, backend);
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            archivedCount: archived.archivedCount,
+            archivePaths: archived.archivePaths,
+            questions,
+          },
+        };
       }
 
       case "feedbackAdd": {
