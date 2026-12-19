@@ -2,7 +2,8 @@ import path from "node:path";
 import type { ObsidianBackend } from "../backends/index.js";
 import type { ObsidianKitConfig } from "../config/schema.js";
 import type { VaultSecurityGuard } from "../security/guard.js";
-import { parseMarkdownNote, serializeMarkdownNote } from "./markdown.js";
+import { formatLocalDate, parseMarkdownNote, serializeMarkdownNote } from "./markdown.js";
+import { modifyNote } from "./modify.js";
 
 export const PENDING_QUESTIONS_FILENAME = "Pending_Questions.md";
 export const DOC_FEEDBACK_FILENAME = "Doc_Feedback.md";
@@ -14,7 +15,7 @@ export const COLLABORATION_LEDGER_BASENAMES = new Set<string>([
   WRITING_SPEC_FILENAME,
 ]);
 
-export type QuestionStatus = "open" | "resolved";
+export type QuestionStatus = "open" | "discussing" | "decided" | "done" | "dropped" | "resolved";
 export type QuestionSource = "ai" | "user";
 
 export interface OakQuestionItem {
@@ -25,9 +26,16 @@ export interface OakQuestionItem {
   status: QuestionStatus;
   source: QuestionSource;
   reply: string;
+  /** AI 落地后的结论摘要（与用户原始回复 reply 分开保存） */
+  conclusion?: string;
+  /** 落地凭证：关联文档路径、commit hash 或待办 ID（如 T-20261219-01） */
+  evidence?: string;
   followupHandled: boolean;
   createdAt: string;
   resolvedAt?: string;
+  handledAt?: string;
+  /** 保留用户在 Obsidian 中手写的未知字段、补充段落或 callout */
+  extraLines?: string[];
 }
 
 export type FeedbackScope = "general" | "tone" | "format" | "content";
@@ -44,6 +52,8 @@ export interface OakDocFeedbackItem {
   resolution?: string;
   createdAt: string;
   appliedAt?: string;
+  /** 保留用户在 Obsidian 中手写的未知字段、补充段落或 callout */
+  extraLines?: string[];
 }
 
 export type WritingConventionCategory = "tone" | "format" | "content" | "ban";
@@ -170,20 +180,83 @@ export function isCollaborationLedgerPath(config: ObsidianKitConfig, relPosixPat
   );
 }
 
+export function isQuestionBackReply(reply: string): boolean {
+  const trimmed = reply.trim();
+  if (!trimmed) return false;
+  return /(?:你觉得呢|你看呢|怎么看|行吗|可以吗|好不好|对吗|是不是|要不要)[？?]?$/.test(trimmed) || /[？?]$/.test(trimmed);
+}
+
+export function isQuestionDecidedPending(q: OakQuestionItem): boolean {
+  return (q.status === "decided" || q.status === "resolved") && !q.followupHandled && q.reply.trim().length > 0;
+}
+
+export function isQuestionClosedStatus(status: QuestionStatus): boolean {
+  return status === "decided" || status === "done" || status === "dropped" || status === "resolved";
+}
+
+function parseQuestionStatusValue(val: string, fallback: QuestionStatus): QuestionStatus {
+  const lower = val.trim().toLowerCase();
+  if (lower === "open" || lower === "待解决") return "open";
+  if (lower === "discussing" || lower === "讨论中") return "discussing";
+  if (lower === "decided" || lower === "已拍板") return "decided";
+  if (lower === "done" || lower === "已落地") return "done";
+  if (lower === "dropped" || lower === "已放弃") return "dropped";
+  if (lower === "resolved" || lower === "已解决") return "resolved";
+  return fallback;
+}
+
+/** 提取用户在台账文件里手写的非标准 ## 自定义小节，重写时原样附在文末不丢失。 */
+function extractCustomLedgerSections(raw: string | undefined, isKnownHeading: (heading: string) => boolean): string[] {
+  if (!raw) return [];
+  const { body } = parseMarkdownNote(raw, { lenient: true });
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+  const customBlocks: string[] = [];
+  let currentBlock: string[] | null = null;
+
+  const flush = () => {
+    if (currentBlock) {
+      const joined = currentBlock.join("\n").trim();
+      if (joined) customBlocks.push(joined);
+      currentBlock = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith("## ")) {
+      flush();
+      if (!isKnownHeading(line.trim())) {
+        currentBlock = [line];
+      }
+      continue;
+    }
+    if (currentBlock) {
+      currentBlock.push(line);
+    }
+  }
+  flush();
+  return customBlocks;
+}
+
 // ============================================================================
 // 1. Pending Questions Ledger (Pending_Questions.md)
 // ============================================================================
 
+const isKnownQuestionHeading = (h: string) => /待解决|讨论中|已拍板|已解决|open|discussing|decided|resolved/i.test(h);
+
 export function parseQuestionsMarkdown(raw: string): OakQuestionItem[] {
-  const { body } = parseMarkdownNote(raw);
+  const { body } = parseMarkdownNote(raw, { lenient: true });
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   const items: OakQuestionItem[] = [];
 
   let current: OakQuestionItem | null = null;
   let sectionDefaultStatus: QuestionStatus = "open";
+  let inCustomSection = false;
 
   const flush = () => {
     if (current && current.question.trim()) {
+      if (current.extraLines && current.extraLines.length === 0) {
+        delete current.extraLines;
+      }
       items.push(current);
     }
     current = null;
@@ -193,13 +266,24 @@ export function parseQuestionsMarkdown(raw: string): OakQuestionItem[] {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith("## ")) {
       flush();
+      if (!isKnownQuestionHeading(trimmed)) {
+        inCustomSection = true;
+        continue;
+      }
+      inCustomSection = false;
       if (/已解决|resolved/i.test(trimmed)) {
         sectionDefaultStatus = "resolved";
+      } else if (/讨论中|discussing/i.test(trimmed)) {
+        sectionDefaultStatus = "discussing";
+      } else if (/已拍板|decided/i.test(trimmed)) {
+        sectionDefaultStatus = "decided";
       } else {
         sectionDefaultStatus = "open";
       }
       continue;
     }
+
+    if (inCustomSection) continue;
 
     const h3Match = /^###\s+\[([^\]]+)\]\s+(.+)$/.exec(trimmed);
     if (h3Match) {
@@ -215,20 +299,25 @@ export function parseQuestionsMarkdown(raw: string): OakQuestionItem[] {
         // 插件写出的条目都会显式包含「- 已落地：true/false」行。
         followupHandled: false,
         createdAt: "",
+        extraLines: [],
       };
       continue;
     }
 
     if (!current) continue;
+    if (trimmed === "" || /^_暂无/.test(trimmed)) continue;
 
     const fieldMatch = /^-\s*([^：:]+)[：:]\s*(.*)$/.exec(trimmed);
-    if (!fieldMatch) continue;
+    if (!fieldMatch) {
+      current.extraLines!.push(rawLine);
+      continue;
+    }
     const key = fieldMatch[1]!.trim();
     const val = fieldMatch[2]!.trim();
 
     switch (key) {
       case "状态":
-        current.status = val === "resolved" || val === "已解决" ? "resolved" : "open";
+        current.status = parseQuestionStatusValue(val, sectionDefaultStatus);
         break;
       case "来源":
         current.source = val === "user" || val === "用户" ? "user" : "ai";
@@ -244,6 +333,9 @@ export function parseQuestionsMarkdown(raw: string): OakQuestionItem[] {
       case "解决时间":
         if (val) current.resolvedAt = val;
         break;
+      case "落地时间":
+        if (val) current.handledAt = val;
+        break;
       case "已落地":
         current.followupHandled = val === "true" || val === "是";
         break;
@@ -253,7 +345,14 @@ export function parseQuestionsMarkdown(raw: string): OakQuestionItem[] {
       case "回复":
         current.reply = val;
         break;
+      case "落地结论":
+        if (val) current.conclusion = val;
+        break;
+      case "落地凭证":
+        if (val) current.evidence = val;
+        break;
       default:
+        current.extraLines!.push(rawLine);
         break;
     }
   }
@@ -261,9 +360,9 @@ export function parseQuestionsMarkdown(raw: string): OakQuestionItem[] {
   return items;
 }
 
-export function serializeQuestionsMarkdown(items: OakQuestionItem[]): string {
-  const openItems = items.filter((q) => q.status === "open");
-  const resolvedItems = items.filter((q) => q.status === "resolved");
+export function serializeQuestionsMarkdown(items: OakQuestionItem[], customSections: string[] = []): string {
+  const openItems = items.filter((q) => q.status === "open" || q.status === "discussing");
+  const resolvedItems = items.filter((q) => q.status !== "open" && q.status !== "discussing");
 
   const renderItem = (item: OakQuestionItem): string => {
     const lines = [
@@ -273,17 +372,21 @@ export function serializeQuestionsMarkdown(items: OakQuestionItem[]): string {
       ...(item.relatedPath ? [`- 关联：\`${singleLine(item.relatedPath)}\``] : []),
       `- 创建时间：${item.createdAt || nowReadableTime()}`,
       ...(item.resolvedAt ? [`- 解决时间：${item.resolvedAt}`] : []),
+      ...(item.handledAt ? [`- 落地时间：${item.handledAt}`] : []),
       `- 已落地：${item.followupHandled ? "true" : "false"}`,
       `- 背景：${singleLine(item.context)}`,
       `- 回复：${singleLine(item.reply)}`,
+      ...(item.conclusion ? [`- 落地结论：${singleLine(item.conclusion)}`] : []),
+      ...(item.evidence ? [`- 落地凭证：${singleLine(item.evidence)}`] : []),
+      ...(item.extraLines ?? []),
     ];
     return lines.join("\n");
   };
 
-  const body = [
+  const bodyParts = [
     "# 待决策问题台账",
     "",
-    "> 凌晨复盘或日常任务中需要你拍板的问题汇总于此。可在 DSH 工作台直接回复、标为已解决或新增问题，也可直接在 Obsidian 编辑本文件。",
+    "> 凌晨复盘或日常任务中需要你拍板的问题汇总于此。可在 DSH 工作台直接回复、标为讨论中/已拍板或新增问题，也可直接在 Obsidian 编辑本文件。",
     "",
     "## 待解决",
     "",
@@ -292,14 +395,18 @@ export function serializeQuestionsMarkdown(items: OakQuestionItem[]): string {
     "## 已解决",
     "",
     resolvedItems.length > 0 ? resolvedItems.map(renderItem).join("\n\n") : "_暂无已解决记录_",
-  ].join("\n");
+  ];
+
+  if (customSections.length > 0) {
+    bodyParts.push("", ...customSections);
+  }
 
   return serializeMarkdownNote(
     {
       type: "oak-questions",
       updated: new Date().toISOString(),
     },
-    body
+    bodyParts.join("\n")
   );
 }
 
@@ -307,31 +414,47 @@ export async function listQuestions(
   config: ObsidianKitConfig,
   _guard: VaultSecurityGuard,
   backend: ObsidianBackend,
-  options?: { status?: QuestionStatus | "unhandled_resolved" }
+  options?: {
+    status?: QuestionStatus | "unhandled_resolved" | "active" | "closed";
+    since?: string;
+    limit?: number;
+    project?: string;
+  }
 ): Promise<OakQuestionItem[]> {
   const { questionsRelPath } = getLedgerRelPaths(config);
   if (!(await backend.exists(questionsRelPath))) {
     return [];
   }
   const raw = await backend.readNote(questionsRelPath);
-  const all = parseQuestionsMarkdown(raw);
-  if (!options?.status) return all;
-  if (options.status === "unhandled_resolved") {
-    return all.filter((q) => q.status === "resolved" && !q.followupHandled && q.reply.trim().length > 0);
+  let all = parseQuestionsMarkdown(raw);
+  if (options?.status) {
+    if (options.status === "unhandled_resolved") {
+      all = all.filter(isQuestionDecidedPending);
+    } else if (options.status === "active") {
+      all = all.filter((q) => q.status === "open" || q.status === "discussing");
+    } else if (options.status === "closed" || options.status === "resolved") {
+      all = all.filter((q) => isQuestionClosedStatus(q.status));
+    } else {
+      all = all.filter((q) => q.status === options.status);
+    }
   }
-  return all.filter((q) => q.status === options.status);
-}
-
-async function saveQuestionsList(
-  config: ObsidianKitConfig,
-  guard: VaultSecurityGuard,
-  backend: ObsidianBackend,
-  items: OakQuestionItem[]
-): Promise<void> {
-  const { questionsRelPath } = getLedgerRelPaths(config);
-  const md = serializeQuestionsMarkdown(items);
-  guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
-  await backend.writeNote(questionsRelPath, md);
+  if (options?.since) {
+    const since = options.since.trim();
+    all = all.filter((q) => {
+      const ts = (q.resolvedAt || q.createdAt || "").slice(0, 10);
+      return ts >= since;
+    });
+  }
+  if (options?.project) {
+    const kw = options.project.trim().toLowerCase();
+    all = all.filter((q) =>
+      `${q.relatedPath ?? ""} ${q.question} ${q.context}`.toLowerCase().includes(kw)
+    );
+  }
+  if (options?.limit && options.limit > 0) {
+    all = all.slice(0, options.limit);
+  }
+  return all;
 }
 
 export async function addQuestion(
@@ -349,36 +472,45 @@ export async function addQuestion(
   if (!cleanQ) {
     throw new Error("问题内容不能为空");
   }
-  const all = await listQuestions(config, guard, backend);
-  const existingOpen = all.find(
-    (q) => q.status === "open" && q.question.toLowerCase() === cleanQ.toLowerCase()
-  );
-  if (existingOpen) {
-    if (input.context && !existingOpen.context) {
-      existingOpen.context = singleLine(input.context);
+  const { questionsRelPath } = getLedgerRelPaths(config);
+  const outcome = await modifyNote(backend, questionsRelPath, (raw) => {
+    const all = raw !== undefined ? parseQuestionsMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownQuestionHeading);
+    const existingOpen = all.find(
+      (q) => (q.status === "open" || q.status === "discussing") && q.question.toLowerCase() === cleanQ.toLowerCase()
+    );
+    if (existingOpen) {
+      let changed = false;
+      if (input.context && !existingOpen.context) {
+        existingOpen.context = singleLine(input.context);
+        changed = true;
+      }
+      if (input.relatedPath && !existingOpen.relatedPath) {
+        existingOpen.relatedPath = input.relatedPath.trim();
+        changed = true;
+      }
+      const md = changed ? serializeQuestionsMarkdown(all, customSections) : undefined;
+      if (md !== undefined) guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+      return { content: md, result: { item: existingOpen, all, deduplicated: true } };
     }
-    if (input.relatedPath && !existingOpen.relatedPath) {
-      existingOpen.relatedPath = input.relatedPath.trim();
-    }
-    await saveQuestionsList(config, guard, backend, all);
-    return { item: existingOpen, all, deduplicated: true };
-  }
 
-  const item: OakQuestionItem = {
-    id: allocateNextId("Q", all.map((x) => x.id)),
-    question: cleanQ,
-    context: singleLine(input.context ?? ""),
-    ...(input.relatedPath?.trim() ? { relatedPath: input.relatedPath.trim() } : {}),
-    status: "open",
-    source: input.source ?? "ai",
-    reply: "",
-    followupHandled: false,
-    createdAt: nowReadableTime(),
-  };
-
-  const next = [item, ...all];
-  await saveQuestionsList(config, guard, backend, next);
-  return { item, all: next, deduplicated: false };
+    const item: OakQuestionItem = {
+      id: allocateNextId("Q", all.map((x) => x.id)),
+      question: cleanQ,
+      context: singleLine(input.context ?? ""),
+      ...(input.relatedPath?.trim() ? { relatedPath: input.relatedPath.trim() } : {}),
+      status: "open",
+      source: input.source ?? "ai",
+      reply: "",
+      followupHandled: false,
+      createdAt: nowReadableTime(),
+    };
+    const next = [item, ...all];
+    const md = serializeQuestionsMarkdown(next, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: { item, all: next, deduplicated: false } };
+  });
+  return outcome.result;
 }
 
 export async function updateQuestion(
@@ -392,51 +524,81 @@ export async function updateQuestion(
     question?: string;
     context?: string;
     followupHandled?: boolean;
+    conclusion?: string;
+    evidence?: string;
   }
 ): Promise<{ item: OakQuestionItem; all: OakQuestionItem[] }> {
-  const all = await listQuestions(config, guard, backend);
-  const idx = all.findIndex((q) => q.id === input.id);
-  if (idx < 0) {
-    throw new Error(`未找到问题记录: ${input.id}`);
-  }
-  const target = { ...all[idx]! };
+  const { questionsRelPath } = getLedgerRelPaths(config);
+  const outcome = await modifyNote(backend, questionsRelPath, (raw) => {
+    const all = raw !== undefined ? parseQuestionsMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownQuestionHeading);
+    const idx = all.findIndex((q) => q.id === input.id);
+    if (idx < 0) {
+      throw new Error(`未找到问题记录: ${input.id}`);
+    }
+    const target = { ...all[idx]! };
 
-  if (input.question !== undefined && singleLine(input.question)) {
-    target.question = singleLine(input.question);
-  }
-  if (input.context !== undefined) {
-    target.context = singleLine(input.context);
-  }
-  if (input.reply !== undefined) {
-    const cleanReply = singleLine(input.reply);
-    if (cleanReply !== target.reply) {
-      target.reply = cleanReply;
-      // 新回复尚未被 AI 消费落地
-      if (input.followupHandled === undefined) {
+    if (input.question !== undefined && singleLine(input.question)) {
+      target.question = singleLine(input.question);
+    }
+    if (input.context !== undefined) {
+      target.context = singleLine(input.context);
+    }
+    if (input.reply !== undefined) {
+      const cleanReply = singleLine(input.reply);
+      if (cleanReply !== target.reply) {
+        target.reply = cleanReply;
+        // 新回复尚未被 AI 消费落地
+        if (input.followupHandled === undefined) {
+          target.followupHandled = false;
+        }
+      }
+    }
+    if (input.conclusion !== undefined) {
+      const clean = singleLine(input.conclusion);
+      if (clean) target.conclusion = clean;
+      else delete target.conclusion;
+    }
+    if (input.evidence !== undefined) {
+      const clean = singleLine(input.evidence);
+      if (clean) target.evidence = clean;
+      else delete target.evidence;
+    }
+    if (input.status !== undefined) {
+      target.status = input.status;
+      if (input.status === "resolved" || input.status === "decided") {
+        target.resolvedAt = target.resolvedAt || nowReadableTime();
+        if (input.followupHandled === undefined && !target.reply.trim()) {
+          // 无文字回复直接关闭时无需后续 AI 动作
+          target.followupHandled = true;
+        }
+      } else if (input.status === "done") {
+        target.resolvedAt = target.resolvedAt || nowReadableTime();
+        target.handledAt = nowReadableTime();
+        target.followupHandled = true;
+      } else if (input.status === "dropped") {
+        target.resolvedAt = target.resolvedAt || nowReadableTime();
+        target.followupHandled = true;
+      } else {
+        // open / discussing
+        delete target.resolvedAt;
+        delete target.handledAt;
         target.followupHandled = false;
       }
     }
-  }
-  if (input.status !== undefined) {
-    target.status = input.status;
-    if (input.status === "resolved") {
-      target.resolvedAt = nowReadableTime();
-      if (input.followupHandled === undefined && !target.reply.trim()) {
-        // 无文字回复直接关闭时无需后续 AI 动作
-        target.followupHandled = true;
+    if (input.followupHandled !== undefined) {
+      target.followupHandled = input.followupHandled;
+      if (input.followupHandled) {
+        target.handledAt = target.handledAt || nowReadableTime();
       }
-    } else {
-      delete target.resolvedAt;
-      target.followupHandled = false;
     }
-  }
-  if (input.followupHandled !== undefined) {
-    target.followupHandled = input.followupHandled;
-  }
 
-  all[idx] = target;
-  await saveQuestionsList(config, guard, backend, all);
-  return { item: target, all };
+    all[idx] = target;
+    const md = serializeQuestionsMarkdown(all, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: { item: target, all } };
+  });
+  return outcome.result;
 }
 
 export async function removeQuestion(
@@ -445,29 +607,110 @@ export async function removeQuestion(
   backend: ObsidianBackend,
   id: string
 ): Promise<OakQuestionItem[]> {
-  const all = await listQuestions(config, guard, backend);
-  const next = all.filter((q) => q.id !== id);
-  if (next.length === all.length) {
-    throw new Error(`未找到问题记录: ${id}`);
+  const { questionsRelPath } = getLedgerRelPaths(config);
+  const outcome = await modifyNote(backend, questionsRelPath, (raw) => {
+    const all = raw !== undefined ? parseQuestionsMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownQuestionHeading);
+    const next = all.filter((q) => q.id !== id);
+    if (next.length === all.length) {
+      throw new Error(`未找到问题记录: ${id}`);
+    }
+    const md = serializeQuestionsMarkdown(next, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: next };
+  });
+  return outcome.result;
+}
+
+/** 将已闭环（done / dropped / 已落地 resolved）且超过 olderThanDays 天的历史问题归档至 90_Archive/Questions/，防止热台账线性膨胀。 */
+export async function archiveOldQuestions(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  options: { olderThanDays?: number; now?: Date } = {}
+): Promise<{ archivedCount: number; archivePaths: string[] }> {
+  const olderThanDays = options.olderThanDays ?? 14;
+  const now = options.now ?? new Date();
+  const cutoffMs = now.getTime() - olderThanDays * 24 * 60 * 60 * 1000;
+  const { questionsRelPath } = getLedgerRelPaths(config);
+  if (!(await backend.exists(questionsRelPath))) {
+    return { archivedCount: 0, archivePaths: [] };
   }
-  await saveQuestionsList(config, guard, backend, next);
-  return next;
+
+  const toArchiveByMonth = new Map<string, OakQuestionItem[]>();
+  const outcome = await modifyNote(backend, questionsRelPath, (raw) => {
+    if (raw === undefined) return { content: undefined, result: 0 };
+    const all = parseQuestionsMarkdown(raw);
+    const customSections = extractCustomLedgerSections(raw, isKnownQuestionHeading);
+    const keep: OakQuestionItem[] = [];
+    let archived = 0;
+
+    for (const q of all) {
+      const closedAndHandled =
+        q.status === "done" ||
+        q.status === "dropped" ||
+        (q.status === "resolved" && q.followupHandled);
+      const dateStr = (q.handledAt || q.resolvedAt || q.createdAt || "").slice(0, 10);
+      const ts = /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? Date.parse(`${dateStr}T00:00:00Z`) : NaN;
+      if (closedAndHandled && Number.isFinite(ts) && ts < cutoffMs) {
+        const month = dateStr.slice(0, 7);
+        const bucket = toArchiveByMonth.get(month) ?? [];
+        bucket.push(q);
+        toArchiveByMonth.set(month, bucket);
+        archived += 1;
+      } else {
+        keep.push(q);
+      }
+    }
+
+    if (archived === 0) return { content: undefined, result: 0 };
+    const md = serializeQuestionsMarkdown(keep, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: archived };
+  });
+
+  if (outcome.result === 0) {
+    return { archivedCount: 0, archivePaths: [] };
+  }
+
+  const archiveBase = config.vault.dirs.archive.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const archivePaths: string[] = [];
+  for (const [month, items] of toArchiveByMonth.entries()) {
+    const archiveRel = `${archiveBase}/Questions/Pending_Questions-${month}.md`;
+    await modifyNote(backend, archiveRel, (existingRaw) => {
+      const existing = existingRaw !== undefined ? parseQuestionsMarkdown(existingRaw) : [];
+      const seen = new Set(existing.map((i) => i.id));
+      const merged = [...existing, ...items.filter((i) => !seen.has(i.id))];
+      const md = serializeQuestionsMarkdown(merged);
+      guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+      return { content: md, result: undefined };
+    });
+    archivePaths.push(archiveRel);
+  }
+
+  return { archivedCount: outcome.result, archivePaths };
 }
 
 // ============================================================================
 // 2. Document Review & Feedback Queue (Doc_Feedback.md)
 // ============================================================================
 
+const isKnownFeedbackHeading = (h: string) => /待处理|已处理|pending|applied/i.test(h);
+
 export function parseDocFeedbackMarkdown(raw: string): OakDocFeedbackItem[] {
-  const { body } = parseMarkdownNote(raw);
+  const { body } = parseMarkdownNote(raw, { lenient: true });
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   const items: OakDocFeedbackItem[] = [];
 
   let current: OakDocFeedbackItem | null = null;
   let sectionStatus: FeedbackStatus = "pending";
+  let inCustomSection = false;
 
   const flush = () => {
     if (current && current.targetPath && current.comment) {
+      if (current.extraLines && current.extraLines.length === 0) {
+        delete current.extraLines;
+      }
       items.push(current);
     }
     current = null;
@@ -477,9 +720,16 @@ export function parseDocFeedbackMarkdown(raw: string): OakDocFeedbackItem[] {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith("## ")) {
       flush();
+      if (!isKnownFeedbackHeading(trimmed)) {
+        inCustomSection = true;
+        continue;
+      }
+      inCustomSection = false;
       sectionStatus = /已处理|applied/i.test(trimmed) ? "applied" : "pending";
       continue;
     }
+
+    if (inCustomSection) continue;
 
     const h3Match = /^###\s+\[([^\]]+)\]\s+(.+)$/.exec(trimmed);
     if (h3Match) {
@@ -493,13 +743,18 @@ export function parseDocFeedbackMarkdown(raw: string): OakDocFeedbackItem[] {
         promoteToSpec: false,
         status: sectionStatus,
         createdAt: "",
+        extraLines: [],
       };
       continue;
     }
 
     if (!current) continue;
+    if (trimmed === "" || /^_暂无/.test(trimmed)) continue;
     const fieldMatch = /^-\s*([^：:]+)[：:]\s*(.*)$/.exec(trimmed);
-    if (!fieldMatch) continue;
+    if (!fieldMatch) {
+      current.extraLines!.push(rawLine);
+      continue;
+    }
     const key = fieldMatch[1]!.trim();
     const val = fieldMatch[2]!.trim();
 
@@ -534,6 +789,7 @@ export function parseDocFeedbackMarkdown(raw: string): OakDocFeedbackItem[] {
         if (val) current.resolution = val;
         break;
       default:
+        current.extraLines!.push(rawLine);
         break;
     }
   }
@@ -541,7 +797,7 @@ export function parseDocFeedbackMarkdown(raw: string): OakDocFeedbackItem[] {
   return items;
 }
 
-export function serializeDocFeedbackMarkdown(items: OakDocFeedbackItem[]): string {
+export function serializeDocFeedbackMarkdown(items: OakDocFeedbackItem[], customSections: string[] = []): string {
   const pending = items.filter((f) => f.status === "pending");
   const applied = items.filter((f) => f.status === "applied");
 
@@ -557,11 +813,12 @@ export function serializeDocFeedbackMarkdown(items: OakDocFeedbackItem[]): strin
       ...(item.appliedAt ? [`- 处理时间：${item.appliedAt}`] : []),
       `- 修改建议：${singleLine(item.comment)}`,
       ...(item.resolution ? [`- 处理结果：${singleLine(item.resolution)}`] : []),
+      ...(item.extraLines ?? []),
     ];
     return lines.join("\n");
   };
 
-  const body = [
+  const bodyParts = [
     "# 文章修改建议与批注队列",
     "",
     "> 对知识卡片、项目文档或工作日记提出的格式、语气、内容修改建议汇总在此。支持在面板一键交给 DSH 改稿，或在凌晨复盘时自动批量处理。",
@@ -573,14 +830,18 @@ export function serializeDocFeedbackMarkdown(items: OakDocFeedbackItem[]): strin
     "## 已处理",
     "",
     applied.length > 0 ? applied.map(renderItem).join("\n\n") : "_暂无已处理记录_",
-  ].join("\n");
+  ];
+
+  if (customSections.length > 0) {
+    bodyParts.push("", ...customSections);
+  }
 
   return serializeMarkdownNote(
     {
       type: "oak-doc-feedback",
       updated: new Date().toISOString(),
     },
-    body
+    bodyParts.join("\n")
   );
 }
 
@@ -604,18 +865,6 @@ export async function listDocFeedback(
     items = items.filter((i) => i.targetPath === norm);
   }
   return items;
-}
-
-async function saveDocFeedbackList(
-  config: ObsidianKitConfig,
-  guard: VaultSecurityGuard,
-  backend: ObsidianBackend,
-  items: OakDocFeedbackItem[]
-): Promise<void> {
-  const { feedbackRelPath } = getLedgerRelPaths(config);
-  const md = serializeDocFeedbackMarkdown(items);
-  guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
-  await backend.writeNote(feedbackRelPath, md);
 }
 
 export async function addDocFeedback(
@@ -650,21 +899,26 @@ export async function addDocFeedback(
     }
   }
 
-  const all = await listDocFeedback(config, guard, backend);
-  const item: OakDocFeedbackItem = {
-    id: allocateNextId("F", all.map((x) => x.id)),
-    targetPath: resolved.relPosixPath,
-    ...(targetTitle ? { targetTitle } : {}),
-    scope: input.scope ?? "general",
-    comment: cleanComment,
-    promoteToSpec: Boolean(input.promoteToSpec),
-    status: "pending",
-    createdAt: nowReadableTime(),
-  };
-
-  const next = [item, ...all];
-  await saveDocFeedbackList(config, guard, backend, next);
-  return { item, all: next };
+  const { feedbackRelPath } = getLedgerRelPaths(config);
+  const outcome = await modifyNote(backend, feedbackRelPath, (raw) => {
+    const all = raw !== undefined ? parseDocFeedbackMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownFeedbackHeading);
+    const item: OakDocFeedbackItem = {
+      id: allocateNextId("F", all.map((x) => x.id)),
+      targetPath: resolved.relPosixPath,
+      ...(targetTitle ? { targetTitle } : {}),
+      scope: input.scope ?? "general",
+      comment: cleanComment,
+      promoteToSpec: Boolean(input.promoteToSpec),
+      status: "pending",
+      createdAt: nowReadableTime(),
+    };
+    const next = [item, ...all];
+    const md = serializeDocFeedbackMarkdown(next, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: { item, all: next } };
+  });
+  return outcome.result;
 }
 
 export async function updateDocFeedback(
@@ -679,36 +933,42 @@ export async function updateDocFeedback(
     comment?: string;
   }
 ): Promise<{ item: OakDocFeedbackItem; all: OakDocFeedbackItem[] }> {
-  const all = await listDocFeedback(config, guard, backend);
-  const idx = all.findIndex((f) => f.id === input.id);
-  if (idx < 0) {
-    throw new Error(`未找到修改建议记录: ${input.id}`);
-  }
-  const target = { ...all[idx]! };
-
-  if (input.comment !== undefined && singleLine(input.comment)) {
-    target.comment = singleLine(input.comment);
-  }
-  if (input.promoteToSpec !== undefined) {
-    target.promoteToSpec = input.promoteToSpec;
-  }
-  if (input.resolution !== undefined) {
-    const clean = singleLine(input.resolution);
-    if (clean) target.resolution = clean;
-    else delete target.resolution;
-  }
-  if (input.status !== undefined) {
-    target.status = input.status;
-    if (input.status === "applied") {
-      target.appliedAt = nowReadableTime();
-    } else {
-      delete target.appliedAt;
+  const { feedbackRelPath } = getLedgerRelPaths(config);
+  const outcome = await modifyNote(backend, feedbackRelPath, (raw) => {
+    const all = raw !== undefined ? parseDocFeedbackMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownFeedbackHeading);
+    const idx = all.findIndex((f) => f.id === input.id);
+    if (idx < 0) {
+      throw new Error(`未找到修改建议记录: ${input.id}`);
     }
-  }
+    const target = { ...all[idx]! };
 
-  all[idx] = target;
-  await saveDocFeedbackList(config, guard, backend, all);
-  return { item: target, all };
+    if (input.comment !== undefined && singleLine(input.comment)) {
+      target.comment = singleLine(input.comment);
+    }
+    if (input.promoteToSpec !== undefined) {
+      target.promoteToSpec = input.promoteToSpec;
+    }
+    if (input.resolution !== undefined) {
+      const clean = singleLine(input.resolution);
+      if (clean) target.resolution = clean;
+      else delete target.resolution;
+    }
+    if (input.status !== undefined) {
+      target.status = input.status;
+      if (input.status === "applied") {
+        target.appliedAt = nowReadableTime();
+      } else {
+        delete target.appliedAt;
+      }
+    }
+
+    all[idx] = target;
+    const md = serializeDocFeedbackMarkdown(all, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: { item: target, all } };
+  });
+  return outcome.result;
 }
 
 export async function removeDocFeedback(
@@ -717,13 +977,19 @@ export async function removeDocFeedback(
   backend: ObsidianBackend,
   id: string
 ): Promise<OakDocFeedbackItem[]> {
-  const all = await listDocFeedback(config, guard, backend);
-  const next = all.filter((f) => f.id !== id);
-  if (next.length === all.length) {
-    throw new Error(`未找到修改建议记录: ${id}`);
-  }
-  await saveDocFeedbackList(config, guard, backend, next);
-  return next;
+  const { feedbackRelPath } = getLedgerRelPaths(config);
+  const outcome = await modifyNote(backend, feedbackRelPath, (raw) => {
+    const all = raw !== undefined ? parseDocFeedbackMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownFeedbackHeading);
+    const next = all.filter((f) => f.id !== id);
+    if (next.length === all.length) {
+      throw new Error(`未找到修改建议记录: ${id}`);
+    }
+    const md = serializeDocFeedbackMarkdown(next, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: next };
+  });
+  return outcome.result;
 }
 
 // ============================================================================
@@ -738,17 +1004,26 @@ function classifySpecHeading(headingLine: string): WritingConventionCategory | n
   return null;
 }
 
+const isKnownWritingSpecHeading = (h: string): boolean =>
+  /候选规范|待确认|candidate/i.test(h) || classifySpecHeading(h) !== null;
+
 export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
-  const { body } = parseMarkdownNote(raw);
+  const { body } = parseMarkdownNote(raw, { lenient: true });
   const lines = body.replace(/\r\n/g, "\n").split("\n");
   const items: OakWritingConvention[] = [];
   let currentCat: WritingConventionCategory = "tone";
   let sectionIsCandidate = false;
+  let inCustomSection = false;
   let autoIdx = 1;
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
     if (trimmed.startsWith("## ")) {
+      if (!isKnownWritingSpecHeading(trimmed)) {
+        inCustomSection = true;
+        continue;
+      }
+      inCustomSection = false;
       if (/候选规范|待确认|candidate/i.test(trimmed)) {
         sectionIsCandidate = true;
       } else {
@@ -758,6 +1033,7 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
       }
       continue;
     }
+    if (inCustomSection) continue;
     if (!trimmed.startsWith("- ") && !trimmed.startsWith("* ")) continue;
     if (/^[-*]\s+_暂无/.test(trimmed)) continue;
 
@@ -837,7 +1113,10 @@ export function parseWritingSpecMarkdown(raw: string): OakWritingConvention[] {
   return items;
 }
 
-export function serializeWritingSpecMarkdown(items: OakWritingConvention[]): string {
+export function serializeWritingSpecMarkdown(
+  items: OakWritingConvention[],
+  customSections: string[] = []
+): string {
   const candidates = items.filter((i) => i.status === "candidate");
   const activeItems = items.filter((i) => i.status !== "candidate");
   const categories: WritingConventionCategory[] = ["tone", "format", "content", "ban"];
@@ -884,6 +1163,10 @@ export function serializeWritingSpecMarkdown(items: OakWritingConvention[]): str
     const rendered =
       group.length > 0 ? group.map((item) => renderItem(item, "active")).join("\n") : "- _暂无条目_";
     sections.push(`${CATEGORY_TITLES[cat]}\n\n${rendered}`);
+  }
+
+  if (customSections.length > 0) {
+    sections.push(...customSections);
   }
 
   const body = [
@@ -970,18 +1253,6 @@ export async function listWritingConventions(
   return all;
 }
 
-async function saveWritingConventions(
-  config: ObsidianKitConfig,
-  guard: VaultSecurityGuard,
-  backend: ObsidianBackend,
-  items: OakWritingConvention[]
-): Promise<void> {
-  const { writingSpecRelPath } = getLedgerRelPaths(config);
-  const md = serializeWritingSpecMarkdown(items);
-  guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
-  await backend.writeNote(writingSpecRelPath, md);
-}
-
 function normalizeRuleForDedup(rule: string): string {
   return rule
     .toLowerCase()
@@ -1005,45 +1276,56 @@ export async function addWritingConvention(
     throw new Error("编写规范内容不能为空");
   }
   const desiredStatus: WritingConventionStatus = input.status ?? "active";
-  const all = await listWritingConventions(config, guard, backend);
+  const { writingSpecRelPath } = getLedgerRelPaths(config);
+  if (!(await backend.exists(writingSpecRelPath))) {
+    await listWritingConventions(config, guard, backend);
+  }
   const targetNorm = normalizeRuleForDedup(cleanRule);
 
-  const dupIdx = all.findIndex((existing) => normalizeRuleForDedup(existing.rule) === targetNorm);
-  if (dupIdx >= 0) {
-    const existing = all[dupIdx]!;
-    // 若已存在候选规范，而用户手动以 active 添加了相同规则，则直接升级为正式生效
-    if (existing.status === "candidate" && desiredStatus === "active") {
-      const now = nowReadableTime();
-      const promoted: OakWritingConvention = {
-        ...existing,
-        status: "active",
-        category: input.category || existing.category,
-        updatedAt: now,
-        activatedAt: now,
-      };
-      all[dupIdx] = promoted;
-      await saveWritingConventions(config, guard, backend, all);
-      return { item: promoted, all, deduplicated: true };
+  const outcome = await modifyNote(backend, writingSpecRelPath, (raw) => {
+    const all = raw !== undefined ? parseWritingSpecMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownWritingSpecHeading);
+
+    const dupIdx = all.findIndex((existing) => normalizeRuleForDedup(existing.rule) === targetNorm);
+    if (dupIdx >= 0) {
+      const existing = all[dupIdx]!;
+      // 若已存在候选规范，而用户手动以 active 添加了相同规则，则直接升级为正式生效
+      if (existing.status === "candidate" && desiredStatus === "active") {
+        const now = nowReadableTime();
+        const promoted: OakWritingConvention = {
+          ...existing,
+          status: "active",
+          category: input.category || existing.category,
+          updatedAt: now,
+          activatedAt: now,
+        };
+        all[dupIdx] = promoted;
+        const md = serializeWritingSpecMarkdown(all, customSections);
+        guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+        return { content: md, result: { item: promoted, all, deduplicated: true } };
+      }
+      return { content: raw ?? serializeWritingSpecMarkdown(all, customSections), result: { item: existing, all, deduplicated: true } };
     }
-    return { item: existing, all, deduplicated: true };
-  }
 
-  const now = nowReadableTime();
-  const item: OakWritingConvention = {
-    id: allocateNextId("S", all.map((x) => x.id)),
-    category: input.category,
-    status: desiredStatus,
-    rule: cleanRule,
-    source: input.source?.trim() || "manual",
-    ...(input.reason?.trim() ? { reason: singleLine(input.reason) } : {}),
-    createdAt: now,
-    updatedAt: now,
-    ...(desiredStatus === "active" ? { activatedAt: now } : {}),
-  };
+    const now = nowReadableTime();
+    const item: OakWritingConvention = {
+      id: allocateNextId("S", all.map((x) => x.id)),
+      category: input.category,
+      status: desiredStatus,
+      rule: cleanRule,
+      source: input.source?.trim() || "manual",
+      ...(input.reason?.trim() ? { reason: singleLine(input.reason) } : {}),
+      createdAt: now,
+      updatedAt: now,
+      ...(desiredStatus === "active" ? { activatedAt: now } : {}),
+    };
 
-  const next = [...all, item];
-  await saveWritingConventions(config, guard, backend, next);
-  return { item, all: next, deduplicated: false };
+    const next = [...all, item];
+    const md = serializeWritingSpecMarkdown(next, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: { item, all: next, deduplicated: false } };
+  });
+  return outcome.result;
 }
 
 export async function updateWritingConvention(
@@ -1058,33 +1340,42 @@ export async function updateWritingConvention(
     reason?: string;
   }
 ): Promise<{ item: OakWritingConvention; all: OakWritingConvention[] }> {
-  const all = await listWritingConventions(config, guard, backend);
-  const idx = all.findIndex((c) => c.id === input.id);
-  if (idx < 0) {
-    throw new Error(`未找到编写规范条目: ${input.id}`);
+  const { writingSpecRelPath } = getLedgerRelPaths(config);
+  if (!(await backend.exists(writingSpecRelPath))) {
+    await listWritingConventions(config, guard, backend);
   }
-  const current = all[idx]!;
-  const now = nowReadableTime();
-  const updated: OakWritingConvention = {
-    ...current,
-    ...(input.category ? { category: input.category } : {}),
-    ...(input.status ? { status: input.status } : {}),
-    ...(input.rule !== undefined && singleLine(input.rule) ? { rule: singleLine(input.rule) } : {}),
-    updatedAt: now,
-    // 候选首次确认启用时记生效时间；已生效条目编辑正文不重置生效时间
-    ...(input.status === "active" && current.status === "candidate" ? { activatedAt: now } : {}),
-  };
-  if (input.status === "candidate") {
-    delete updated.activatedAt;
-  }
-  if (input.reason !== undefined) {
-    const cleanReason = singleLine(input.reason);
-    if (cleanReason) updated.reason = cleanReason;
-    else delete updated.reason;
-  }
-  all[idx] = updated;
-  await saveWritingConventions(config, guard, backend, all);
-  return { item: updated, all };
+  const outcome = await modifyNote(backend, writingSpecRelPath, (raw) => {
+    const all = raw !== undefined ? parseWritingSpecMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownWritingSpecHeading);
+    const idx = all.findIndex((c) => c.id === input.id);
+    if (idx < 0) {
+      throw new Error(`未找到编写规范条目: ${input.id}`);
+    }
+    const current = all[idx]!;
+    const now = nowReadableTime();
+    const updated: OakWritingConvention = {
+      ...current,
+      ...(input.category ? { category: input.category } : {}),
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.rule !== undefined && singleLine(input.rule) ? { rule: singleLine(input.rule) } : {}),
+      updatedAt: now,
+      // 候选首次确认启用时记生效时间；已生效条目编辑正文不重置生效时间
+      ...(input.status === "active" && current.status === "candidate" ? { activatedAt: now } : {}),
+    };
+    if (input.status === "candidate") {
+      delete updated.activatedAt;
+    }
+    if (input.reason !== undefined) {
+      const cleanReason = singleLine(input.reason);
+      if (cleanReason) updated.reason = cleanReason;
+      else delete updated.reason;
+    }
+    all[idx] = updated;
+    const md = serializeWritingSpecMarkdown(all, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: { item: updated, all } };
+  });
+  return outcome.result;
 }
 
 export async function removeWritingConvention(
@@ -1093,13 +1384,22 @@ export async function removeWritingConvention(
   backend: ObsidianBackend,
   id: string
 ): Promise<OakWritingConvention[]> {
-  const all = await listWritingConventions(config, guard, backend);
-  const next = all.filter((c) => c.id !== id);
-  if (next.length === all.length) {
-    throw new Error(`未找到编写规范条目: ${id}`);
+  const { writingSpecRelPath } = getLedgerRelPaths(config);
+  if (!(await backend.exists(writingSpecRelPath))) {
+    await listWritingConventions(config, guard, backend);
   }
-  await saveWritingConventions(config, guard, backend, next);
-  return next;
+  const outcome = await modifyNote(backend, writingSpecRelPath, (raw) => {
+    const all = raw !== undefined ? parseWritingSpecMarkdown(raw) : [];
+    const customSections = extractCustomLedgerSections(raw, isKnownWritingSpecHeading);
+    const next = all.filter((c) => c.id !== id);
+    if (next.length === all.length) {
+      throw new Error(`未找到编写规范条目: ${id}`);
+    }
+    const md = serializeWritingSpecMarkdown(next, customSections);
+    guard.assertContentSafeForWrite(md, { allowProcessNotes: true });
+    return { content: md, result: next };
+  });
+  return outcome.result;
 }
 
 export function renderPromptConventionsBlock(

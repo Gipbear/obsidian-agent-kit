@@ -101,6 +101,8 @@ export interface DailyAppendInput {
   yesterdayDate?: string;
   yesterdaySummary?: string[];
   progress?: string[];
+  /** 收敛替换「今日进展」为最终态条目（不改动其它板块、frontmatter 或用户手写段落）。 */
+  consolidateProgress?: string[];
   todos?: string[];
   todoItems?: DailyTodoInput[];
   doneIds?: string[];
@@ -501,6 +503,31 @@ class DailyDoc {
     if (fresh.length === 0) return;
     this.insertLinesIntoSection(section, fresh);
     this.dropPlaceholders(key);
+  }
+
+  /** 将指定小节的正文收敛替换为去重后的最终态条目，不改动其它板块、frontmatter 或用户手写段落。 */
+  public replaceItems(key: SectionKey, items: string[], format: (item: string) => string): void {
+    const clean = items.map((item) => item.trim()).filter(Boolean).map(format);
+    if (clean.length === 0) return;
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const line of clean) {
+      const k = line.trim();
+      if (!seen.has(k)) {
+        seen.add(k);
+        deduped.push(line);
+      }
+    }
+    const section = this.section(key) ?? this.insertSection(key);
+    this.ensureEol(section.heading);
+    const hasNext = section.end < this.lines.length;
+    this.lines.splice(
+      section.heading + 1,
+      section.end - section.heading - 1,
+      this.eol,
+      ...deduped.map((line) => `${line}${this.eol}`),
+      ...(hasNext ? [this.eol] : [])
+    );
   }
 
   private insertLinesIntoSection(section: DocSection, fresh: string[]): void {
@@ -962,6 +989,9 @@ function mergeDailyDocument(
     doneBy: input.doneBy,
   });
   const addedTodos = doc.appendTodosDetailed(date, collectIncomingTodos(input));
+  if (input.consolidateProgress && input.consolidateProgress.length > 0) {
+    doc.replaceItems("progress", input.consolidateProgress, formatBullet);
+  }
   doc.appendItems("progress", input.progress ?? [], formatBullet);
   doc.appendItems("insights", input.insights ?? [], formatBullet);
   doc.appendItems("memos", input.memos ?? [], formatBullet);
@@ -989,7 +1019,8 @@ function mergeDailyDocument(
 function prepareMorningNote(
   date: string,
   raw: string | undefined,
-  inputs: DailyTodoInput[]
+  inputs: DailyTodoInput[],
+  options?: { yesterdayDate?: string; yesterdaySummary?: string[] }
 ): { markdown: string; addedTodos: DailyTodoAddedItem[] } {
   const existingTodos = raw !== undefined ? new DailyDoc(raw).todoItems() : [];
   const usedIds = new Set<string>(existingTodos.map((i) => i.meta.id).filter((id): id is string => Boolean(id)));
@@ -1064,11 +1095,16 @@ function prepareMorningNote(
   }
 
   if (raw === undefined) {
+    const yesterdayCallout =
+      options?.yesterdaySummary && options.yesterdaySummary.length > 0
+        ? buildYesterdayCallout([], options.yesterdayDate, options.yesterdaySummary)
+        : undefined;
     return {
       markdown: serializeMarkdownNote(
         { date, type: "daily-log", highlight: false, tags: ["daily"] },
         [
           `# ${date} 工作日记`,
+          ...(yesterdayCallout && yesterdayCallout.length > 0 ? [yesterdayCallout.join("\n")] : []),
           GOAL_HEADING,
           [DAILY_SECTIONS.todos, ...freshLines].join("\n"),
           DAILY_SECTIONS.progress,
@@ -1138,6 +1174,41 @@ function prepareMorningNote(
  * 2. 只承接昨日仍未完成的真实待办，保留原文、稳定 ID 与来源；
  * 3. AI 新传入的待办与滚转项去重，非滚转的新建议剥离冒用的 [昨日遗留]/[今日顺延] 并单独标识 [AI建议]。
  */
+function extractDeterministicYesterdaySummary(yesterdayDoc: DailyDoc, maxItems = 5): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+
+  const pushSummary = (rawText: string) => {
+    if (results.length >= maxItems) return;
+    const cleaned = rawText
+      .replace(TODO_META_RE, "")
+      .replace(/^\s*[-*+]\s+(?:\[[ xX]\]\s+)?/, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned || DAILY_PLACEHOLDERS.has(`- ${cleaned}`) || DAILY_PLACEHOLDERS.has(`- [ ] ${cleaned}`)) return;
+    const norm = normalizeTodoForDedup(cleaned);
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    results.push(cleaned.length > 100 ? `${cleaned.slice(0, 99)}…` : cleaned);
+  };
+
+  // 1. 优先提取昨日「今日进展」中的最终结果条目
+  const progressSection = yesterdayDoc.section("progress");
+  if (progressSection) {
+    for (const line of yesterdayDoc.bodyLines(progressSection)) {
+      const m = /^\s*[-*+]\s+(.+)$/.exec(line.text);
+      if (m?.[1]) pushSummary(m[1]);
+    }
+  }
+
+  // 2. 补充昨日已勾选 [x] 的完成待办
+  for (const item of yesterdayDoc.todoItems()) {
+    if (item.checked) pushSummary(item.text);
+  }
+
+  return results;
+}
+
 async function reconcileAndBuildMorningTodos(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
@@ -1145,18 +1216,22 @@ async function reconcileAndBuildMorningTodos(
   targetDate: string,
   yesterdayDate: string,
   aiInputs: DailyTodoInput[]
-): Promise<{ todos: DailyTodoInput[]; summary: DailyReconcileSummary }> {
+): Promise<{ todos: DailyTodoInput[]; yesterdaySummary: string[]; summary: DailyReconcileSummary }> {
   const reconciledDone: DailyReconcileSummary["reconciledDone"] = [];
   const carriedOver: DailyTodoInput[] = [];
+  let yesterdaySummary: string[] = [];
   const yesterdayRel = getDailyLogRelPath(config, yesterdayDate);
   let yesterdayExists = false;
 
   if (await backend.exists(yesterdayRel)) {
     yesterdayExists = true;
-    // Step 1: Reconcile resolved questions against yesterday's unchecked todos
+    // Step 1: Reconcile decided/closed questions against yesterday's unchecked todos
     let resolvedQuestions: OakQuestionItem[] = [];
     try {
-      resolvedQuestions = await listQuestions(config, guard, backend, { status: "resolved" });
+      const allQuestions = await listQuestions(config, guard, backend);
+      resolvedQuestions = allQuestions.filter(
+        (q) => q.status === "decided" || q.status === "done" || q.status === "dropped" || q.status === "resolved"
+      );
     } catch {
       resolvedQuestions = [];
     }
@@ -1204,9 +1279,10 @@ async function reconcileAndBuildMorningTodos(
       });
     }
 
-    // Step 2: Deterministically carry over remaining unchecked todos from yesterday
+    // Step 2: Deterministically carry over remaining unchecked todos from yesterday & extract summary
     const yesterdayRaw = await backend.readNote(yesterdayRel);
     const yesterdayDoc = new DailyDoc(yesterdayRaw);
+    yesterdaySummary = extractDeterministicYesterdaySummary(yesterdayDoc);
     const yesterdayItems = yesterdayDoc.todoItems();
     const usedYesterdayIds = new Set<string>(
       yesterdayItems.map((i) => i.meta.id).filter((id): id is string => Boolean(id))
@@ -1271,6 +1347,7 @@ async function reconcileAndBuildMorningTodos(
 
   return {
     todos: [...carriedOver, ...aiSuggestions],
+    yesterdaySummary,
     summary: {
       ...(yesterdayExists ? { reconciledDate: yesterdayDate } : {}),
       reconciledDone,
@@ -1297,9 +1374,12 @@ export async function appendDailyLog(
   const location = guard.assertCanWrite(relPosixPath);
 
   let morningTodos: DailyTodoInput[] | undefined;
+  let morningYesterdayDate: string | undefined;
+  let morningYesterdaySummary: string[] | undefined;
   let reconcileSummary: DailyReconcileSummary | undefined;
   if (input.todosOnly) {
     const yesterdayDate = input.rolloverFromDate ?? input.yesterdayDate ?? previousCalendarDate(date, 1);
+    morningYesterdayDate = yesterdayDate;
     const prepared = await reconcileAndBuildMorningTodos(
       config,
       guard,
@@ -1309,13 +1389,20 @@ export async function appendDailyLog(
       collectIncomingTodos(input)
     );
     morningTodos = prepared.todos;
+    morningYesterdaySummary =
+      input.yesterdaySummary && input.yesterdaySummary.length > 0
+        ? input.yesterdaySummary
+        : prepared.yesterdaySummary;
     reconcileSummary = prepared.summary;
   }
 
   // 读-改-写期间如果 Obsidian / 面板改动了同一篇日记，modifyNote 会基于最新内容重算，不覆盖对方的改动。
   const outcome = await modifyNote(backend, relPosixPath, (raw) => {
     if (input.todosOnly) {
-      const prepared = prepareMorningNote(date, raw, morningTodos ?? []);
+      const prepared = prepareMorningNote(date, raw, morningTodos ?? [], {
+        yesterdayDate: morningYesterdayDate,
+        yesterdaySummary: morningYesterdaySummary,
+      });
       let highlight = false;
       try {
         highlight = raw !== undefined && Boolean(parseMarkdownNote(raw).frontmatter.highlight);

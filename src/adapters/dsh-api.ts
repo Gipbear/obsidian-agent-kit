@@ -43,6 +43,8 @@ import {
   DEFAULT_WRITING_CONVENTIONS,
   getLedgerRelPaths,
   isCollaborationLedgerPath,
+  isQuestionClosedStatus,
+  isQuestionDecidedPending,
   listDocFeedback,
   listQuestions,
   listWritingConventions,
@@ -2064,11 +2066,18 @@ export async function dispatchOakPanelAction(
         }
         const reply = typeof payload.reply === "string" ? payload.reply : undefined;
         const status =
-          payload.status === "open" || payload.status === "resolved"
+          payload.status === "open" ||
+          payload.status === "discussing" ||
+          payload.status === "decided" ||
+          payload.status === "done" ||
+          payload.status === "dropped" ||
+          payload.status === "resolved"
             ? (payload.status as QuestionStatus)
             : undefined;
         const question = typeof payload.question === "string" ? payload.question : undefined;
         const context = typeof payload.context === "string" ? payload.context : undefined;
+        const conclusion = typeof payload.conclusion === "string" ? payload.conclusion : undefined;
+        const evidence = typeof payload.evidence === "string" ? payload.evidence : undefined;
         const followupHandled =
           typeof payload.followupHandled === "boolean" ? payload.followupHandled : undefined;
         const actionItems = Array.isArray(payload.actionItems)
@@ -2084,11 +2093,13 @@ export async function dispatchOakPanelAction(
           status,
           question,
           context,
+          conclusion,
+          evidence,
           followupHandled,
         });
 
         const dailySync =
-          res.item.status === "resolved" || res.item.followupHandled
+          isQuestionClosedStatus(res.item.status) || res.item.status === "decided" || res.item.followupHandled
             ? await syncQuestionCompletionToDaily(loaded.config, guard, backend, res.item, {
                 todayDate: date,
                 actionItems,
@@ -2098,12 +2109,7 @@ export async function dispatchOakPanelAction(
         let dispatched:
           | { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string }
           | undefined;
-        if (
-          Boolean(payload.dispatchNow) &&
-          res.item.status === "resolved" &&
-          !res.item.followupHandled &&
-          res.item.reply.trim().length > 0
-        ) {
+        if (Boolean(payload.dispatchNow) && isQuestionDecidedPending(res.item)) {
           const relHint = res.item.relatedPath ? `（关联文档：\`${res.item.relatedPath}\`）` : "";
           const prompt = `${OAK_DISPATCH_MARKER} 请加载 skill "doc-review"，调用 oak_questions（action="list", status="unhandled_resolved"）读取用户刚刚回复拍板的全部待落地决策（重点包含 [${res.item.id}]「${res.item.question}」${relHint} -> 用户决策：「${res.item.reply}」），按决策同步更新关联文档与今日工作日记，最后逐条调用 oak_questions（action="mark_handled"）标记闭环。`;
           dispatched = await dispatchOneShotAgentTask(

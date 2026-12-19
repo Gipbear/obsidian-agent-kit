@@ -37,8 +37,11 @@ import {
   addDocFeedback,
   addQuestion,
   addWritingConvention,
+  archiveOldQuestions,
   DEFAULT_WRITING_CONVENTIONS,
   getLedgerRelPaths,
+  isQuestionBackReply,
+  isQuestionDecidedPending,
   listDocFeedback,
   listQuestions,
   listWritingConventions,
@@ -409,7 +412,13 @@ export function apply(ctx: any): void {
           items: { type: "string" },
           description: "可选：顶部 [!summary] 昨日完成速览条目列表（供早间打开今日日记时一眼回顾昨天干了什么）",
         },
-        progress: { type: "array", items: { type: "string" }, description: "今日进展：最终结果与量化事实列表（不写来回折腾流水账）" },
+        progress: { type: "array", items: { type: "string" }, description: "今日进展：最终结果与量化事实列表（增量追加，不写来回折腾流水账）" },
+        consolidateProgress: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "可选（通常在每晚复盘或收尾时使用）：将「今日进展」整体收敛替换为本最终态条目列表（自动去重），不改动其它板块、frontmatter 或用户手写段落",
+        },
         todos: { type: "array", items: { type: "string" }, description: "今日待办列表（自动分配稳定 ID 并幂等去重；nightlyCompleted=true 时系统已自动滚转昨日未完成项，此处只传 AI 从摘要新提炼的建议，不要冒用 [昨日遗留]/[今日顺延]）" },
         todoItems: {
           type: "array",
@@ -466,6 +475,7 @@ export function apply(ctx: any): void {
         yesterdayDate: asOptionalString(rawArgs.yesterdayDate),
         yesterdaySummary: asOptionalStringArray(rawArgs.yesterdaySummary),
         progress: asOptionalStringArray(rawArgs.progress),
+        consolidateProgress: asOptionalStringArray(rawArgs.consolidateProgress),
         todos: asOptionalStringArray(rawArgs.todos),
         todoItems: rawTodoItems,
         doneIds: asOptionalStringArray(rawArgs.doneIds),
@@ -478,6 +488,22 @@ export function apply(ctx: any): void {
         todosOnly: rawArgs.nightlyCompleted === true,
       });
       if (rawArgs.nightlyCompleted === true) {
+        let archivedQuestions:
+          | { archivedCount: number; archivePaths: string[] }
+          | undefined;
+        try {
+          const archived = await archiveOldQuestions(loaded.config, guard, backend, {
+            olderThanDays: 14,
+          });
+          if (archived.archivedCount > 0) {
+            archivedQuestions = {
+              archivedCount: archived.archivedCount,
+              archivePaths: archived.archivePaths,
+            };
+          }
+        } catch {
+          // 归档失败不阻塞夜间复盘主流程
+        }
         const nightlyGitCommit = commitVaultChangesIfRepo(
           loaded.resolvedVaultPath,
           `chore(nightly): review & prep daily (${result.date})`,
@@ -493,11 +519,24 @@ export function apply(ctx: any): void {
             ...prev,
             lastError: `Git 提交失败: ${nightlyGitCommit.error ?? "unknown error"}`,
           });
-          return JSON.stringify({ ...result, nightlyGitCommit }, null, 2);
+          return JSON.stringify(
+            { ...result, ...(archivedQuestions ? { archivedQuestions } : {}), nightlyGitCommit },
+            null,
+            2
+          );
         }
         const nightlyCompletedAt = markNightlyCompleted(loaded.configPath);
         await rotateWeeklyNightlySessionIfNeeded(ctx, loaded.configPath);
-        return JSON.stringify({ ...result, nightlyCompletedAt, nightlyGitCommit }, null, 2);
+        return JSON.stringify(
+          {
+            ...result,
+            ...(archivedQuestions ? { archivedQuestions } : {}),
+            nightlyCompletedAt,
+            nightlyGitCommit,
+          },
+          null,
+          2
+        );
       }
       return JSON.stringify(result, null, 2);
     },
@@ -869,6 +908,7 @@ export function apply(ctx: any): void {
         resolve: "标记问题已解决",
         reopen: "重开问题",
         mark_handled: "标记决策已落地",
+        archive: "归档历史已闭环问题",
         remove: "删除问题",
       };
       const prefix = actionMap[action] ?? "更新待决策问题";
@@ -881,22 +921,29 @@ export function apply(ctx: any): void {
       properties: {
         action: {
           type: "string",
-          enum: ["list", "add", "reply", "resolve", "reopen", "mark_handled", "remove"],
+          enum: ["list", "add", "reply", "resolve", "reopen", "mark_handled", "archive", "remove"],
           description:
-            "操作类型：list（查询列表）| add（新增待决策问题）| reply（写入回复，默认同时标为已解决）| resolve（标为已解决）| reopen（重新打开）| mark_handled（AI 已消费落地用户回复）| remove（删除）",
+            "操作类型：list（查询列表）| add（新增待决策问题）| reply（写入回复；若用户反问或 resolve=false 自动置 discussing，否则置 decided）| resolve（标为已拍板/已解决）| reopen（重新打开）| mark_handled（AI 已消费落地，置 done 并记录 conclusion/evidence）| archive（归档超 14 天已闭环记录）| remove（删除）",
         },
         status: {
           type: "string",
-          enum: ["open", "resolved", "unhandled_resolved"],
-          description: "list 过滤状态：open（待回答）| resolved（已回答）| unhandled_resolved（用户已回答但 AI 尚未落地）",
+          enum: ["open", "discussing", "decided", "done", "dropped", "resolved", "active", "closed", "unhandled_resolved"],
+          description:
+            "list 过滤状态（或 reply/resolve 显式指定目标状态）：open（待回答）| discussing（讨论/反问中）| decided（已拍板待落地）| done（已落地闭环）| dropped（放弃/无需处理）| resolved（兼容旧状态）| active（未闭环汇总）| closed（已闭环汇总）| unhandled_resolved（已拍板但 AI 尚未落地）",
         },
         id: { type: "string", description: "问题 ID（如 Q-20261207-01；reply/resolve/reopen/mark_handled/remove 必填）" },
         question: { type: "string", description: "问题标题（add 时必填）" },
         context: { type: "string", description: "可选：问题背景、候选方案对比或判断依据" },
         relatedPath: { type: "string", description: "可选：关联的知识库笔记相对路径（如 30_Projects/xxx.md）" },
         reply: { type: "string", description: "用户的拍板结论或回复内容" },
-        resolve: { type: "boolean", description: "reply 时是否同时标为已解决（默认 true）" },
+        conclusion: { type: "string", description: "可选（mark_handled/resolve）：最终落地结论摘要（与用户原话 reply 分开记录）" },
+        evidence: { type: "string", description: "可选（推荐在 mark_handled 时填写）：落地证据（如修改的笔记路径、commit hash 或日记日期）" },
+        resolve: { type: "boolean", description: "reply 时是否同时标为已拍板（默认 true；若回复属于反问句会自动置 discussing）" },
         source: { type: "string", enum: ["ai", "user"], description: "提问来源（默认 ai）" },
+        since: { type: "string", description: "仅 list 有效：过滤创建时间 >= since（YYYY-MM-DD）" },
+        limit: { type: "number", description: "仅 list 有效：返回最多 N 条" },
+        project: { type: "string", description: "仅 list 有效：按关联路径或问题文本关键词过滤项目" },
+        olderThanDays: { type: "number", description: "仅 archive 有效：归档超过 N 天的已闭环问题（默认 14）" },
         syncDailyTodo: {
           type: "boolean",
           description: "仅 add 时有效：是否同时在当天日记挂一条 [待确认] 待办（默认 false，小决策不进待办，仅重要阻塞项按需传 true）",
@@ -916,9 +963,30 @@ export function apply(ctx: any): void {
       const { backend } = await resolveBackend(loaded.config, guard);
 
       if (action === "list") {
-        const status = asOptionalString(rawArgs.status) as QuestionStatus | "unhandled_resolved" | undefined;
-        const items = await listQuestions(loaded.config, guard, backend, status ? { status } : undefined);
+        const status = asOptionalString(rawArgs.status) as
+          | QuestionStatus
+          | "unhandled_resolved"
+          | "active"
+          | "closed"
+          | undefined;
+        const since = asOptionalString(rawArgs.since);
+        const project = asOptionalString(rawArgs.project);
+        const limit = typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit) ? rawArgs.limit : undefined;
+        const items = await listQuestions(loaded.config, guard, backend, {
+          ...(status ? { status } : {}),
+          ...(since ? { since } : {}),
+          ...(project ? { project } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
         return JSON.stringify({ count: items.length, items }, null, 2);
+      }
+      if (action === "archive") {
+        const olderThanDays =
+          typeof rawArgs.olderThanDays === "number" && Number.isFinite(rawArgs.olderThanDays)
+            ? rawArgs.olderThanDays
+            : 14;
+        const archived = await archiveOldQuestions(loaded.config, guard, backend, { olderThanDays });
+        return JSON.stringify({ ok: true, ...archived }, null, 2);
       }
       if (action === "add") {
         const question = asOptionalString(rawArgs.question);
@@ -943,25 +1011,52 @@ export function apply(ctx: any): void {
       const id = asOptionalString(rawArgs.id);
       if (!id) throw new Error(`oak_questions ${action} 需要提供 id`);
       const actionItems = asOptionalStringArray(rawArgs.actionItems);
+      const conclusion = asOptionalString(rawArgs.conclusion);
+      const evidence = asOptionalString(rawArgs.evidence);
+      const explicitStatusRaw = asOptionalString(rawArgs.status);
+      const explicitStatus: QuestionStatus | undefined =
+        explicitStatusRaw === "open" ||
+        explicitStatusRaw === "discussing" ||
+        explicitStatusRaw === "decided" ||
+        explicitStatusRaw === "done" ||
+        explicitStatusRaw === "dropped" ||
+        explicitStatusRaw === "resolved"
+          ? explicitStatusRaw
+          : undefined;
 
       if (action === "reply") {
         const reply = typeof rawArgs.reply === "string" ? rawArgs.reply : "";
-        const shouldResolve = rawArgs.resolve !== false;
+        const isQuestionBack = rawArgs.resolve === false || (!explicitStatus && isQuestionBackReply(reply));
+        const targetStatus: QuestionStatus = explicitStatus ?? (isQuestionBack ? "discussing" : "decided");
+        const shouldSyncDaily = targetStatus === "decided" || targetStatus === "done" || targetStatus === "resolved";
         const updated = await updateQuestion(loaded.config, guard, backend, {
           id,
           reply,
-          status: shouldResolve ? "resolved" : undefined,
+          status: targetStatus,
+          ...(conclusion ? { conclusion } : {}),
+          ...(evidence ? { evidence } : {}),
         });
-        const dailySync = shouldResolve
+        const dailySync = shouldSyncDaily
           ? await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, { actionItems })
           : undefined;
-        return JSON.stringify({ ok: true, item: updated.item, ...(dailySync ? { dailySync } : {}) }, null, 2);
+        return JSON.stringify(
+          {
+            ok: true,
+            item: updated.item,
+            ...(isQuestionBack && !explicitStatus ? { detectedQuestionBack: true } : {}),
+            ...(dailySync ? { dailySync } : {}),
+          },
+          null,
+          2
+        );
       }
       if (action === "resolve") {
         const updated = await updateQuestion(loaded.config, guard, backend, {
           id,
           ...(typeof rawArgs.reply === "string" ? { reply: rawArgs.reply } : {}),
-          status: "resolved",
+          ...(conclusion ? { conclusion } : {}),
+          ...(evidence ? { evidence } : {}),
+          status: explicitStatus ?? "decided",
         });
         const dailySync = await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, {
           actionItems,
@@ -973,11 +1068,26 @@ export function apply(ctx: any): void {
         return JSON.stringify({ ok: true, item: updated.item }, null, 2);
       }
       if (action === "mark_handled") {
-        const updated = await updateQuestion(loaded.config, guard, backend, { id, followupHandled: true });
+        const updated = await updateQuestion(loaded.config, guard, backend, {
+          id,
+          status: "done",
+          followupHandled: true,
+          ...(conclusion ? { conclusion } : {}),
+          ...(evidence ? { evidence } : {}),
+        });
         const dailySync = await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, {
           actionItems,
         });
-        return JSON.stringify({ ok: true, item: updated.item, dailySync }, null, 2);
+        return JSON.stringify(
+          {
+            ok: true,
+            item: updated.item,
+            dailySync,
+            ...(!evidence ? { warning: "建议在 mark_handled 时填写 evidence（落地文档路径/commit/日记日期）以便溯源抽查。" } : {}),
+          },
+          null,
+          2
+        );
       }
       if (action === "remove") {
         const remaining = await removeQuestion(loaded.config, guard, backend, id);
@@ -1253,9 +1363,7 @@ export function apply(ctx: any): void {
 
         const unhandledQuestions: OakQuestionItem[] =
           qMtime >= 0
-            ? parseQuestionsMarkdown(fs.readFileSync(qAbs, "utf8")).filter(
-                (q) => q.status === "resolved" && !q.followupHandled && q.reply.trim().length > 0
-              )
+            ? parseQuestionsMarkdown(fs.readFileSync(qAbs, "utf8")).filter((q) => isQuestionDecidedPending(q))
             : [];
 
         cachedKey = key;

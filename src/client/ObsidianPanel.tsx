@@ -12,6 +12,7 @@ import type {
   OakDocFeedbackItem,
   OakQuestionItem,
   OakWritingConvention,
+  QuestionStatus,
   WritingConventionCategory,
 } from "../core/collaboration.js";
 import type { OakActivityHeatmapDay } from "../core/health.js";
@@ -773,7 +774,9 @@ export function ObsidianPanel({
   };
 
   const handleToggleQuestionStatus = async (item: OakQuestionItem) => {
-    const nextStatus = item.status === "resolved" ? "open" : "resolved";
+    const isClosed =
+      item.status === "done" || item.status === "dropped" || item.status === "resolved" || item.status === "decided";
+    const nextStatus: QuestionStatus = isClosed ? "open" : "dropped";
     setBusy(true);
     setBanner(null);
     try {
@@ -1049,13 +1052,19 @@ export function ObsidianPanel({
     }
   };
 
+  const isQOpenLike = (q: OakQuestionItem) => q.status === "open" || q.status === "discussing";
+  const isQDecidedPending = (q: OakQuestionItem) =>
+    (q.status === "decided" || q.status === "resolved") && !q.followupHandled && q.reply.trim().length > 0;
+  const isQHandled = (q: OakQuestionItem) =>
+    q.status === "done" || (q.status === "resolved" && q.followupHandled && q.reply.trim().length > 0);
+  const isQDropped = (q: OakQuestionItem) =>
+    q.status === "dropped" || (q.status === "resolved" && q.followupHandled && !q.reply.trim());
+
   const openQuestionsCount = snapshot
-    ? snapshot.collaboration.questions.filter((q) => q.status === "open").length
+    ? snapshot.collaboration.questions.filter(isQOpenLike).length
     : 0;
   const unhandledResolvedCount = snapshot
-    ? snapshot.collaboration.questions.filter(
-        (q) => q.status === "resolved" && !q.followupHandled && q.reply.trim().length > 0
-      ).length
+    ? snapshot.collaboration.questions.filter(isQDecidedPending).length
     : 0;
   const pendingFeedbackCount = snapshot
     ? snapshot.collaboration.feedback.filter((f) => f.status === "pending").length
@@ -1974,7 +1983,7 @@ export function ObsidianPanel({
                       className={`oak-ui-btn oak-ui-btn-sm ${questionFilter === "handled" ? "oak-ui-btn-primary" : ""}`}
                       onClick={() => setQuestionFilter("handled")}
                     >
-                      已落地 ({snapshot.collaboration.questions.filter((q) => q.status === "resolved" && q.followupHandled && q.reply.trim().length > 0).length})
+                      已落地 ({snapshot.collaboration.questions.filter(isQHandled).length})
                     </button>
                     <button
                       type="button"
@@ -2055,11 +2064,9 @@ export function ObsidianPanel({
                   questionFilter === "all"
                     ? snapshot.collaboration.questions
                     : questionFilter === "handled"
-                      ? snapshot.collaboration.questions.filter(
-                          (q) => q.status === "resolved" && q.followupHandled && q.reply.trim().length > 0
-                        )
+                      ? snapshot.collaboration.questions.filter(isQHandled)
                       : snapshot.collaboration.questions.filter(
-                          (q) => q.status === "open" || (q.status === "resolved" && !q.followupHandled)
+                          (q) => isQOpenLike(q) || isQDecidedPending(q)
                         );
                 if (visibleQuestions.length === 0) {
                   return (
@@ -2076,10 +2083,10 @@ export function ObsidianPanel({
                   <div className="oak-ui-note-list">
                     {visibleQuestions.map((q) => {
                       const draftVal = replyDrafts[q.id] !== undefined ? replyDrafts[q.id]! : q.reply;
-                      const isClosedWithoutReply =
-                        q.status === "resolved" && q.followupHandled && !q.reply.trim();
-                      const isHandledWithReply =
-                        q.status === "resolved" && q.followupHandled && q.reply.trim().length > 0;
+                      const isClosedWithoutReply = isQDropped(q);
+                      const isHandledWithReply = isQHandled(q);
+                      const isDecidedPendingItem = isQDecidedPending(q);
+                      const isClosedAny = isClosedWithoutReply || isHandledWithReply || isDecidedPendingItem;
                       return (
                         <div key={q.id} className="oak-ui-q-card">
                           <div className="oak-ui-card-head">
@@ -2103,10 +2110,12 @@ export function ObsidianPanel({
                                 {isHandledWithReply
                                   ? "已落地"
                                   : isClosedWithoutReply
-                                    ? "仅关闭（无回复）"
-                                    : q.status === "resolved"
-                                      ? "已回复·待落地"
-                                      : "待回答"}
+                                    ? "已关闭（无需处理）"
+                                    : isDecidedPendingItem
+                                      ? "已拍板·待落地"
+                                      : q.status === "discussing"
+                                        ? "讨论中"
+                                        : "待回答"}
                               </span>
                               <button
                                 type="button"
@@ -2122,6 +2131,16 @@ export function ObsidianPanel({
 
                           {q.context ? (
                             <div className="oak-ui-card-desc">背景：{q.context}</div>
+                          ) : null}
+
+                          {q.conclusion ? (
+                            <div className="oak-ui-card-desc">落地结论：{q.conclusion}</div>
+                          ) : null}
+
+                          {q.evidence ? (
+                            <div className="oak-ui-card-desc oak-ui-mono" style={{ fontSize: 11.5 }}>
+                              落地证据：{q.evidence}
+                            </div>
                           ) : null}
 
                           {q.relatedPath ? (
@@ -2182,12 +2201,12 @@ export function ObsidianPanel({
                               disabled={busy}
                               onClick={() => void handleToggleQuestionStatus(q)}
                               title={
-                                q.status === "resolved"
+                                isClosedAny
                                   ? "重新放回待回答状态"
                                   : "无需 AI 落地处理，直接关闭该问题"
                               }
                             >
-                              {q.status === "resolved" ? "重新打开" : "仅关闭（无需处理）"}
+                              {isClosedAny ? "重新打开" : "仅关闭（无需处理）"}
                             </button>
                             {isHandledWithReply ? (
                               <button

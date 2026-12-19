@@ -260,7 +260,7 @@ ${oakCmd} init
 ### 第 0 步：对齐规范，消化工作台反馈
 1. 在改动任何文件前，先调用 \`oak_conventions\`（\`action: "list", checkpointBeforeNightly: true\`），自动将用户白天在 Vault 里的手改单独提交为 Git 快照（无 \`.git\` 或无改动自动跳过）。同时读取 \`activeItems\` 并逐条遵守，查看 \`candidateItems\` 避免重复提议。
 2. 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）：逐条用 \`oak_note_read\` 读取目标笔记，按建议修改后落盘（可写目录用 \`oak_note_write\` / \`oak_note_update\`；只读保护目录另存到 \`40_AI_Drafts/\`）。若 \`promoteToSpec === true\`，把该意见**抽象成一条脱离单篇上下文的通用写作规则**（不照搬带段落号或具体名词的批注原话，不把单篇事实纠错过度泛化），调用 \`oak_conventions\`（\`action: "add"\`，\`reason\` 写明提炼自哪条批注）存入候选规范，最后调用 \`oak_feedback\`（\`action: "mark_applied"\`）。
-3. 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）：把用户已拍板的结论同步到关联文档，再调用 \`oak_questions\`（\`action: "mark_handled"\`）。需要今天执行的事项收集到第 4 步待办，无关联文档的结论可记入昨日日记备忘，不改今日日记的其他板块。
+3. 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）：把用户已拍板（\`decided\`）的结论同步到关联文档，再调用 \`oak_questions\`（\`action: "mark_handled"\`，务必填写 \`conclusion\` 与 \`evidence\`，如修改的文档路径或日记日期，与用户原话 \`reply\` 分开记录）。若用户回复属于反问/讨论中（\`discussing\`），不要强行落盘或关闭。需要今天执行的事项收集到第 4 步待办，无关联文档的结论可记入昨日日记备忘，不改今日日记的其他板块。
 
 ### 第 1 步：拉取跨工作区会话摘要
 调用 \`oak_sessions_digest\`。凌晨运行时不传 \`date\`，默认汇总昨天 \`04:00\` 至今天 \`04:00\` 窗口内本机 + 远程 \`dsh-remote\` 的全部活跃会话；用户白天手动说“复盘今天”时传当天 \`date\`。
@@ -274,7 +274,7 @@ ${oakCmd} init
 ### 第 3 步：收尾【昨天】的工作日记（\`date = digest.targetDate\`）
 调用 \`oak_daily_append\`：
 - \`focus\`：25 字以内概括昨日核心主线；
-- \`progress\`：只写昨日最终跑通、敲定或交付的结果（\`[项目/模块] 结果事实\`）；
+- \`progress\` / \`consolidateProgress\`：只写昨日最终跑通、敲定或交付的结果（\`[项目/模块] 结果事实\`）。若昨日白天已多次追加过零散中间态进展，优先使用 \`consolidateProgress\` 将「今日进展」整体收敛为最终态条目（不影响其它板块、frontmatter 或用户手写段落）；
 - \`doneMatches\`：昨日完成了早间日记里的待办时，传匹配词勾选；
 - \`insights\`：有参考价值的排障定位或方案转向，仅在此板块用一句话客观简记取舍原因；
 - \`memos\`：如有第 0 步无关联文档的决策结论，在此记录；
@@ -282,9 +282,9 @@ ${oakCmd} init
 
 ### 第 4 步：预生成【今天】的晨间日记（\`date = digest.todayDate\`）
 作为最后一次落盘，调用 \`oak_daily_append\`，**只传** \`date: digest.todayDate\`、\`todos\` 与 \`nightlyCompleted: true\`。
-- 工具会自动先对账昨日已解决的 \`Q-xxx\` 问题并补勾，再**确定性滚转昨日仍未完成的真实待办**（原样保留原文、稳定 ID 与来源），因此 \`todos\` 里**不要重复改写或复述昨日未完成待办**，只传从昨日会话摘要中新提炼出的建议行动项，且不要冒用 \`[昨日遗留]\` / \`[今日顺延]\` 前缀（系统会自动标识为 \`[AI建议]\`）。
+- 工具会自动先对账昨日已解决的 \`Q-xxx\` 问题并补勾，再**确定性滚转昨日仍未完成的真实待办**（原样保留原文、稳定 ID 与来源），并为**新建**晨间日记自动生成顶部「昨日完成速览」（从昨日进展与已完成待办提取，最多 5 条）；因此 \`todos\` 里**不要重复改写或复述昨日未完成待办**，只传从昨日会话摘要中新提炼出的建议行动项，且不要冒用 \`[昨日遗留]\` / \`[今日顺延]\` 前缀（系统会自动标识为 \`[AI建议]\`）。
 
-不要传 \`yesterdaySummary\`、\`yesterdayDate\`、\`focus\`、\`progress\`、\`insights\` 或 \`memos\`。新日记的其他板块留白；若用户已编辑今日日记，只去重追加待办，已有内容保持不动。该调用成功落盘后自动回写复盘完成时间，并将本轮 AI 的 Vault 修改单独提交为一个 Git commit。中途失败不要标记完成。
+不要传 \`yesterdaySummary\`、\`yesterdayDate\`、\`focus\`、\`progress\`、\`insights\` 或 \`memos\`。新日记的其他板块留白；若用户已编辑今日日记，只去重追加待办，已有内容保持不动。该调用成功落盘后会自动归档超过 14 天的已闭环问题台账、回写复盘完成时间，并将本轮 AI 的 Vault 修改单独提交为一个 Git commit。中途失败不要标记完成。
 
 ### 写作红线
 遵守终态直述：同日会话里中途换掉的初版草稿或当场修掉的小错，不当作大事总结，也不使用“相比之前的方案”“在此前基础上改进”“为防止再次出现……”这类防御性表述。`,
@@ -314,7 +314,7 @@ ${oakCmd} init
 3. **落地已回复的待决策问题**（存在 \`unhandled_resolved\` 问题时）：
    - 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）；
    - 按用户的 \`reply\` 结论：关联了文档（\`relatedPath\`）就更新其中的待定项或方案结论；调用 \`oak_daily_append\` 把关键决策记入今日「决策与备忘」（有具体执行动作则**当天立即**记入今日「今日待办」，附 \`source: "<Q-id>"\`）；
-   - 调用 \`oak_questions\`（\`action: "mark_handled"\`，有新行动项也可直接传 \`actionItems\`）标记闭环，系统会自动把日记中显式关联该 \`Q-xxx\` 的待办立即勾选为 \`[x]\`。`,
+   - 调用 \`oak_questions\`（\`action: "mark_handled"\`，务必填写 \`conclusion\` 与 \`evidence\` 如文档路径/日记日期，有新行动项也可直接传 \`actionItems\`）标记闭环（状态置为 \`done\`），系统会自动把日记中显式关联该 \`Q-xxx\` 的待办立即勾选为 \`[x]\`。`,
   };
 
   return [

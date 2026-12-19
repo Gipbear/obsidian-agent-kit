@@ -6,9 +6,12 @@ import http from "node:http";
 import { OAK_API_PATH, rejectUntrustedPanelRequest } from "../src/adapters/dsh-api.js";
 import { apply as applyDshPlugin, toolOverridesAllowed } from "../src/adapters/dsh-plugin.js";
 import {
+  addDocFeedback,
   addQuestion,
+  addWritingConvention,
   appendDailyLog,
   appendQuestionTodoToDaily,
+  archiveOldQuestions,
   buildCrossWorkspaceSessionsDigest,
   clearNoteIndexCache,
   commitVaultChangesIfRepo,
@@ -18,6 +21,8 @@ import {
   findSimilarCards,
   inspectDailyNote,
   inspectVaultHealth,
+  isQuestionBackReply,
+  listQuestions,
   loadConfig,
   modifyNote,
   moveVaultNote,
@@ -25,14 +30,17 @@ import {
   parseMarkdownNote,
   patchMarkdownFrontmatter,
   removeDailyTodo,
+  renderPromptConventionsBlock,
   saveStructuredCard,
   scaffoldVaultDirectories,
   searchVaultNotes,
   syncQuestionCompletionToDaily,
   toggleDailyTodo,
   updateDailyMeta,
+  updateDocFeedback,
   updateQuestion,
   updateVaultNote,
+  updateWritingConvention,
   upsertManagedAgentsBlock,
   VaultSecurityGuard,
   writeConfigFile,
@@ -915,5 +923,245 @@ describe("batch A: session digest denoising, guardrails, git trailers, and ledge
     expect(fullMsg).toContain("Oak-Actor: nightly-review");
     expect(fullMsg).toContain("Oak-Run: 2026-12-19");
     expect(guard.isReadableRelPath("Private/secret.md")).toBe(false);
+  });
+});
+
+describe("batch B: 5-state question ledger, archival, custom section preservation, consolidateProgress & auto yesterdaySummary", () => {
+  it("handles 5-state question workflow: question-back stays discussing (not injected), mark_handled records conclusion & evidence separately from reply", async () => {
+    const { config, guard, backend } = makeVault();
+    const q1 = await addQuestion(config, guard, backend, {
+      question: "订单导出采用同步还是异步队列？",
+      context: "大商户单次导出 10w 行容易超时",
+      relatedPath: "30_Projects/OrderExport.md",
+    });
+
+    // Question-back detection
+    expect(isQuestionBackReply("你觉得方案 B 的开发代价多大？")).toBe(true);
+    expect(isQuestionBackReply("采用异步队列，保留 7 天下载链接")).toBe(false);
+
+    // Reply as discussing -> must NOT appear in unhandled_resolved or prompt injection
+    const discussing = await updateQuestion(config, guard, backend, {
+      id: q1.item.id,
+      reply: "你觉得方案 B 的开发代价多大？",
+      status: "discussing",
+    });
+    expect(discussing.item.status).toBe("discussing");
+    const pendingAfterDiscuss = await listQuestions(config, guard, backend, { status: "unhandled_resolved" });
+    expect(pendingAfterDiscuss).toHaveLength(0);
+    expect(renderPromptConventionsBlock([], pendingAfterDiscuss)).not.toContain(q1.item.id);
+
+    // User actually decides -> enters unhandled_resolved & prompt injection
+    const decided = await updateQuestion(config, guard, backend, {
+      id: q1.item.id,
+      reply: "采用异步队列，保留 7 天下载链接",
+      status: "decided",
+    });
+    expect(decided.item.status).toBe("decided");
+    expect(decided.item.followupHandled).toBe(false);
+    const pendingAfterDecide = await listQuestions(config, guard, backend, { status: "unhandled_resolved" });
+    expect(pendingAfterDecide.map((x) => x.id)).toEqual([q1.item.id]);
+    expect(renderPromptConventionsBlock([], pendingAfterDecide)).toContain(q1.item.id);
+
+    // AI marks handled -> transitions to done, records conclusion + evidence without clobbering user's original reply
+    const done = await updateQuestion(config, guard, backend, {
+      id: q1.item.id,
+      status: "done",
+      followupHandled: true,
+      conclusion: "已切换为异步导出队列，下载链接保留 7 天",
+      evidence: "30_Projects/OrderExport.md + 50_Daily/2026-12-19.md",
+    });
+    expect(done.item.status).toBe("done");
+    expect(done.item.reply).toBe("采用异步队列，保留 7 天下载链接");
+    expect(done.item.conclusion).toBe("已切换为异步导出队列，下载链接保留 7 天");
+    expect(done.item.evidence).toBe("30_Projects/OrderExport.md + 50_Daily/2026-12-19.md");
+    expect(done.item.handledAt).toBeTruthy();
+
+    const pendingAfterDone = await listQuestions(config, guard, backend, { status: "unhandled_resolved" });
+    expect(pendingAfterDone).toHaveLength(0);
+  });
+
+  it("supports listQuestions filters (since, limit, project) and archives closed questions older than 14 days", async () => {
+    const { vaultDir, config, guard, backend } = makeVault();
+    const seeded = [
+      "---",
+      "type: oak-pending-questions",
+      "---",
+      "",
+      "# 待用户决策问题台账",
+      "",
+      "## 待解决",
+      "",
+      "### [Q-20261101-01] 历史仍未决问题",
+      "- 状态：open",
+      "- 来源：ai",
+      "- 关联：`30_Projects/Alpha.md`",
+      "- 创建时间：2026-11-01 10:00",
+      "- 回复：",
+      "",
+      "## 已解决",
+      "",
+      "### [Q-20261110-01] 超期已落地旧决策",
+      "- 状态：done",
+      "- 来源：ai",
+      "- 关联：`30_Projects/Alpha.md`",
+      "- 创建时间：2026-11-10 10:00",
+      "- 解决时间：2026-11-10 11:00",
+      "- 落地时间：2026-11-10 12:00",
+      "- 已落地：true",
+      "- 回复：旧结论",
+      "- 落地证据：30_Projects/Alpha.md",
+      "",
+      "### [Q-20261218-01] 近期已落地决策",
+      "- 状态：done",
+      "- 来源：ai",
+      "- 关联：`30_Projects/Beta.md`",
+      "- 创建时间：2026-12-18 10:00",
+      "- 解决时间：2026-12-18 11:00",
+      "- 落地时间：2026-12-18 12:00",
+      "- 已落地：true",
+      "- 回复：新结论",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(vaultDir, "00_Inbox/Pending_Questions.md"), seeded, "utf8");
+
+    expect((await listQuestions(config, guard, backend, { project: "Alpha" })).map((x) => x.id)).toEqual([
+      "Q-20261101-01",
+      "Q-20261110-01",
+    ]);
+    expect((await listQuestions(config, guard, backend, { since: "2026-12-01" })).map((x) => x.id)).toEqual([
+      "Q-20261218-01",
+    ]);
+    expect((await listQuestions(config, guard, backend, { limit: 1 }))).toHaveLength(1);
+
+    const archived = await archiveOldQuestions(config, guard, backend, {
+      olderThanDays: 14,
+      now: new Date(2026, 11, 19, 12, 0, 0),
+    });
+    expect(archived.archivedCount).toBe(1);
+    expect(archived.archivePaths).toEqual(["90_Archive/Questions/Pending_Questions-2026-11.md"]);
+
+    const remaining = await listQuestions(config, guard, backend);
+    expect(remaining.map((x) => x.id)).toEqual(["Q-20261101-01", "Q-20261218-01"]);
+
+    const archiveContent = fs.readFileSync(
+      path.join(vaultDir, "90_Archive/Questions/Pending_Questions-2026-11.md"),
+      "utf8"
+    );
+    expect(archiveContent).toContain("Q-20261110-01");
+    expect(archiveContent).toContain("超期已落地旧决策");
+  });
+
+  it("preserves custom extraLines and custom ## sections across Pending_Questions, Doc_Feedback, and Writing_Spec updates", async () => {
+    const { vaultDir, config, guard, backend } = makeVault();
+    fs.writeFileSync(path.join(vaultDir, "00_Inbox/sample.md"), "# 示例文档\n正文\n", "utf8");
+
+    // 1. Pending_Questions.md
+    const q = await addQuestion(config, guard, backend, { question: "保留手写附注测试" });
+    const qAbs = path.join(vaultDir, "00_Inbox/Pending_Questions.md");
+    const qRaw = fs.readFileSync(qAbs, "utf8");
+    fs.writeFileSync(
+      qAbs,
+      qRaw.replace("- 回复：", "- 回复：\n- 自定义字段：保留我\n手写补充段落不要丢") +
+        "\n\n## 我的决策备忘\n\n- 手写自定义段落 A\n",
+      "utf8"
+    );
+    await updateQuestion(config, guard, backend, { id: q.item.id, reply: "确认保留", status: "decided" });
+    const qAfter = fs.readFileSync(qAbs, "utf8");
+    expect(qAfter).toContain("- 自定义字段：保留我");
+    expect(qAfter).toContain("手写补充段落不要丢");
+    expect(qAfter).toContain("## 我的决策备忘");
+    expect(qAfter).toContain("- 手写自定义段落 A");
+
+    // 2. Doc_Feedback.md
+    const fb = await addDocFeedback(config, guard, backend, {
+      targetPath: "00_Inbox/sample.md",
+      comment: "精简开头",
+    });
+    const fbAbs = path.join(vaultDir, "00_Inbox/Doc_Feedback.md");
+    fs.writeFileSync(
+      fbAbs,
+      fs.readFileSync(fbAbs, "utf8").replace("- 修改建议：精简开头", "- 修改建议：精简开头\n- 审阅人备注：保留批注扩展行") +
+        "\n\n## 审阅参考清单\n\n- 自定义审阅小节\n",
+      "utf8"
+    );
+    await updateDocFeedback(config, guard, backend, { id: fb.item.id, status: "applied", resolution: "已精简" });
+    const fbAfter = fs.readFileSync(fbAbs, "utf8");
+    expect(fbAfter).toContain("- 审阅人备注：保留批注扩展行");
+    expect(fbAfter).toContain("## 审阅参考清单");
+    expect(fbAfter).toContain("- 自定义审阅小节");
+
+    // 3. Writing_Spec.md
+    const spec = await addWritingConvention(config, guard, backend, {
+      category: "tone",
+      rule: "测试保留自定义章节的规范",
+    });
+    const specAbs = path.join(vaultDir, "Writing_Spec.md");
+    fs.writeFileSync(
+      specAbs,
+      fs.readFileSync(specAbs, "utf8") + "\n\n## 我的个人术语表\n\n- OAK：Obsidian Agent Kit\n",
+      "utf8"
+    );
+    await updateWritingConvention(config, guard, backend, {
+      id: spec.item.id,
+      rule: "测试保留自定义章节的规范（已修订）",
+    });
+    const specAfter = fs.readFileSync(specAbs, "utf8");
+    expect(specAfter).toContain("## 我的个人术语表");
+    expect(specAfter).toContain("- OAK：Obsidian Agent Kit");
+  });
+
+  it("consolidates ## 今日进展 via consolidateProgress without touching other sections, and auto-builds yesterdaySummary on brand-new morning notes", async () => {
+    const { vaultDir, config, guard, backend } = makeVault();
+
+    // Create yesterday daily note with incremental mid-day progress, todos, and a custom section
+    await appendDailyLog(config, guard, backend, {
+      date: "2026-12-18",
+      focus: "完成 Batch B 开发",
+      progress: [
+        "[OAK] 初版草稿：先改了状态机",
+        "[OAK] 调试中：修了一处解析边界",
+      ],
+      todos: ["发布 v0.10.0", "补齐回归测试"],
+      doneMatches: ["补齐回归测试"],
+      insights: ["保留自定义章节避免覆盖用户手写内容"],
+    });
+
+    const yAbs = path.join(vaultDir, "50_Daily/2026-12-18.md");
+    fs.writeFileSync(yAbs, fs.readFileSync(yAbs, "utf8") + "\n\n## 我的随手摘录\n\n- 灵感保留\n", "utf8");
+
+    // Nightly consolidation replaces ONLY ## 今日进展 and checks off completed todos
+    await appendDailyLog(config, guard, backend, {
+      date: "2026-12-18",
+      doneMatches: ["补齐回归测试"],
+      consolidateProgress: [
+        "[OAK] 完成 5 态问题台账与 14 天自动归档",
+        "[OAK] 完成 5 态问题台账与 14 天自动归档",
+        "[OAK] 支持 consolidateProgress 与自动昨日速览",
+      ],
+    });
+    const yAfter = fs.readFileSync(yAbs, "utf8");
+    expect(yAfter).not.toContain("初版草稿");
+    expect(yAfter).not.toContain("调试中");
+    expect(yAfter.match(/完成 5 态问题台账与 14 天自动归档/g)).toHaveLength(1);
+    expect(yAfter).toContain("## 我的随手摘录");
+    expect(yAfter).toContain("- 灵感保留");
+    expect(yAfter).toContain("保留自定义章节避免覆盖用户手写内容");
+
+    // Brand-new morning note with todosOnly: true auto-generates > [!summary] 昨日完成速览
+    const morning = await appendDailyLog(config, guard, backend, {
+      date: "2026-12-19",
+      todosOnly: true,
+      todos: ["检查夜间 Git 提交"],
+    });
+    expect(morning.createdNew).toBe(true);
+    const mContent = fs.readFileSync(path.join(vaultDir, "50_Daily/2026-12-19.md"), "utf8");
+    expect(mContent).toContain("> [!summary] 昨日完成速览（[[2026-12-18|查看昨日完整日记]]）\n> - ");
+    expect(mContent).toContain("[OAK] 完成 5 态问题台账与 14 天自动归档");
+    expect(mContent).toContain("补齐回归测试");
+    expect(mContent).toContain("发布 v0.10.0");
+    expect(mContent).toContain("[AI建议] 检查夜间 Git 提交");
+    const morningSnap = await inspectDailyNote(config, guard, backend, "2026-12-19");
+    expect(morningSnap.yesterdaySummary).toContain("[OAK] 完成 5 态问题台账与 14 天自动归档");
+    expect(morningSnap.yesterdaySummary).toContain("补齐回归测试");
   });
 });

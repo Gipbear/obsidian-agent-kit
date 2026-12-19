@@ -275,6 +275,8 @@ export const oakClientApi = {
     status?: QuestionStatus;
     question?: string;
     context?: string;
+    conclusion?: string;
+    evidence?: string;
     followupHandled?: boolean;
     dispatchNow?: boolean;
     currentSessionId?: string;
