@@ -45,11 +45,18 @@ export async function searchVaultNotes(
   const excluded = (options?.excludeDirs ?? [])
     .map((dir) => dir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "").toLowerCase())
     .filter(Boolean);
+  const systemNoteNames = new Set([
+    "agents.md",
+    "writing_spec.md",
+    "pending_questions.md",
+    "doc_feedback.md",
+  ]);
   const hits: VaultSearchHit[] = [];
 
   for (const relPosixPath of files) {
     const lowerRel = relPosixPath.toLowerCase();
     if (excluded.some((dir) => lowerRel === dir || lowerRel.startsWith(`${dir}/`))) continue;
+    if (systemNoteNames.has(path.posix.basename(lowerRel))) continue;
 
     let meta;
     try {

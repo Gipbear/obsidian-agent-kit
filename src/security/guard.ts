@@ -116,16 +116,51 @@ export class VaultSecurityGuard {
     return [...COLLABORATION_LEDGER_BASENAMES].some((ledger) => ledger.toLowerCase() === base);
   }
 
+  public isProtectedGeneralDir(relPosixPath: string): "archive" | "templates" | null {
+    const archivePrefix = this.normalizeRel(this.config.vault.dirs.archive);
+    const templatesPrefix = this.normalizeRel(this.config.vault.dirs.templates);
+    if (this.matchesAnyPrefix(relPosixPath, [archivePrefix])) return "archive";
+    if (this.matchesAnyPrefix(relPosixPath, [templatesPrefix])) return "templates";
+    return null;
+  }
+
+  public isDailyLogPath(relPosixPath: string): boolean {
+    const dailyPrefix = this.normalizeRel(this.config.vault.dirs.dailyLogs);
+    return this.matchesAnyPrefix(relPosixPath, [dailyPrefix]);
+  }
+
   /**
    * 通用写入入口（oak_note_write / update / move / delete）使用：在常规读写权限之外，
-   * 额外拒绝修改受保护的元文件，防止提示词注入把指令持久化进 AGENTS.md / Writing_Spec.md。
+   * 额外拒绝修改受保护的元文件、历史归档区与模板区，防止提示词注入或误操作破坏核心资产。
    */
-  public assertCanModifyGeneral(vaultRelativePath: string): { absPath: string; relPosixPath: string } {
+  public assertCanModifyGeneral(
+    vaultRelativePath: string,
+    options?: { operation?: "write" | "update" | "overwrite" | "move" | "delete" }
+  ): { absPath: string; relPosixPath: string } {
     const resolved = this.assertCanWrite(vaultRelativePath);
     if (this.isProtectedSystemFile(resolved.relPosixPath)) {
       throw new Error(
         `受保护元文件拦截: "${resolved.relPosixPath}" 会影响 Agent 的系统提示词或协作规则，` +
           "请使用 oak_conventions / oak_questions / oak_feedback 等专用工具，或由用户在 Obsidian 中直接编辑"
+      );
+    }
+    const protectedDir = this.isProtectedGeneralDir(resolved.relPosixPath);
+    if (protectedDir === "archive") {
+      throw new Error(
+        `归档区保护拦截: 禁止通过通用笔记工具修改或删除归档文件 "${resolved.relPosixPath}"，请在 Obsidian 中手动处理`
+      );
+    }
+    if (protectedDir === "templates") {
+      throw new Error(
+        `模板区保护拦截: 禁止通过通用笔记工具修改或删除模板文件 "${resolved.relPosixPath}"，请使用 oak init --refresh-templates 或在 Obsidian 中手动编辑`
+      );
+    }
+    if (
+      this.isDailyLogPath(resolved.relPosixPath) &&
+      (options?.operation === "overwrite" || options?.operation === "move" || options?.operation === "delete")
+    ) {
+      throw new Error(
+        `工作日记保护拦截: 禁止通过通用笔记工具覆盖、移动或删除日记 "${resolved.relPosixPath}"，请使用 oak_daily_append 增量更新`
       );
     }
     return resolved;

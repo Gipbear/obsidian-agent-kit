@@ -106,6 +106,8 @@ export const oakClientApi = {
   toggleTodo(params: {
     date?: string;
     index: number;
+    /** 稳定待办 ID（存在时优先按 ID 定位） */
+    id?: string;
     /** 面板看到的待办文本，用于检测日记已在 Obsidian 中被改动 */
     text?: string;
     checked?: boolean;
@@ -123,6 +125,7 @@ export const oakClientApi = {
   removeTodo(params: {
     date?: string;
     index: number;
+    id?: string;
     text?: string;
   }): Promise<{ ok: boolean; daily: DailyNoteSnapshot }> {
     return callOakAction<{ ok: boolean; daily: DailyNoteSnapshot }>("dailyRemoveTodo", params);

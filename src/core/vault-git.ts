@@ -10,7 +10,20 @@ export interface VaultGitCommitResult {
   error?: string;
 }
 
-export function commitVaultChangesIfRepo(vaultRoot: string, message: string): VaultGitCommitResult {
+export interface VaultGitCommitOptions {
+  /** Relative directories excluded from git staging (e.g. privacy denyDirs). */
+  excludeDirs?: string[];
+  /** Machine-readable commit trailer identifying who triggered the commit (e.g. nightly-review, human-checkpoint). */
+  actor?: string;
+  /** Machine-readable run identifier (e.g. target date YYYY-MM-DD). */
+  runId?: string;
+}
+
+export function commitVaultChangesIfRepo(
+  vaultRoot: string,
+  message: string,
+  options: VaultGitCommitOptions = {}
+): VaultGitCommitResult {
   const git = (...args: string[]) =>
     execFileSync("git", args, {
       cwd: vaultRoot,
@@ -29,14 +42,28 @@ export function commitVaultChangesIfRepo(vaultRoot: string, message: string): Va
       return { committed: false, skippedReason: "clean" };
     }
 
-    git("add", "-A");
+    const excludePathspecs = (options.excludeDirs ?? [])
+      .map((dir) => dir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+      .filter(Boolean)
+      .map((dir) => `:(exclude)${dir}`);
+
+    if (excludePathspecs.length > 0) {
+      git("add", "-A", "--", ".", ...excludePathspecs);
+    } else {
+      git("add", "-A");
+    }
     const changedFilesCount = git("diff", "--cached", "--name-only", "-z").split("\0").filter(Boolean).length;
     if (changedFilesCount === 0) {
       return { committed: false, skippedReason: "clean" };
     }
 
+    const trailers: string[] = [];
+    if (options.actor) trailers.push(`Oak-Actor: ${options.actor}`);
+    if (options.runId) trailers.push(`Oak-Run: ${options.runId}`);
+    const fullMessage = trailers.length > 0 ? `${message}\n\n${trailers.join("\n")}` : message;
+
     try {
-      git("commit", "-m", message);
+      git("commit", "-m", fullMessage);
     } catch (error) {
       // Git reports missing author/committer identity in C locale. Check the
       // effective config so that a fallback never overwrites an existing field.
@@ -55,7 +82,7 @@ export function commitVaultChangesIfRepo(vaultRoot: string, message: string): Va
         if (!configured) overrides.push("-c", `${key}=${fallback}`);
       }
       if (overrides.length === 0) throw error;
-      git(...overrides, "commit", "-m", message);
+      git(...overrides, "commit", "-m", fullMessage);
     }
 
     const commitHash = git("rev-parse", "--short", "HEAD").trim();

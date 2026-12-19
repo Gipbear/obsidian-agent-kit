@@ -321,13 +321,14 @@ export function ObsidianPanel({
     }
   };
 
-  const handleToggleTodo = async (index: number, checked: boolean, text?: string) => {
+  const handleToggleTodo = async (index: number, checked: boolean, text?: string, id?: string) => {
     setBusy(true);
     setBanner(null);
     try {
       const res = await oakClientApi.toggleTodo({
         date: selectedDate || undefined,
         index,
+        id,
         text,
         checked,
       });
@@ -360,13 +361,14 @@ export function ObsidianPanel({
     }
   };
 
-  const handleRemoveTodo = async (index: number, text?: string) => {
+  const handleRemoveTodo = async (index: number, text?: string, id?: string) => {
     setBusy(true);
     setBanner(null);
     try {
       const res = await oakClientApi.removeTodo({
         date: selectedDate || undefined,
         index,
+        id,
         text,
       });
       applyUpdatedDaily(res.daily);
@@ -2275,14 +2277,14 @@ export function ObsidianPanel({
                   </div>
                 ) : (
                   snapshot.daily.todos.map((item) => (
-                    <div key={item.index} className="oak-ui-todo-item">
+                    <div key={item.id ?? item.index} className="oak-ui-todo-item">
                       <input
                         type="checkbox"
                         className="oak-ui-todo-check"
                         checked={item.checked}
                         disabled={busy}
                         onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                          void handleToggleTodo(item.index, Boolean(e.target.checked), item.text)
+                          void handleToggleTodo(item.index, Boolean(e.target.checked), item.text, item.id)
                         }
                       />
                       <span className={`oak-ui-todo-text ${item.checked ? "oak-ui-todo-done" : ""}`}>
@@ -2293,7 +2295,7 @@ export function ObsidianPanel({
                         className="oak-ui-chip-del"
                         disabled={busy}
                         title="删除该条待办"
-                        onClick={() => void handleRemoveTodo(item.index, item.text)}
+                        onClick={() => void handleRemoveTodo(item.index, item.text, item.id)}
                       >
                         ×
                       </button>

@@ -67,6 +67,9 @@ export interface CrossWorkspaceSessionsDigest {
   windowEndLocal: string;
   totalScannedSessions: number;
   activeSessionsCount: number;
+  rootSessionsCount: number;
+  delegatedSessionsCount: number;
+  filteredSystemCount: number;
   writingGuidance: string;
   sessions: SingleSessionDigest[];
 }
@@ -127,11 +130,31 @@ function truncateClean(text: string, maxChars: number): string {
 }
 
 function isAutomatedReviewPrompt(text: string): boolean {
+  const trimmed = text.trim();
   return (
-    text.includes("[OAK-NIGHTLY-REVIEW]") ||
-    text.includes("oak_sessions_digest") ||
-    text.startsWith("/nightly-review")
+    trimmed.includes("[OAK-NIGHTLY-REVIEW]") ||
+    trimmed.includes("[OAK-SUNDAY-WEEKLY-REPORT]") ||
+    trimmed.includes("oak_sessions_digest") ||
+    trimmed.startsWith("/nightly-review")
   );
+}
+
+function isDelegatedOrSubAgentMessage(text: string): boolean {
+  const trimmed = text.trim();
+  return (
+    /^Agent lead sent a message:/i.test(trimmed) ||
+    trimmed.includes("[OAK-DISPATCH]")
+  );
+}
+
+function isSystemReminderOnlyMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (/^<system-reminder>[\s\S]*<\/system-reminder>$/i.test(trimmed)) return true;
+  if (/^<system-reminder>/i.test(trimmed) && trimmed.replace(/<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gi, "").trim() === "") {
+    return true;
+  }
+  return false;
 }
 
 const SESSION_READ_CONCURRENCY = 6;
@@ -173,6 +196,8 @@ export async function buildCrossWorkspaceSessionsDigest(
 
   const allRecords = await queryEngine.listSessions();
   const digests: Array<SingleSessionDigest & { _sortTime: number }> = [];
+  let delegatedSessionsCount = 0;
+  let filteredSystemCount = 0;
 
   const processRecord = async (rec: RawDshSessionRecord): Promise<void> => {
     const sessionId = rec.header?.id;
@@ -200,6 +225,7 @@ export async function buildCrossWorkspaceSessionsDigest(
       return;
     }
 
+    const rawUserMessages: string[] = [];
     const userRequests: string[] = [];
     const assistantMessages: string[] = [];
 
@@ -210,9 +236,12 @@ export async function buildCrossWorkspaceSessionsDigest(
           continue;
         }
         const text = extractTextBlocks(ev.data?.content);
-        if (text) {
-          userRequests.push(truncateClean(text, 280));
+        if (!text) continue;
+        rawUserMessages.push(text);
+        if (isSystemReminderOnlyMessage(text)) {
+          continue;
         }
+        userRequests.push(truncateClean(text, 280));
       } else if (ev.type === "assistant/message") {
         const text = extractTextBlocks(ev.data?.message?.content);
         if (text) {
@@ -221,10 +250,21 @@ export async function buildCrossWorkspaceSessionsDigest(
       }
     }
 
-    if (userRequests.length === 0) {
+    if (rawUserMessages.length === 0) {
       return;
     }
-    if (userRequests.length === 1 && isAutomatedReviewPrompt(userRequests[0]!)) {
+    if (userRequests.length === 0) {
+      filteredSystemCount += 1;
+      return;
+    }
+    // Automated nightly review sessions (including reused multi-turn review sessions) are excluded.
+    if (userRequests.every(isAutomatedReviewPrompt) || isAutomatedReviewPrompt(userRequests[0]!)) {
+      filteredSystemCount += 1;
+      return;
+    }
+    // Sub-agent / delegated worker sessions (Agent lead messages or [OAK-DISPATCH]) are counted separately.
+    if (userRequests.every(isDelegatedOrSubAgentMessage) || isDelegatedOrSubAgentMessage(userRequests[0]!)) {
+      delegatedSessionsCount += 1;
       return;
     }
 
@@ -295,6 +335,9 @@ export async function buildCrossWorkspaceSessionsDigest(
     windowEndLocal: endBoundary.localLabel,
     totalScannedSessions: allRecords.length,
     activeSessionsCount: digests.length,
+    rootSessionsCount: digests.length,
+    delegatedSessionsCount,
+    filteredSystemCount,
     writingGuidance:
       "写作铁律：只以每个会话最终敲定落地的结论 (finalSettledConclusions) 为准。当天对话中途推翻的初版方案或当场修掉的临时小错，禁止当作架构演进写成『相比之前方案一改进为方案二』；日记最多在『踩坑与方案转向』简记一句取舍，正式卡片或文档只直述最终定稿。",
     sessions: top,

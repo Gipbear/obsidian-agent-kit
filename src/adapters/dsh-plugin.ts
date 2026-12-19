@@ -16,7 +16,13 @@ import {
   type DevCardKind,
   type WorkCardKind,
 } from "../core/cards.js";
-import { appendDailyLog } from "../core/daily.js";
+import {
+  appendDailyLog,
+  appendQuestionTodoToDaily,
+  syncQuestionCompletionToDaily,
+  type DailyTodoInput,
+  type DailyTodoOrigin,
+} from "../core/daily.js";
 import { formatLocalDate } from "../core/markdown.js";
 import {
   deleteVaultNote,
@@ -68,8 +74,10 @@ import { buildCanonicalSkills } from "./skill-templates.js";
 import {
   createOakFetchHandler,
   markNightlyCompleted,
+  readNightlyPluginState,
   reportPromptInjectionStatus,
   rotateWeeklyNightlySessionIfNeeded,
+  writeNightlyPluginState,
   OAK_API_PATH,
 } from "./dsh-api.js";
 
@@ -379,7 +387,7 @@ export function apply(ctx: any): void {
   registerTool({
     name: "oak_daily_append",
     description:
-      "按固定板块（今日目标 / 今日待办 / 今日进展 / 踩坑与转向 / 决策与备忘）增量追加本机 Obsidian 今日工作日记（自动合并去重、自动将匹配的待办 [ ] 勾选为 [x]、支持标记年度述职高光，绝不覆盖已有内容）。",
+      "按固定板块（今日目标 / 今日待办 / 今日进展 / 踩坑与转向 / 决策与备忘）增量追加本机 Obsidian 今日工作日记。支持通过 doneIds（稳定待办 ID 或 Q-xxx 来源编号，优先）或精确 doneMatches 白天即时回勾已完成待办并返回命中/未命中明细；每条待办分配稳定 ID 并幂等去重；nightlyCompleted=true 时自动对账昨日已解决问题并确定性滚转昨日未完成待办。",
     presentCall: (args: Record<string, unknown> = {}) => {
       const date = shortLabel(args.date, 20);
       return presentGeneric("write", date ? `更新日记: ${date}` : "更新今日工作日记");
@@ -390,7 +398,11 @@ export function apply(ctx: any): void {
       properties: {
         date: { type: "string", description: "可选日期 YYYY-MM-DD（默认当天本地日期）" },
         focus: { type: "string", description: "今日核心主线（25字以内）" },
-        highlight: { type: "boolean", description: "是否标记为年度述职高光事项" },
+        highlight: {
+          type: "boolean",
+          description:
+            "三态控制年度述职高光：省略=不改变原值（新日记默认 false）；true=置为高光（仅用户明确指定或有可核验量化成果/里程碑依据时传）；false=显式清除高光",
+        },
         yesterdayDate: { type: "string", description: "可选：预生成今日晨间日记时关联的昨日日期 YYYY-MM-DD" },
         yesterdaySummary: {
           type: "array",
@@ -398,14 +410,36 @@ export function apply(ctx: any): void {
           description: "可选：顶部 [!summary] 昨日完成速览条目列表（供早间打开今日日记时一眼回顾昨天干了什么）",
         },
         progress: { type: "array", items: { type: "string" }, description: "今日进展：最终结果与量化事实列表（不写来回折腾流水账）" },
-        todos: { type: "array", items: { type: "string" }, description: "今日待办与遗留接力列表（支持 [昨日遗留] / [今日顺延] 前缀）" },
-        doneMatches: { type: "array", items: { type: "string" }, description: "已完成待办匹配关键词列表（自动将已有 [ ] 勾选为 [x]）" },
+        todos: { type: "array", items: { type: "string" }, description: "今日待办列表（自动分配稳定 ID 并幂等去重；nightlyCompleted=true 时系统已自动滚转昨日未完成项，此处只传 AI 从摘要新提炼的建议，不要冒用 [昨日遗留]/[今日顺延]）" },
+        todoItems: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["text"],
+            properties: {
+              text: { type: "string", description: "待办正文" },
+              id: { type: "string", description: "可选稳定待办 ID（如 T-20261219-01）" },
+              source: { type: "string", description: "可选来源标识（如 Q-20261218-08、session:xxx、manual）" },
+              origin: { type: "string", enum: ["manual", "session", "question", "carryover", "ai-suggested"], description: "可选产生方式" },
+            },
+          },
+          description: "可选：结构化待办列表（显式指定 source / origin / id，用于与 Q-xxx 等台账可追溯关联）",
+        },
+        doneIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "确定性完成回写：按稳定待办 ID（T-...）或显式来源编号（如 Q-20261218-08）立即勾选并记录完成时间与来源（白天任务一闭环即刻传）",
+        },
+        doneMatches: { type: "array", items: { type: "string" }, description: "已完成待办匹配关键词列表（仅在无稳定 ID 时使用；过短或命中多条会拒绝误勾并在 unmatchedDone 返回原因与候选）" },
+        doneBy: { type: "string", description: "可选：完成依据/来源说明（如 Q-20261218-08 或会话任务名），写入完成元数据" },
         insights: { type: "array", items: { type: "string" }, description: "今日踩坑或方案转向留痕列表（一句话客观简记取舍）" },
-        memos: { type: "array", items: { type: "string" }, description: "会议决策结论或备忘列表" },
+        memos: { type: "array", items: { type: "string" }, description: "会议决策结论或备忘列表（当天拍板的结论与新行动项应立即记入当天日记）" },
         strict: { type: "boolean", description: "是否启用严格反套话拦截" },
+        rolloverFromDate: { type: "string", description: "可选：nightlyCompleted=true 时指定滚转源日期 YYYY-MM-DD（默认 targetDate 的前一天）" },
         nightlyCompleted: {
           type: "boolean",
-          description: "仅每晚复盘（nightly-review）收尾时传 true：只追加待办，成功后记录完成时间并提交 Vault Git 变更",
+          description: "仅每晚复盘（nightly-review）收尾时传 true：自动对账昨日已解决问题、确定性滚转昨日未完成待办、追加 AI 新建议，成功后记录完成时间并提交 Vault Git 变更",
         },
       },
     },
@@ -414,27 +448,55 @@ export function apply(ctx: any): void {
       const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
+      const rawTodoItems = Array.isArray(rawArgs.todoItems)
+        ? rawArgs.todoItems
+            .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+            .map((item): DailyTodoInput => ({
+              text: typeof item.text === "string" ? item.text : "",
+              ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
+              ...(typeof item.source === "string" && item.source.trim() ? { source: item.source.trim() } : {}),
+              ...(typeof item.origin === "string" ? { origin: item.origin as DailyTodoOrigin } : {}),
+            }))
+            .filter((item) => item.text.trim().length > 0)
+        : undefined;
       const result = await appendDailyLog(loaded.config, guard, backend, {
         date: asOptionalString(rawArgs.date),
         focus: asOptionalString(rawArgs.focus),
-        highlight: Boolean(rawArgs.highlight),
+        highlight: typeof rawArgs.highlight === "boolean" ? rawArgs.highlight : undefined,
         yesterdayDate: asOptionalString(rawArgs.yesterdayDate),
         yesterdaySummary: asOptionalStringArray(rawArgs.yesterdaySummary),
         progress: asOptionalStringArray(rawArgs.progress),
         todos: asOptionalStringArray(rawArgs.todos),
+        todoItems: rawTodoItems,
+        doneIds: asOptionalStringArray(rawArgs.doneIds),
         doneMatches: asOptionalStringArray(rawArgs.doneMatches),
+        doneBy: asOptionalString(rawArgs.doneBy),
         insights: asOptionalStringArray(rawArgs.insights),
         memos: asOptionalStringArray(rawArgs.memos),
         strictStyle: Boolean(rawArgs.strict),
+        rolloverFromDate: asOptionalString(rawArgs.rolloverFromDate),
         todosOnly: rawArgs.nightlyCompleted === true,
       });
       if (rawArgs.nightlyCompleted === true) {
-        const nightlyCompletedAt = markNightlyCompleted(loaded.configPath);
-        await rotateWeeklyNightlySessionIfNeeded(ctx, loaded.configPath);
         const nightlyGitCommit = commitVaultChangesIfRepo(
           loaded.resolvedVaultPath,
-          `chore(nightly): review & prep daily (${result.date})`
+          `chore(nightly): review & prep daily (${result.date})`,
+          {
+            excludeDirs: loaded.config.security.denyDirs,
+            actor: "nightly-review",
+            runId: result.date,
+          }
         );
+        if (nightlyGitCommit.skippedReason === "error") {
+          const prev = readNightlyPluginState(loaded.configPath);
+          writeNightlyPluginState(loaded.configPath, {
+            ...prev,
+            lastError: `Git 提交失败: ${nightlyGitCommit.error ?? "unknown error"}`,
+          });
+          return JSON.stringify({ ...result, nightlyGitCommit }, null, 2);
+        }
+        const nightlyCompletedAt = markNightlyCompleted(loaded.configPath);
+        await rotateWeeklyNightlySessionIfNeeded(ctx, loaded.configPath);
         return JSON.stringify({ ...result, nightlyCompletedAt, nightlyGitCommit }, null, 2);
       }
       return JSON.stringify(result, null, 2);
@@ -835,6 +897,15 @@ export function apply(ctx: any): void {
         reply: { type: "string", description: "用户的拍板结论或回复内容" },
         resolve: { type: "boolean", description: "reply 时是否同时标为已解决（默认 true）" },
         source: { type: "string", enum: ["ai", "user"], description: "提问来源（默认 ai）" },
+        syncDailyTodo: {
+          type: "boolean",
+          description: "仅 add 时有效：是否同时在当天日记挂一条 [待确认] 待办（默认 false，小决策不进待办，仅重要阻塞项按需传 true）",
+        },
+        actionItems: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选：reply/resolve/mark_handled 时把本次拍板产生的新行动项立即写入当天日记「今日待办」（带该 Q-xxx 来源标识）",
+        },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
@@ -858,11 +929,20 @@ export function apply(ctx: any): void {
           relatedPath: asOptionalString(rawArgs.relatedPath),
           source: (asOptionalString(rawArgs.source) as QuestionSource | undefined) ?? "ai",
         });
-        return JSON.stringify({ ok: true, deduplicated: created.deduplicated, item: created.item }, null, 2);
+        const dailyTodo =
+          rawArgs.syncDailyTodo === true
+            ? await appendQuestionTodoToDaily(loaded.config, guard, backend, created.item)
+            : undefined;
+        return JSON.stringify(
+          { ok: true, deduplicated: created.deduplicated, item: created.item, ...(dailyTodo ? { dailyTodo } : {}) },
+          null,
+          2
+        );
       }
 
       const id = asOptionalString(rawArgs.id);
       if (!id) throw new Error(`oak_questions ${action} 需要提供 id`);
+      const actionItems = asOptionalStringArray(rawArgs.actionItems);
 
       if (action === "reply") {
         const reply = typeof rawArgs.reply === "string" ? rawArgs.reply : "";
@@ -872,7 +952,10 @@ export function apply(ctx: any): void {
           reply,
           status: shouldResolve ? "resolved" : undefined,
         });
-        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+        const dailySync = shouldResolve
+          ? await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, { actionItems })
+          : undefined;
+        return JSON.stringify({ ok: true, item: updated.item, ...(dailySync ? { dailySync } : {}) }, null, 2);
       }
       if (action === "resolve") {
         const updated = await updateQuestion(loaded.config, guard, backend, {
@@ -880,7 +963,10 @@ export function apply(ctx: any): void {
           ...(typeof rawArgs.reply === "string" ? { reply: rawArgs.reply } : {}),
           status: "resolved",
         });
-        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+        const dailySync = await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, {
+          actionItems,
+        });
+        return JSON.stringify({ ok: true, item: updated.item, dailySync }, null, 2);
       }
       if (action === "reopen") {
         const updated = await updateQuestion(loaded.config, guard, backend, { id, status: "open" });
@@ -888,7 +974,10 @@ export function apply(ctx: any): void {
       }
       if (action === "mark_handled") {
         const updated = await updateQuestion(loaded.config, guard, backend, { id, followupHandled: true });
-        return JSON.stringify({ ok: true, item: updated.item }, null, 2);
+        const dailySync = await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, {
+          actionItems,
+        });
+        return JSON.stringify({ ok: true, item: updated.item, dailySync }, null, 2);
       }
       if (action === "remove") {
         const remaining = await removeQuestion(loaded.config, guard, backend, id);
@@ -1056,7 +1145,12 @@ export function apply(ctx: any): void {
         const vaultCheckpoint = checkpointBeforeNightly
           ? commitVaultChangesIfRepo(
               loaded.resolvedVaultPath,
-              `chore(vault): snapshot human edits before nightly review (${formatLocalDate()})`
+              `chore(vault): snapshot human edits before nightly review (${formatLocalDate()})`,
+              {
+                excludeDirs: loaded.config.security.denyDirs,
+                actor: "human-checkpoint",
+                runId: formatLocalDate(),
+              }
             )
           : undefined;
         const filterStatus =
@@ -1075,7 +1169,6 @@ export function apply(ctx: any): void {
             candidateCount: candidateItems.length,
             activeItems,
             candidateItems,
-            items,
             vaultCheckpoint,
           },
           null,

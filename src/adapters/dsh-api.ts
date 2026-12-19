@@ -24,9 +24,11 @@ import {
 import {
   addDailyTodo,
   appendDailyLog,
+  appendQuestionTodoToDaily,
   getDailyLogRelPath,
   inspectDailyNote,
   removeDailyTodo,
+  syncQuestionCompletionToDaily,
   toggleDailyTodo,
   updateDailyMeta,
   type DailyNoteSnapshot,
@@ -1667,7 +1669,8 @@ export async function dispatchOakPanelAction(
         const guard = new VaultSecurityGuard(loaded.config);
         const { backend } = await resolveBackend(loaded.config, guard);
         const text = typeof payload.text === "string" ? payload.text : undefined;
-        const daily = await toggleDailyTodo(loaded.config, guard, backend, { date, index, checked, text });
+        const id = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : undefined;
+        const daily = await toggleDailyTodo(loaded.config, guard, backend, { date, index, checked, text, id });
         return { status: 200, body: { ok: true, daily } };
       }
 
@@ -1689,7 +1692,8 @@ export async function dispatchOakPanelAction(
         const guard = new VaultSecurityGuard(loaded.config);
         const { backend } = await resolveBackend(loaded.config, guard);
         const text = typeof payload.text === "string" ? payload.text : undefined;
-        const daily = await removeDailyTodo(loaded.config, guard, backend, { date, index, text });
+        const id = typeof payload.id === "string" && payload.id.trim() ? payload.id.trim() : undefined;
+        const daily = await removeDailyTodo(loaded.config, guard, backend, { date, index, text, id });
         return { status: 200, body: { ok: true, daily } };
       }
 
@@ -1959,7 +1963,7 @@ export async function dispatchOakPanelAction(
         const fbHint = feedbackId
           ? `修正文档后请调用 oak_feedback（action="mark_applied", id="${feedbackId}"）将对应待改批注闭环。`
           : "";
-        const prompt = `${OAK_DISPATCH_MARKER} 用户在审阅 Obsidian 文档《${title}》（路径：\`${resolved.relPosixPath}\`）时发现疑似问题，需要在当前项目工作区（\`${workspaceCwd}\`）中核查定位：\n\n【用户疑点】\n${question}\n\n【文档正文摘要】\n${excerpt}\n\n【执行要求】\n1. 先调用 oak_note_read 读取 \`${resolved.relPosixPath}\` 的完整内容；\n2. 在当前项目工作区中对照真实源码、配置、实验记录或论文原文进行核查定位，不要猜测；\n3. 给出明确的核查结论（事实依据 + 文件路径/行号或论文依据）；\n4. 如确认文档有误或遗漏，先调用 oak_conventions 读取编写规范，再用 oak_note_edit 修正该文档。${fbHint}`;
+        const prompt = `${OAK_DISPATCH_MARKER} 用户在审阅 Obsidian 文档《${title}》（路径：\`${resolved.relPosixPath}\`）时发现疑似问题，需要在当前项目工作区（\`${workspaceCwd}\`）中核查定位：\n\n【用户疑点】\n${question}\n\n【文档正文摘要】\n${excerpt}\n\n【执行要求】\n1. 先调用 oak_note_read 读取 \`${resolved.relPosixPath}\` 的完整内容；\n2. 在当前项目工作区中对照真实源码、配置、实验记录或论文原文进行核查定位，不要猜测；\n3. 给出明确的核查结论（事实依据 + 文件路径/行号或论文依据）；\n4. 如确认文档有误或遗漏，先调用 oak_conventions 读取编写规范，再用 oak_note_update 修正该文档。${fbHint}`;
 
         const dispatched = await dispatchOneShotAgentTask(
           ctx,
@@ -2037,7 +2041,20 @@ export async function dispatchOakPanelAction(
           relatedPath,
           source,
         });
-        return { status: 200, body: { ok: true, item: res.item, deduplicated: res.deduplicated, questions: res.all } };
+        const dailyTodo =
+          Boolean(payload.syncDailyTodo)
+            ? await appendQuestionTodoToDaily(loaded.config, guard, backend, res.item, date)
+            : undefined;
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            item: res.item,
+            deduplicated: res.deduplicated,
+            questions: res.all,
+            ...(dailyTodo ? { dailyTodo } : {}),
+          },
+        };
       }
 
       case "questionUpdate": {
@@ -2054,6 +2071,9 @@ export async function dispatchOakPanelAction(
         const context = typeof payload.context === "string" ? payload.context : undefined;
         const followupHandled =
           typeof payload.followupHandled === "boolean" ? payload.followupHandled : undefined;
+        const actionItems = Array.isArray(payload.actionItems)
+          ? payload.actionItems.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          : undefined;
 
         const loaded = loadOrBootstrapConfig(configPath);
         const guard = new VaultSecurityGuard(loaded.config);
@@ -2066,6 +2086,14 @@ export async function dispatchOakPanelAction(
           context,
           followupHandled,
         });
+
+        const dailySync =
+          res.item.status === "resolved" || res.item.followupHandled
+            ? await syncQuestionCompletionToDaily(loaded.config, guard, backend, res.item, {
+                todayDate: date,
+                actionItems,
+              })
+            : undefined;
 
         let dispatched:
           | { scheduled: boolean; scheduleId?: string; sessionId?: string; reusedSession?: boolean; error?: string }
@@ -2097,6 +2125,7 @@ export async function dispatchOakPanelAction(
             ok: true,
             item: res.item,
             questions: res.all,
+            ...(dailySync ? { dailySync } : {}),
             ...(dispatched ? { dispatched } : {}),
           },
         };

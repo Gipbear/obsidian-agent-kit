@@ -6,8 +6,13 @@ import http from "node:http";
 import { OAK_API_PATH, rejectUntrustedPanelRequest } from "../src/adapters/dsh-api.js";
 import { apply as applyDshPlugin, toolOverridesAllowed } from "../src/adapters/dsh-plugin.js";
 import {
+  addQuestion,
   appendDailyLog,
+  appendQuestionTodoToDaily,
+  buildCrossWorkspaceSessionsDigest,
   clearNoteIndexCache,
+  commitVaultChangesIfRepo,
+  deleteVaultNote,
   DshAdapter,
   FilesystemBackend,
   findSimilarCards,
@@ -23,7 +28,10 @@ import {
   saveStructuredCard,
   scaffoldVaultDirectories,
   searchVaultNotes,
+  syncQuestionCompletionToDaily,
   toggleDailyTodo,
+  updateDailyMeta,
+  updateQuestion,
   updateVaultNote,
   upsertManagedAgentsBlock,
   VaultSecurityGuard,
@@ -543,5 +551,369 @@ describe("DSH plugin panel route registration", () => {
     expect(fetchRegistrations).toHaveLength(1);
     expect(fetchRegistrations[0].path).toBe(OAK_API_PATH);
     expect(fetchRegistrations[0].methods).toEqual(["GET", "POST"]);
+  });
+});
+
+describe("daily todo closed-loop, stable IDs, deterministic rollover and reconciliation", () => {
+  it("immediately checks off Q-linked daily todos when a question is resolved or handled, without cluttering todos on small questions", async () => {
+    const { config, guard, backend } = makeVault();
+    const today = "2026-12-19";
+
+    // Small decision added without syncDailyTodo does NOT create a daily todo
+    const smallQ = await addQuestion(config, guard, backend, { question: "按钮圆角用 6px 还是 8px" });
+    expect((await inspectDailyNote(config, guard, backend, today)).todos).toEqual([]);
+
+    // Important decision explicitly linked to today's daily todo + an unrelated todo
+    const keyQ = await addQuestion(config, guard, backend, { question: "是否保留 dsh-git-ai 旧版配置迁移入口" });
+    await appendQuestionTodoToDaily(config, guard, backend, keyQ.item, today);
+    await appendDailyLog(config, guard, backend, {
+      date: today,
+      todos: ["清理测试环境临时日志"],
+    });
+
+    const before = await inspectDailyNote(config, guard, backend, today);
+    expect(before.todos).toHaveLength(2);
+    expect(before.todos[0]?.source).toBe(keyQ.item.id);
+    expect(before.todos[0]?.checked).toBe(false);
+
+    // Resolve and sync in the same interaction, plus record a newly decided action item today
+    const updated = await updateQuestion(config, guard, backend, {
+      id: keyQ.item.id,
+      reply: "保留迁移入口，并在未配置时加红色提醒",
+      status: "resolved",
+    });
+    const sync1 = await syncQuestionCompletionToDaily(config, guard, backend, updated.item, {
+      todayDate: today,
+      doneAt: "2026-12-19 11:09",
+      actionItems: ["dsh-git-ai 配置页补依赖状态与未配置红色提醒"],
+    });
+    expect(sync1.checkedOff).toHaveLength(1);
+    expect(sync1.checkedOff[0]).toMatchObject({ date: today, doneAt: "2026-12-19 11:09" });
+    expect(sync1.addedTodos).toHaveLength(1);
+
+    const after1 = await inspectDailyNote(config, guard, backend, today);
+    expect(after1.todos[0]).toMatchObject({
+      checked: true,
+      source: keyQ.item.id,
+      doneAt: "2026-12-19 11:09",
+      doneBy: keyQ.item.id,
+    });
+    expect(after1.todos[1]).toMatchObject({ text: "清理测试环境临时日志", checked: false });
+    expect(after1.todos[2]).toMatchObject({
+      text: "dsh-git-ai 配置页补依赖状态与未配置红色提醒",
+      checked: false,
+      source: `decision:${keyQ.item.id}`,
+      origin: "session",
+    });
+
+    // Re-triggering sync (e.g. mark_handled later) is strictly idempotent, preserves original doneAt,
+    // and must NOT prematurely check off follow-up actionItems spawned by the decision.
+    const sync2 = await syncQuestionCompletionToDaily(config, guard, backend, updated.item, {
+      todayDate: today,
+      doneAt: "2026-12-19 11:14",
+    });
+    expect(sync2.checkedOff[0]?.alreadyDone).toBe(true);
+    const after2 = await inspectDailyNote(config, guard, backend, today);
+    expect(after2.todos[0]?.doneAt).toBe("2026-12-19 11:09");
+    expect(after2.todos[2]?.checked).toBe(false);
+    expect(smallQ.item.status).toBe("open");
+  });
+
+  it("checks off daytime todos deterministically by doneIds and reports unmatched/short/ambiguous doneMatches", async () => {
+    const { vaultDir, config, guard, backend } = makeVault();
+    const date = "2026-12-19";
+    const created = await appendDailyLog(config, guard, backend, {
+      date,
+      todos: ["真机验收 Windows 弹窗修复", "真机验收 macOS 快捷键适配"],
+    });
+    expect(created.addedTodos).toHaveLength(2);
+    const [firstId, secondId] = created.addedTodos.map((t) => t.id);
+
+    // Ambiguous keyword ("真机验收" matches both), too-short keyword ("ok"), and nonexistent keyword
+    const rawBefore = fs.readFileSync(path.join(vaultDir, "50_Daily/2026-12-19.md"), "utf8");
+    const bad = await appendDailyLog(config, guard, backend, {
+      date,
+      doneMatches: ["真机验收", "ok", "不存在的事项"],
+    });
+    expect(bad.checkedOffCount).toBe(0);
+    expect(bad.unmatchedDone).toEqual([
+      {
+        query: "真机验收",
+        reason: "ambiguous",
+        candidates: [
+          { id: firstId, text: "真机验收 Windows 弹窗修复" },
+          { id: secondId, text: "真机验收 macOS 快捷键适配" },
+        ],
+      },
+      { query: "ok", reason: "too_short" },
+      { query: "不存在的事项", reason: "not_found" },
+    ]);
+    // Unmatched attempt must leave the file untouched byte-for-byte
+    expect(fs.readFileSync(path.join(vaultDir, "50_Daily/2026-12-19.md"), "utf8")).toBe(rawBefore);
+
+    // Deterministic check-off via doneIds
+    const done1 = await appendDailyLog(config, guard, backend, {
+      date,
+      progress: ["Windows 弹窗真机验证通过"],
+      doneIds: [firstId!],
+      doneBy: "session:win-verify",
+    });
+    expect(done1.checkedOffCount).toBe(1);
+    expect(done1.checkedOff[0]).toMatchObject({ id: firstId, doneBy: "session:win-verify" });
+
+    // Repeating same doneId is idempotent
+    const done2 = await appendDailyLog(config, guard, backend, {
+      date,
+      doneIds: [firstId!],
+      doneBy: "session:retry",
+    });
+    expect(done2.checkedOffCount).toBe(0);
+    expect(done2.checkedOff[0]?.alreadyDone).toBe(true);
+    const snap = await inspectDailyNote(config, guard, backend, date);
+    expect(snap.todos[0]?.doneBy).toBe("session:win-verify");
+    expect(snap.todos[1]?.checked).toBe(false);
+  });
+
+  it("deterministically rolls over only yesterday's unfinished todos with stable IDs, reconciles resolved Q-xxx, and isolates AI suggestions", async () => {
+    const { config, guard, backend } = makeVault();
+    const yesterday = "2026-12-18";
+    const today = "2026-12-19";
+
+    // Yesterday has: 1 already-resolved Q todo still unchecked, 3 truly unfinished todos, 1 already checked todo
+    const resolvedQ = await addQuestion(config, guard, backend, { question: "确认发布版本号" });
+    await updateQuestion(config, guard, backend, {
+      id: resolvedQ.item.id,
+      reply: "发 0.9.10",
+      status: "resolved",
+    });
+
+    const seeded = await appendDailyLog(config, guard, backend, {
+      date: yesterday,
+      todoItems: [
+        { text: `确认发布版本号 (${resolvedQ.item.id})`, source: resolvedQ.item.id, origin: "question" },
+        { text: "补齐热力图周一对齐单测" },
+        { text: "验证 DSH 桌面端重启自动加载" },
+        { text: "整理本周研发周报数据" },
+        { text: "已完成的昨日旧任务" },
+      ],
+    });
+    await appendDailyLog(config, guard, backend, {
+      date: yesterday,
+      doneIds: [seeded.addedTodos[4]!.id],
+    });
+
+    // Nightly morning preparation on today: AI tries to rephrase an existing item and impersonate [昨日遗留] on a new item
+    const morning = await appendDailyLog(config, guard, backend, {
+      date: today,
+      todosOnly: true,
+      todos: [
+        "[今日顺延] 补齐热力图周一对齐单测",
+        "[昨日遗留] 清理个人 Wiki 两张临时 PNG",
+      ],
+    });
+
+    expect(morning.reconcileSummary).toMatchObject({
+      reconciledDate: yesterday,
+      carriedOverCount: 3,
+      skippedDuplicateCount: 1,
+      aiSuggestedCount: 1,
+    });
+    expect(morning.reconcileSummary?.reconciledDone).toHaveLength(1);
+    expect(morning.reconcileSummary?.reconciledDone[0]?.questionId).toBe(resolvedQ.item.id);
+
+    // Yesterday's resolved Q todo was reconciled to [x]
+    const ySnap = await inspectDailyNote(config, guard, backend, yesterday);
+    expect(ySnap.todos[0]?.checked).toBe(true);
+    expect(ySnap.todos[0]?.doneBy).toBe(`nightly-reconcile:${resolvedQ.item.id}`);
+
+    // Today's note has ONLY the 3 real unfinished items with unchanged IDs & verbatim text + 1 labeled [AI建议]
+    const tSnap = await inspectDailyNote(config, guard, backend, today);
+    expect(tSnap.todos).toHaveLength(4);
+    expect(tSnap.todos.slice(0, 3).map((t) => ({ id: t.id, text: t.text, origin: t.origin }))).toEqual([
+      { id: seeded.addedTodos[1]!.id, text: "补齐热力图周一对齐单测", origin: "carryover" },
+      { id: seeded.addedTodos[2]!.id, text: "验证 DSH 桌面端重启自动加载", origin: "carryover" },
+      { id: seeded.addedTodos[3]!.id, text: "整理本周研发周报数据", origin: "carryover" },
+    ]);
+    expect(tSnap.todos[3]).toMatchObject({
+      text: "[AI建议] 清理个人 Wiki 两张临时 PNG",
+      source: "nightly-ai",
+      origin: "ai-suggested",
+      checked: false,
+    });
+  });
+
+  it("treats daily highlight as tri-state (default false, omitted preserves, explicit false clears, panel toggle works)", async () => {
+    const { config, guard, backend } = makeVault();
+    const date = "2026-12-19";
+
+    // 1. Fresh daily defaults to highlight: false
+    const created = await appendDailyLog(config, guard, backend, {
+      date,
+      focus: "常规开发推进",
+      progress: ["完成日常接口联调"],
+    });
+    expect(created.highlight).toBe(false);
+    expect((await inspectDailyNote(config, guard, backend, date)).highlight).toBe(false);
+
+    // 2. Ordinary append without highlight does not flip false -> true
+    const normalAppend = await appendDailyLog(config, guard, backend, {
+      date,
+      progress: ["修复一个小样式问题"],
+    });
+    expect(normalAppend.highlight).toBe(false);
+
+    // 3. Explicit highlight: true sets it, and subsequent omitted highlight preserves true
+    const marked = await appendDailyLog(config, guard, backend, {
+      date,
+      highlight: true,
+    });
+    expect(marked.highlight).toBe(true);
+    const preserved = await appendDailyLog(config, guard, backend, {
+      date,
+      progress: ["补充压测记录"],
+    });
+    expect(preserved.highlight).toBe(true);
+
+    // 4. Explicit highlight: false clears it via appendDailyLog
+    const cleared = await appendDailyLog(config, guard, backend, {
+      date,
+      highlight: false,
+    });
+    expect(cleared.highlight).toBe(false);
+    expect((await inspectDailyNote(config, guard, backend, date)).highlight).toBe(false);
+
+    // 5. Panel updateDailyMeta toggle still works in both directions
+    const panelOn = await updateDailyMeta(config, guard, backend, { date, highlight: true });
+    expect(panelOn.highlight).toBe(true);
+    const panelOff = await updateDailyMeta(config, guard, backend, { date, highlight: false });
+    expect(panelOff.highlight).toBe(false);
+  });
+});
+
+describe("batch A: session digest denoising, guardrails, git trailers, and ledger search exclusion", () => {
+  it("filters sub-agent, dispatch, multi-turn nightly review, and system-reminder sessions from digest", async () => {
+    const t = new Date(2026, 11, 18, 10, 0, 0).getTime();
+    const mkMsg = (type: "user/message" | "assistant/message", text: string, offsetMs = 0) => ({
+      type,
+      time: t + offsetMs,
+      data:
+        type === "user/message"
+          ? { content: [{ type: "text", text }] }
+          : { message: { content: [{ type: "text", text }] } },
+    });
+
+    const sessions: Record<string, { session: { id: string; cwd: string }; events: any[] }> = {
+      "root-real": {
+        session: { id: "root-real", cwd: "/work/my-app" },
+        events: [
+          mkMsg("user/message", "<system-reminder>internal note</system-reminder>", 0),
+          mkMsg("user/message", "修复订单导出超时问题", 1000),
+          mkMsg("assistant/message", "已将慢 SQL 优化到 120ms", 2000),
+        ],
+      },
+      "sub-agent-1": {
+        session: { id: "sub-agent-1", cwd: "/work/my-app" },
+        events: [
+          mkMsg("user/message", "Agent lead sent a message: 请只读检查 session-digest.ts", 0),
+          mkMsg("assistant/message", "已完成检查", 1000),
+        ],
+      },
+      "dispatch-1": {
+        session: { id: "dispatch-1", cwd: "/work/my-app" },
+        events: [
+          mkMsg("user/message", "[OAK-DISPATCH] 请加载 skill doc-review 处理批注", 0),
+          mkMsg("assistant/message", "已处理", 1000),
+        ],
+      },
+      "nightly-reused": {
+        session: { id: "nightly-reused", cwd: "/work/my-app" },
+        events: [
+          mkMsg("user/message", "[OAK-NIGHTLY-REVIEW] 执行凌晨复盘", 0),
+          mkMsg("assistant/message", "第一晚完成", 1000),
+          mkMsg("user/message", "[OAK-NIGHTLY-REVIEW] 执行第二晚复盘", 2000),
+          mkMsg("assistant/message", "第二晚完成", 3000),
+        ],
+      },
+      "sys-only": {
+        session: { id: "sys-only", cwd: "/work/my-app" },
+        events: [mkMsg("user/message", "<system-reminder>heartbeat</system-reminder>", 0)],
+      },
+    };
+
+    const digest = await buildCrossWorkspaceSessionsDigest(
+      {
+        listSessions: async () => Object.keys(sessions).map((id) => ({ header: { id } })),
+        readSession: async (id) => sessions[id]!,
+      },
+      { date: "2026-12-18", now: new Date(2026, 11, 19, 5, 0, 0) }
+    );
+
+    expect(digest.rootSessionsCount).toBe(1);
+    expect(digest.activeSessionsCount).toBe(1);
+    expect(digest.delegatedSessionsCount).toBe(2);
+    expect(digest.filteredSystemCount).toBe(2);
+    expect(digest.sessions.map((s) => s.sessionId)).toEqual(["root-real"]);
+    expect(digest.sessions[0]?.userRequests).toEqual(["修复订单导出超时问题"]);
+  });
+
+  it("blocks generic note tools from modifying archive, templates, or overwriting/deleting daily logs while allowing normal archival delete", async () => {
+    const { vaultDir, config, guard, backend } = makeVault();
+    fs.writeFileSync(path.join(vaultDir, "90_Archive/old.md"), "# 历史归档\n", "utf8");
+    fs.writeFileSync(path.join(vaultDir, "50_Daily/2026-12-19.md"), "# 2026-12-19 工作日记\n", "utf8");
+    fs.writeFileSync(path.join(vaultDir, "00_Inbox/temp.md"), "# 临时笔记\n", "utf8");
+
+    await expect(
+      writeVaultNote(guard, backend, { path: "90_Archive/old.md", content: "# 覆盖\n", overwrite: true })
+    ).rejects.toThrow(/归档区保护拦截/);
+    await expect(
+      deleteVaultNote(config, guard, backend, { path: "90_Archive/old.md", permanent: true })
+    ).rejects.toThrow(/归档区保护拦截/);
+    await expect(
+      writeVaultNote(guard, backend, { path: "99_Templates/knowledge-card.md", content: "# 覆盖\n", overwrite: true })
+    ).rejects.toThrow(/模板区保护拦截/);
+    await expect(
+      writeVaultNote(guard, backend, { path: "50_Daily/2026-12-19.md", content: "# 覆盖\n", overwrite: true })
+    ).rejects.toThrow(/工作日记保护拦截/);
+    await expect(
+      deleteVaultNote(config, guard, backend, { path: "50_Daily/2026-12-19.md", permanent: true })
+    ).rejects.toThrow(/工作日记保护拦截/);
+
+    // Archival delete of a normal inbox note still works cleanly
+    const archived = await deleteVaultNote(config, guard, backend, { path: "00_Inbox/temp.md" });
+    expect(archived.mode).toBe("archive");
+    expect(archived.archivedToRelPosixPath).toMatch(/^90_Archive\/Deleted\//);
+  });
+
+  it("excludes system ledgers from oak_vault_search and excludes denyDirs with trailers in commitVaultChangesIfRepo", async () => {
+    const { vaultDir, guard, backend } = makeVault();
+    clearNoteIndexCache();
+    fs.writeFileSync(path.join(vaultDir, "00_Inbox/Pending_Questions.md"), "# 待决策\n关键词量子纠缠\n", "utf8");
+    fs.writeFileSync(path.join(vaultDir, "00_Inbox/real-note.md"), "# 真实笔记\n关键词量子纠缠\n", "utf8");
+    const hits = await searchVaultNotes(backend, "量子纠缠");
+    expect(hits.map((h) => h.relPosixPath)).toEqual(["00_Inbox/real-note.md"]);
+
+    // Git commit excludes denyDirs and writes Oak-Actor / Oak-Run trailers
+    const { execFileSync } = await import("node:child_process");
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: vaultDir, encoding: "utf8", windowsHide: true }).trim();
+    git("init");
+    git("config", "user.name", "Tester");
+    git("config", "user.email", "tester@example.test");
+    git("config", "commit.gpgsign", "false");
+    fs.mkdirSync(path.join(vaultDir, "Private"), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, "Private/secret.md"), "# 隐私\n", "utf8");
+
+    const res = commitVaultChangesIfRepo(vaultDir, "chore(nightly): test", {
+      excludeDirs: ["Private"],
+      actor: "nightly-review",
+      runId: "2026-12-19",
+    });
+    expect(res.committed).toBe(true);
+    const committedFiles = git("diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD").split(/\r?\n/);
+    expect(committedFiles.some((f) => f.startsWith("Private/"))).toBe(false);
+    const fullMsg = git("log", "-1", "--format=%B");
+    expect(fullMsg).toContain("Oak-Actor: nightly-review");
+    expect(fullMsg).toContain("Oak-Run: 2026-12-19");
+    expect(guard.isReadableRelPath("Private/secret.md")).toBe(false);
   });
 });

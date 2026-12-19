@@ -167,7 +167,9 @@ export async function writeVaultNote(
   options: WriteVaultNoteOptions
 ): Promise<WriteVaultNoteResult> {
   const relCandidate = normalizeNoteRelPath(options.path);
-  const { relPosixPath } = guard.assertCanModifyGeneral(relCandidate);
+  const { relPosixPath } = guard.assertCanModifyGeneral(relCandidate, {
+    operation: options.overwrite ? "overwrite" : "write",
+  });
   const inspection = guard.assertContentSafeForWrite(options.content, {
     strictStyle: options.strictStyle,
   });
@@ -348,7 +350,9 @@ export async function updateVaultNote(
   options: UpdateVaultNoteOptions
 ): Promise<UpdateVaultNoteResult> {
   const relCandidate = normalizeNoteRelPath(options.path);
-  const { absPath, relPosixPath } = guard.assertCanModifyGeneral(relCandidate);
+  const { absPath, relPosixPath } = guard.assertCanModifyGeneral(relCandidate, {
+    operation: options.mode === "overwrite" ? "overwrite" : "update",
+  });
 
   // 读-改-写期间笔记被 Obsidian 或其他工具改动时，基于最新内容重新计算，避免覆盖对方的修改。
   const outcome = await modifyNote(backend, relPosixPath, (existingRaw) => {
@@ -395,8 +399,8 @@ export async function moveVaultNote(
   const fromCandidate = normalizeNoteRelPath(options.fromPath);
   const toCandidate = normalizeNoteRelPath(options.toPath);
 
-  const fromResolved = guard.assertCanModifyGeneral(fromCandidate);
-  const toResolved = guard.assertCanModifyGeneral(toCandidate);
+  const fromResolved = guard.assertCanModifyGeneral(fromCandidate, { operation: "move" });
+  const toResolved = guard.assertCanModifyGeneral(toCandidate, { operation: options.overwrite ? "overwrite" : "move" });
 
   if (fromResolved.relPosixPath === toResolved.relPosixPath) {
     return {
@@ -529,7 +533,7 @@ export async function deleteVaultNote(
   options: DeleteVaultNoteOptions
 ): Promise<DeleteVaultNoteResult> {
   const relCandidate = normalizeNoteRelPath(options.path);
-  const resolved = guard.assertCanModifyGeneral(relCandidate);
+  const resolved = guard.assertCanModifyGeneral(relCandidate, { operation: "delete" });
 
   if (!(await backend.exists(resolved.relPosixPath))) {
     throw new Error(`待删除笔记不存在: "${resolved.relPosixPath}"`);

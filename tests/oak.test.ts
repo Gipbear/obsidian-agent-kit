@@ -911,16 +911,15 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
     expect(fs.existsSync(path.join(vaultDir, "30_Projects/gateway-plan.md"))).toBe(false);
     expect(fs.existsSync(softDel.archivedAbsPath)).toBe(true);
 
-    // Hard physical delete (permanent: true) on archived copy
-    const hardDel = JSON.parse(
-      await registeredTools.get("oak_note_delete").execute({
+    // Hard physical delete (permanent: true) on archived copy must be blocked by archive guardrail
+    await expect(
+      registeredTools.get("oak_note_delete").execute({
         configPath: cfgFile,
         path: softDel.archivedToRelPosixPath,
         permanent: true,
       })
-    );
-    expect(hardDel.mode).toBe("permanent");
-    expect(fs.existsSync(softDel.archivedAbsPath)).toBe(false);
+    ).rejects.toThrow(/归档区保护拦截/);
+    expect(fs.existsSync(softDel.archivedAbsPath)).toBe(true);
 
     // CLI note subcommands end-to-end
     await runCli(["--config", cfgFile, "note", "write", "00_Inbox/cli-note.md", "--content", "# CLI笔记\n初始内容\n", "--json"]);
@@ -1289,8 +1288,8 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       text: "验证 DSH 可视化面板交互",
     });
     expect(addRes.status).toBe(200);
-    expect((addRes.body as any).daily.todos).toEqual([
-      { index: 0, text: "验证 DSH 可视化面板交互", checked: false },
+    expect((addRes.body as any).daily.todos).toMatchObject([
+      { index: 0, text: "验证 DSH 可视化面板交互", checked: false, id: "T-20261207-01" },
     ]);
 
     const toggleRes = await dispatchOakPanelAction(mockCtx, "dailyToggleTodo", {
@@ -2134,10 +2133,10 @@ describe("nightly Vault checkpoints and morning todos", () => {
     const done = await call("oak_daily_append", morningArgs);
     expect(done.nightlyGitCommit).toMatchObject({ committed: true, changedFilesCount: 2 });
     const morningNote = fs.readFileSync(path.join(vaultRoot, "50_Daily/2026-12-10.md"), "utf8");
-    expect(morningNote).toContain("- [ ] 确认接口超时配置");
+    expect(morningNote).toContain("- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->");
     expect(morningNote).not.toContain("昨日完成速览");
     expect(morningNote.slice(morningNote.indexOf("# 2026-12-10 工作日记"))).toBe(
-      "# 2026-12-10 工作日记\n\n## 今日目标\n\n## 今日待办\n- [ ] 确认接口超时配置\n\n" +
+      "# 2026-12-10 工作日记\n\n## 今日目标\n\n## 今日待办\n- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->\n\n" +
       "## 今日进展\n\n## 踩坑与转向\n\n## 决策与备忘\n"
     );
     expect((await call("oak_daily_append", morningArgs)).nightlyGitCommit.skippedReason).toBe("clean");
@@ -2175,13 +2174,16 @@ describe("nightly Vault checkpoints and morning todos", () => {
     });
     expect(done).toMatchObject({ createdNew: false, highlight: true, nightlyGitCommit: skipped });
     expect(fs.readFileSync(dailyPath, "utf8")).toBe(
-      raw.replace("- [x] 已完成事项\r\n", "- [x] 已完成事项\r\n- [ ] 确认接口超时配置\r\n")
+      raw.replace(
+        "- [x] 已完成事项\r\n",
+        "- [x] 已完成事项\r\n- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->\r\n"
+      )
     );
 
     fs.writeFileSync(dailyPath, "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行");
     await call("oak_daily_append", morningArgs);
     expect(fs.readFileSync(dailyPath, "utf8")).toBe(
-      "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行\n\n## 今日待办\n\n- [ ] 确认接口超时配置\n"
+      "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行\n\n## 今日待办\n\n- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->\n"
     );
   });
 
@@ -2203,15 +2205,20 @@ describe("nightly Vault checkpoints and morning todos", () => {
     }
   }, 20_000);
 
-  it("reports Git errors without blocking the nightly note or completion state", async () => {
-    const { vaultRoot, call } = makeNightlyVault();
+  it("records lastError instead of marking completion when nightly Git commit fails", async () => {
+    const { root, vaultRoot, call } = makeNightlyVault();
     fs.writeFileSync(path.join(vaultRoot, ".git"), "invalid gitfile");
     const failure = { committed: false, skippedReason: "error", error: expect.any(String) };
     expect((await call("oak_conventions", checkpointArgs)).vaultCheckpoint).toEqual(failure);
     const done = await call("oak_daily_append", morningArgs);
-    expect(done.nightlyCompletedAt).toEqual(expect.any(String));
+    expect(done.nightlyCompletedAt).toBeUndefined();
     expect(done.nightlyGitCommit).toEqual(failure);
-    expect(fs.readFileSync(done.absPath, "utf8")).toContain("- [ ] 确认接口超时配置");
+    const persisted = JSON.parse(fs.readFileSync(path.join(root, "nightly-state.json"), "utf8"));
+    expect(persisted.lastCompletedAt).toBeUndefined();
+    expect(persisted.lastError).toMatch(/Git 提交失败/);
+    expect(fs.readFileSync(done.absPath, "utf8")).toContain(
+      "- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->"
+    );
   });
 });
 
