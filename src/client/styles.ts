@@ -35,6 +35,104 @@ export const OAK_PANEL_CSS = `
   max-width: 1160px;
 }
 
+.oak-ui-root-page > .oak-agenda {
+  max-width: 760px;
+}
+.oak-agenda-day {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.oak-agenda-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+.oak-agenda .oak-ui-input.oak-agenda-focus {
+  width: 100%;
+  font-size: 18px;
+  font-weight: 500;
+  padding: 10px 12px;
+  border-left: 3px solid var(--oak-accent);
+  background: color-mix(in srgb, var(--oak-accent) 4%, transparent);
+  margin-bottom: 12px;
+}
+.oak-agenda .oak-ui-input, .oak-agenda .oak-ui-todo-text,
+.oak-agenda .oak-ui-tab, .oak-agenda .oak-ui-btn {
+  font-size: 14px;
+}
+.oak-agenda .oak-ui-todo-check {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  margin: 3px 0 0;
+}
+.oak-agenda .oak-ui-todo-item {
+  padding: 7px 4px;
+}
+.oak-agenda-task {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+.oak-agenda .oak-ui-row input:not([type="date"]) {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+.oak-agenda-add {
+  margin: 6px 0 4px;
+}
+.oak-agenda-muted {
+  color: var(--dsw-alias-label-secondary, color-mix(in srgb, currentColor 75%, transparent));
+  font-size: 13px;
+}
+.oak-ui-fold > summary {
+  cursor: pointer;
+  font-weight: 500;
+  padding-block: 8px;
+  overflow-wrap: anywhere;
+}
+.oak-ui-fold > summary:hover, .oak-agenda .oak-ui-btn[aria-pressed="true"] {
+  color: var(--oak-accent);
+}
+.oak-ui-fold > summary::marker {
+  color: var(--oak-text-sec);
+  font-size: 0.8em;
+}
+.oak-ui-fold > ul {
+  padding-inline-start: 22px;
+  margin: 0;
+  line-height: 1.85;
+}
+.oak-ui-fold > .oak-ui-card {
+  margin-top: 10px;
+}
+.oak-agenda-day > .oak-ui-fold, .oak-agenda-questions {
+  border-top: 1px solid var(--oak-border);
+  padding-top: 8px;
+}
+.oak-agenda-backlog {
+  max-height: 320px;
+  overflow-y: auto;
+  margin-block: 12px;
+}
+.oak-agenda-backlog label {
+  cursor: pointer;
+}
+.oak-ui-root-sidebar .oak-agenda .oak-ui-input.oak-agenda-focus {
+  font-size: 15px;
+  margin-bottom: 4px;
+}
+.oak-ui-root :is(button, summary, a):focus-visible {
+  outline: 2px solid var(--oak-accent);
+  outline-offset: 2px;
+}
+
 .oak-ui-root-sidebar {
   height: 100%;
   overflow-y: auto;

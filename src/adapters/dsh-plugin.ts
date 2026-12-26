@@ -2,6 +2,7 @@ import fs from "node:fs";
 import {
   discoverSystemObsidianVaults,
   getDefaultGlobalConfigPath,
+  loadConfig,
   resolveConfigCandidates,
   selectAutoDiscoveredVault,
   writeConfigFile,
@@ -19,6 +20,7 @@ import {
 import {
   appendDailyLog,
   appendQuestionTodoToDaily,
+  listDailyBacklog,
   syncQuestionCompletionToDaily,
   type DailyTodoInput,
   type DailyTodoOrigin,
@@ -45,6 +47,7 @@ import {
   listDocFeedback,
   listQuestions,
   listWritingConventions,
+  matchesQuestionOrigin,
   parseQuestionsMarkdown,
   parseWritingSpecMarkdown,
   removeDocFeedback,
@@ -56,13 +59,13 @@ import {
   updateWritingConvention,
   type FeedbackScope,
   type FeedbackStatus,
-  type OakQuestionItem,
   type OakWritingConvention,
+  type QuestionOrigin,
   type QuestionSource,
   type QuestionStatus,
   type WritingConventionCategory,
 } from "../core/collaboration.js";
-import { buildCrossWorkspaceSessionsDigest } from "../core/session-digest.js";
+import { buildCrossWorkspaceSessionsDigest, formatWorkspaceLabel } from "../core/session-digest.js";
 import { inspectVaultHealth } from "../core/health.js";
 import { recordOakToolUsage } from "../core/usage.js";
 import {
@@ -97,6 +100,37 @@ export const inject = ["tools", "skills"];
 
 function asOptionalString(v: unknown): string | undefined {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
+}
+
+function callerSessionId(exec: any): string | undefined {
+  return asOptionalString(exec?.agent?.session?.id) ?? asOptionalString(exec?.sessionId);
+}
+
+/** 与会话摘要和面板复用同一套宿主数据；缺少身份时不以插件进程的 cwd 猜测当前项目。 */
+function questionOrigin(ctx: any, exec: any): QuestionOrigin {
+  const sourceSessionId = callerSessionId(exec);
+  const cwd = asOptionalString(exec?.agent?.session?.cwd);
+  const origin: QuestionOrigin = sourceSessionId ? { sourceSessionId } : {};
+  if (!sourceSessionId && !cwd) return origin;
+  try {
+    const registry = ctx.get?.("workspaceRegistry") ?? ctx.workspaceRegistry;
+    const entries = registry?.list?.();
+    if (Array.isArray(entries)) {
+      const workspace = entries.find((w) => sourceSessionId && Array.isArray(w?.sessionIds) && w.sessionIds.includes(sourceSessionId))
+        ?? entries.find((w) => cwd && w?.path === cwd);
+      if (workspace) {
+        const id = asOptionalString(workspace.id);
+        const path = asOptionalString(workspace.path);
+        const title = asOptionalString(workspace.title);
+        if (id) origin.sourceWorkspaceId = id;
+        if (title || path) origin.sourceProject = title ?? formatWorkspaceLabel(path);
+      }
+    }
+  } catch {
+    // workspaceRegistry 是可选服务；仍可按会话 ID 匹配。
+  }
+  if (!origin.sourceProject && cwd) origin.sourceProject = formatWorkspaceLabel(cwd);
+  return origin;
 }
 
 /**
@@ -390,7 +424,7 @@ export function apply(ctx: any): void {
   registerTool({
     name: "oak_daily_append",
     description:
-      "按固定板块（今日目标 / 今日待办 / 今日进展 / 踩坑与转向 / 决策与备忘）增量追加本机 Obsidian 今日工作日记。支持通过 doneIds（稳定待办 ID 或 Q-xxx 来源编号，优先）或精确 doneMatches 白天即时回勾已完成待办并返回命中/未命中明细；每条待办分配稳定 ID 并幂等去重；nightlyCompleted=true 时自动对账昨日已解决问题并确定性滚转昨日未完成待办。",
+      "增量更新工作日记。仅用户明确要求时用 userRequestedTodos=true 新增正式待办。完成有明确证据时，按原日记 date 和 doneIds 回勾，不猜测。nightlyCompleted=true 只做晨间准备和自动对账，不滚转未完成项，不添加 AI 建议或新待办。",
     presentCall: (args: Record<string, unknown> = {}) => {
       const date = shortLabel(args.date, 20);
       return presentGeneric("write", date ? `更新日记: ${date}` : "更新今日工作日记");
@@ -419,7 +453,8 @@ export function apply(ctx: any): void {
           description:
             "可选（通常在每晚复盘或收尾时使用）：将「今日进展」整体收敛替换为本最终态条目列表（自动去重），不改动其它板块、frontmatter 或用户手写段落",
         },
-        todos: { type: "array", items: { type: "string" }, description: "今日待办列表（自动分配稳定 ID 并幂等去重；nightlyCompleted=true 时系统已自动滚转昨日未完成项，此处只传 AI 从摘要新提炼的建议，不要冒用 [昨日遗留]/[今日顺延]）" },
+        userRequestedTodos: { type: "boolean", description: "仅用户明确要求新增正式待办时传 true；默认忽略 todos 和 todoItems，不影响回勾与进展等其他字段。夜间收尾不接受新增待办。" },
+        todos: { type: "array", items: { type: "string" }, description: "用户明确要求的正式待办（需 userRequestedTodos=true），自动分配稳定 ID 并去重；不得添加 AI 建议或复制旧任务。" },
         todoItems: {
           type: "array",
           items: {
@@ -430,25 +465,25 @@ export function apply(ctx: any): void {
               text: { type: "string", description: "待办正文" },
               id: { type: "string", description: "可选稳定待办 ID（如 T-20261219-01）" },
               source: { type: "string", description: "可选来源标识（如 Q-20261218-08、session:xxx、manual）" },
-              origin: { type: "string", enum: ["manual", "session", "question", "carryover", "ai-suggested"], description: "可选产生方式" },
+              origin: { type: "string", enum: ["manual", "session", "question"], description: "可选产生方式" },
             },
           },
-          description: "可选：结构化待办列表（显式指定 source / origin / id，用于与 Q-xxx 等台账可追溯关联）",
+          description: "可选：用户明确要求的结构化正式待办（需 userRequestedTodos=true，可指定 source / origin / id）",
         },
         doneIds: {
           type: "array",
           items: { type: "string" },
-          description: "确定性完成回写：按稳定待办 ID（T-...）或显式来源编号（如 Q-20261218-08）立即勾选并记录完成时间与来源（白天任务一闭环即刻传）",
+          description: "仅凭明确完成证据，按原日记 date 和稳定 ID（T-...）回勾；Q-... 仅用于待确认项，拍板不等于后续执行完成。",
         },
-        doneMatches: { type: "array", items: { type: "string" }, description: "已完成待办匹配关键词列表（仅在无稳定 ID 时使用；过短或命中多条会拒绝误勾并在 unmatchedDone 返回原因与候选）" },
+        doneMatches: { type: "array", items: { type: "string" }, description: "仅无稳定 ID 且用户明确指出完成的原文时使用；禁止根据摘要模糊猜测。" },
         doneBy: { type: "string", description: "可选：完成依据/来源说明（如 Q-20261218-08 或会话任务名），写入完成元数据" },
         insights: { type: "array", items: { type: "string" }, description: "今日踩坑或方案转向留痕列表（一句话客观简记取舍）" },
-        memos: { type: "array", items: { type: "string" }, description: "会议决策结论或备忘列表（当天拍板的结论与新行动项应立即记入当天日记）" },
+        memos: { type: "array", items: { type: "string" }, description: "会议决策结论或备忘列表；拍板不代表执行完成" },
         strict: { type: "boolean", description: "是否启用严格反套话拦截" },
-        rolloverFromDate: { type: "string", description: "可选：nightlyCompleted=true 时指定滚转源日期 YYYY-MM-DD（默认 targetDate 的前一天）" },
+        rolloverFromDate: { type: "string", description: "兼容参数：指定夜间对账源日期 YYYY-MM-DD，默认前一天；不滚转待办" },
         nightlyCompleted: {
           type: "boolean",
-          description: "仅每晚复盘（nightly-review）收尾时传 true：自动对账昨日已解决问题、确定性滚转昨日未完成待办、追加 AI 新建议，成功后记录完成时间并提交 Vault Git 变更",
+          description: "仅 nightly-review 收尾时传 true：自动对账，不滚转、不追加 AI 建议，成功后记录完成时间并提交 Vault Git 变更。按原日期回勾请另用普通调用。",
         },
       },
     },
@@ -468,7 +503,20 @@ export function apply(ctx: any): void {
             }))
             .filter((item) => item.text.trim().length > 0)
         : undefined;
-      const result = await appendDailyLog(loaded.config, guard, backend, {
+      const nightly = rawArgs.nightlyCompleted === true;
+      const allowTodos = !nightly && rawArgs.userRequestedTodos === true;
+      const todos = asOptionalStringArray(rawArgs.todos);
+      const allowedItems = allowTodos
+        ? rawTodoItems?.filter((item) => item.origin !== "ai-suggested" && item.origin !== "carryover")
+        : undefined;
+      const ignoredTodos = (allowTodos ? 0 : todos?.length ?? 0) + (rawTodoItems?.length ?? 0) - (allowedItems?.length ?? 0);
+      const notice = ignoredTodos ? {
+        ignoredTodos,
+        notice: nightly
+          ? "夜间收尾仅对账，不滚转、不添加 AI 建议或新待办；已忽略传入的待办。"
+          : "已忽略未授权的待办或 AI 建议、滚转项。仅用户明确要求新增正式待办时传 userRequestedTodos=true。",
+      } : {};
+      const input = {
         date: asOptionalString(rawArgs.date),
         focus: asOptionalString(rawArgs.focus),
         highlight: typeof rawArgs.highlight === "boolean" ? rawArgs.highlight : undefined,
@@ -476,8 +524,8 @@ export function apply(ctx: any): void {
         yesterdaySummary: asOptionalStringArray(rawArgs.yesterdaySummary),
         progress: asOptionalStringArray(rawArgs.progress),
         consolidateProgress: asOptionalStringArray(rawArgs.consolidateProgress),
-        todos: asOptionalStringArray(rawArgs.todos),
-        todoItems: rawTodoItems,
+        todos: allowTodos ? todos : undefined,
+        todoItems: allowedItems,
         doneIds: asOptionalStringArray(rawArgs.doneIds),
         doneMatches: asOptionalStringArray(rawArgs.doneMatches),
         doneBy: asOptionalString(rawArgs.doneBy),
@@ -485,9 +533,15 @@ export function apply(ctx: any): void {
         memos: asOptionalStringArray(rawArgs.memos),
         strictStyle: Boolean(rawArgs.strict),
         rolloverFromDate: asOptionalString(rawArgs.rolloverFromDate),
-        todosOnly: rawArgs.nightlyCompleted === true,
-      });
-      if (rawArgs.nightlyCompleted === true) {
+        todosOnly: nightly,
+      };
+      if (ignoredTodos && !nightly && !input.todos && !input.todoItems?.length && !input.focus &&
+          input.highlight === undefined && !input.yesterdayDate && !input.yesterdaySummary && !input.progress &&
+          !input.consolidateProgress && !input.doneIds && !input.doneMatches && !input.insights && !input.memos) {
+        return JSON.stringify({ skipped: true, ...notice }, null, 2);
+      }
+      const result = { ...await appendDailyLog(loaded.config, guard, backend, input), ...notice };
+      if (nightly) {
         let archivedQuestions:
           | { archivedCount: number; archivePaths: string[] }
           | undefined;
@@ -545,7 +599,7 @@ export function apply(ctx: any): void {
   registerTool({
     name: "oak_sessions_digest",
     description:
-      "跨全部工作区（含本机与 dsh-remote 远程工作区）汇总指定日期窗口内的 DSH 活跃会话：提取用户诉求、每个会话最终敲定落地的结论与未闭环待办，专为每日凌晨自动复盘与生成今日待办设计。",
+      "汇总跨工作区会话的用户诉求与最终结论，附近期未完成日记待办候选。仅凭明确完成证据按原日期、原 ID 回勾；禁止模糊猜测或将会话建议转为正式待办。",
     presentCall: (args: Record<string, unknown> = {}) => {
       const date = shortLabel(args.date, 20);
       return presentGeneric("read", date ? `汇总会话: ${date}` : "汇总跨工作区会话");
@@ -572,12 +626,6 @@ export function apply(ctx: any): void {
       if (!queryEngine || typeof queryEngine.listSessions !== "function") {
         throw new Error("当前宿主未挂载 sessionQuery 服务，无法执行跨工作区会话汇总");
       }
-      const callerSessionId =
-        typeof exec?.agent?.session?.id === "string"
-          ? exec.agent.session.id
-          : typeof exec?.sessionId === "string"
-            ? exec.sessionId
-            : undefined;
       const dayBoundaryHour =
         typeof rawArgs.dayBoundaryHour === "number" && Number.isFinite(rawArgs.dayBoundaryHour)
           ? rawArgs.dayBoundaryHour
@@ -591,9 +639,32 @@ export function apply(ctx: any): void {
         date: asOptionalString(rawArgs.date),
         dayBoundaryHour,
         maxSessions,
-        excludeSessionId: callerSessionId,
+        excludeSessionId: callerSessionId(exec),
       });
-      return JSON.stringify(digest, null, 2);
+      const guidance = "仅在会话有明确完成证据时，按候选原日期 date 分组，用 oak_daily_append 的 doneIds 传原待办 ID、doneBy 写明证据。禁止模糊猜测、跨日复制或将拍板视作执行完成。";
+      try {
+        const { config } = loadConfig(toolConfigPath(rawArgs));
+        const guard = new VaultSecurityGuard(config);
+        const { backend } = await resolveBackend(config, guard);
+        const [backlog, questions] = await Promise.all([
+          listDailyBacklog(config, guard, backend, digest.targetDate, { days: 7 }),
+          listQuestions(config, guard, backend, { status: "active" }).catch(() => []),
+        ]);
+        // 当前会话漏掉 reply 时，复盘只核对来源会话中已有的问题，不做全库语义猜测。
+        const sessions = new Set(digest.sessions.map((s) => s.sessionId));
+        const pendingDecisions = questions
+          .filter((q) => q.sourceSessionId && sessions.has(q.sourceSessionId))
+          .slice(0, 12)
+          .map(({ id, question, sourceSessionId, createdAt }) => ({ id, question, sourceSessionId, createdAt }));
+        const unfinishedTodos = backlog
+          .filter((item) => item.id && /^T-\d{8}-\d{2,}$/.test(item.id))
+          .slice(0, 30)
+          .map(({ date, id, text, source }) => ({ date, id, text, source }));
+        return JSON.stringify({ ...digest, pendingDecisions, unfinishedTodos, todoGuidance: guidance }, null, 2);
+      } catch {
+        // 可选的日记候选不可用时，仍能正常读取会话摘要。
+        return JSON.stringify({ ...digest, unfinishedTodos: [], todoGuidance: "未能读取日记待办，跳过回勾。" }, null, 2);
+      }
     },
   });
 
@@ -897,7 +968,7 @@ export function apply(ctx: any): void {
   registerTool({
     name: "oak_questions",
     description:
-      "管理「待用户决策问题台账」（00_Inbox/Pending_Questions.md）：记录复盘或日常任务中需用户拍板的问题、读取用户在工作台的回复、标记问题已解决或已闭环落地。",
+      "普通技术选择和当场可答的问题不入台账。仅用户明确要求记录或跨天/跨会话需外部确认时 add，必传 trackReason。用户回答已有问题时当轮按 ID reply/resolve，反问保留讨论；实际执行后才 mark_handled。",
     presentCall: (args: Record<string, unknown> = {}) => {
       const action = asOptionalString(args.action) ?? "list";
       if (action === "list") return presentGeneric("read", "查询待决策问题");
@@ -905,7 +976,7 @@ export function apply(ctx: any): void {
       const actionMap: Record<string, string> = {
         add: "新增待决策问题",
         reply: "回复问题",
-        resolve: "标记问题已解决",
+        resolve: "记录用户拍板",
         reopen: "重开问题",
         mark_handled: "标记决策已落地",
         archive: "归档历史已闭环问题",
@@ -923,41 +994,57 @@ export function apply(ctx: any): void {
           type: "string",
           enum: ["list", "add", "reply", "resolve", "reopen", "mark_handled", "archive", "remove"],
           description:
-            "操作类型：list（查询列表）| add（新增待决策问题）| reply（写入回复；若用户反问或 resolve=false 自动置 discussing，否则置 decided）| resolve（标为已拍板/已解决）| reopen（重新打开）| mark_handled（AI 已消费落地，置 done 并记录 conclusion/evidence）| archive（归档超 14 天已闭环记录）| remove（删除）",
+            "list 查询 | add 跟踪待确认问题 | reply/resolve 保存用户原话，默认已拍板待执行；反问或 resolve=false 保持讨论 | reopen 重开 | mark_handled 确实执行后置 done 并记录 conclusion/evidence | archive 归档 | remove 删除",
         },
         status: {
           type: "string",
           enum: ["open", "discussing", "decided", "done", "dropped", "resolved", "active", "closed", "unhandled_resolved"],
           description:
-            "list 过滤状态（或 reply/resolve 显式指定目标状态）：open（待回答）| discussing（讨论/反问中）| decided（已拍板待落地）| done（已落地闭环）| dropped（放弃/无需处理）| resolved（兼容旧状态）| active（未闭环汇总）| closed（已闭环汇总）| unhandled_resolved（已拍板但 AI 尚未落地）",
+            "list 过滤：active 待回答/讨论，unhandled_resolved 已拍板待执行，closed 非待回答（含未落地）。reply/resolve 可指定 open/discussing/decided/resolved（旧格式）/dropped（明确放弃）；done 只能通过 mark_handled。",
         },
         id: { type: "string", description: "问题 ID（如 Q-20261207-01；reply/resolve/reopen/mark_handled/remove 必填）" },
         question: { type: "string", description: "问题标题（add 时必填）" },
+        trackReason: {
+          type: "string",
+          enum: ["requested", "external"],
+          description: "add 必填：requested 仅用户明确要求跟踪；external 仅跨天或跨会话需外部确认。普通选择或本轮能答的问题不记录。",
+        },
         context: { type: "string", description: "可选：问题背景、候选方案对比或判断依据" },
         relatedPath: { type: "string", description: "可选：关联的知识库笔记相对路径（如 30_Projects/xxx.md）" },
-        reply: { type: "string", description: "用户的拍板结论或回复内容" },
-        conclusion: { type: "string", description: "可选（mark_handled/resolve）：最终落地结论摘要（与用户原话 reply 分开记录）" },
+        reply: { type: "string", description: "用户实际答复，不能用 AI 推断代替。reply 必填，resolve 可复用已保存的答复。" },
+        conclusion: { type: "string", description: "仅 mark_handled：实际落地结论摘要（与用户原话 reply 分开记录）" },
         evidence: { type: "string", description: "可选（推荐在 mark_handled 时填写）：落地证据（如修改的笔记路径、commit hash 或日记日期）" },
         resolve: { type: "boolean", description: "reply 时是否同时标为已拍板（默认 true；若回复属于反问句会自动置 discussing）" },
         source: { type: "string", enum: ["ai", "user"], description: "提问来源（默认 ai）" },
         since: { type: "string", description: "仅 list 有效：过滤创建时间 >= since（YYYY-MM-DD）" },
         limit: { type: "number", description: "仅 list 有效：返回最多 N 条" },
-        project: { type: "string", description: "仅 list 有效：按关联路径或问题文本关键词过滤项目" },
+        project: { type: "string", description: "仅 list 有效：按来源项目、关联路径或问题文本关键词过滤" },
+        relatedOnly: { type: "boolean", description: "仅 list 有效：只查宿主当前会话或工作区关联的记录，无来源上下文时返回空列表。" },
         olderThanDays: { type: "number", description: "仅 archive 有效：归档超过 N 天的已闭环问题（默认 14）" },
         syncDailyTodo: {
           type: "boolean",
-          description: "仅 add 时有效：是否同时在当天日记挂一条 [待确认] 待办（默认 false，小决策不进待办，仅重要阻塞项按需传 true）",
+          description: "仅用户明确要求在日记另挂 [待确认] 待办时，add 才传 true；默认不创建。",
         },
+        userRequestedTodos: { type: "boolean", description: "仅用户明确要求将决定产生的执行动作列入正式待办时传 true。" },
         actionItems: {
           type: "array",
           items: { type: "string" },
-          description: "可选：reply/resolve/mark_handled 时把本次拍板产生的新行动项立即写入当天日记「今日待办」（带该 Q-xxx 来源标识）",
+          description: "需 userRequestedTodos=true；禁止从拍板自动派生行动项。后续执行与问题确认分开跟踪。",
         },
       },
     },
     output: { schema: { type: "string" }, render: renderTextOutput },
-    async execute(rawArgs: Record<string, unknown> = {}) {
+    async execute(rawArgs: Record<string, unknown> = {}, exec?: any) {
       const action = asOptionalString(rawArgs.action) ?? "list";
+      const trackReason = rawArgs.trackReason === "requested" || rawArgs.trackReason === "external" ? rawArgs.trackReason : undefined;
+      if (action === "add" && !trackReason) {
+        return JSON.stringify({
+          ok: false,
+          skipped: true,
+          reason: "missing_or_invalid_track_reason",
+          notice: "未写入台账。普通技术选择自行判断，当前会话能答的直接沟通；仅用户明确要求跟踪（trackReason=\"requested\"）或跨天/跨会话需外部确认（trackReason=\"external\"）才可新增。已有问题按 ID reply/resolve。",
+        });
+      }
       const loaded = loadOrBootstrapConfig(toolConfigPath(rawArgs));
       const guard = new VaultSecurityGuard(loaded.config);
       const { backend } = await resolveBackend(loaded.config, guard);
@@ -973,6 +1060,7 @@ export function apply(ctx: any): void {
         const project = asOptionalString(rawArgs.project);
         const limit = typeof rawArgs.limit === "number" && Number.isFinite(rawArgs.limit) ? rawArgs.limit : undefined;
         const items = await listQuestions(loaded.config, guard, backend, {
+          ...(rawArgs.relatedOnly === true ? { origin: questionOrigin(ctx, exec) } : {}),
           ...(status ? { status } : {}),
           ...(since ? { since } : {}),
           ...(project ? { project } : {}),
@@ -993,16 +1081,23 @@ export function apply(ctx: any): void {
         if (!question) throw new Error("oak_questions add 需要提供 question");
         const created = await addQuestion(loaded.config, guard, backend, {
           question,
+          ...questionOrigin(ctx, exec),
+          trackReason,
           context: asOptionalString(rawArgs.context),
           relatedPath: asOptionalString(rawArgs.relatedPath),
           source: (asOptionalString(rawArgs.source) as QuestionSource | undefined) ?? "ai",
         });
         const dailyTodo =
-          rawArgs.syncDailyTodo === true
+          rawArgs.syncDailyTodo === true && !isQuestionDecidedPending(created.item)
             ? await appendQuestionTodoToDaily(loaded.config, guard, backend, created.item)
             : undefined;
         return JSON.stringify(
-          { ok: true, deduplicated: created.deduplicated, item: created.item, ...(dailyTodo ? { dailyTodo } : {}) },
+          {
+            ok: true, deduplicated: created.deduplicated, item: created.item, ...(dailyTodo ? { dailyTodo } : {}),
+            guidance: isQuestionDecidedPending(created.item)
+              ? "该问题已拍板，不要重复提问。实际执行后再 mark_handled。"
+              : `用户明确回答时当轮按 ${created.item.id} reply/resolve；反问只讨论，实际执行后再 mark_handled。`,
+          },
           null,
           2
         );
@@ -1010,58 +1105,38 @@ export function apply(ctx: any): void {
 
       const id = asOptionalString(rawArgs.id);
       if (!id) throw new Error(`oak_questions ${action} 需要提供 id`);
-      const actionItems = asOptionalStringArray(rawArgs.actionItems);
+      const actionItems = rawArgs.userRequestedTodos === true ? asOptionalStringArray(rawArgs.actionItems) : undefined;
       const conclusion = asOptionalString(rawArgs.conclusion);
       const evidence = asOptionalString(rawArgs.evidence);
       const explicitStatusRaw = asOptionalString(rawArgs.status);
-      const explicitStatus: QuestionStatus | undefined =
-        explicitStatusRaw === "open" ||
-        explicitStatusRaw === "discussing" ||
-        explicitStatusRaw === "decided" ||
-        explicitStatusRaw === "done" ||
-        explicitStatusRaw === "dropped" ||
-        explicitStatusRaw === "resolved"
-          ? explicitStatusRaw
-          : undefined;
-
-      if (action === "reply") {
-        const reply = typeof rawArgs.reply === "string" ? rawArgs.reply : "";
-        const isQuestionBack = rawArgs.resolve === false || (!explicitStatus && isQuestionBackReply(reply));
-        const targetStatus: QuestionStatus = explicitStatus ?? (isQuestionBack ? "discussing" : "decided");
-        const shouldSyncDaily = targetStatus === "decided" || targetStatus === "done" || targetStatus === "resolved";
+      if (action === "reply" || action === "resolve") {
+        const reply = asOptionalString(rawArgs.reply);
+        if (!reply && (action === "reply" || rawArgs.reply !== undefined)) {
+          throw new Error("请提供用户的实际答复 reply，不能空白拍板。");
+        }
+        const status = explicitStatusRaw === "open" || explicitStatusRaw === "discussing" ||
+          explicitStatusRaw === "resolved" || explicitStatusRaw === "dropped" ? explicitStatusRaw : "decided";
         const updated = await updateQuestion(loaded.config, guard, backend, {
           id,
           reply,
-          status: targetStatus,
-          ...(conclusion ? { conclusion } : {}),
-          ...(evidence ? { evidence } : {}),
+          status: rawArgs.resolve === false ? "discussing" : status,
+          requireDecision: true,
         });
-        const dailySync = shouldSyncDaily
+        const isQuestionBack = isQuestionBackReply(updated.item.reply);
+        const dailySync = isQuestionDecidedPending(updated.item) || updated.item.status === "dropped"
           ? await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, { actionItems })
           : undefined;
         return JSON.stringify(
           {
             ok: true,
             item: updated.item,
-            ...(isQuestionBack && !explicitStatus ? { detectedQuestionBack: true } : {}),
-            ...(dailySync ? { dailySync } : {}),
+            ...(isQuestionBack ? { detectedQuestionBack: true } : {}),
+            ...(dailySync ? { dailySync, guidance: updated.item.status === "dropped"
+              ? "已放弃，无需执行。" : "已拍板，尚未执行。仅在实际落地后调用 mark_handled 并附凭证。" } : {}),
           },
           null,
           2
         );
-      }
-      if (action === "resolve") {
-        const updated = await updateQuestion(loaded.config, guard, backend, {
-          id,
-          ...(typeof rawArgs.reply === "string" ? { reply: rawArgs.reply } : {}),
-          ...(conclusion ? { conclusion } : {}),
-          ...(evidence ? { evidence } : {}),
-          status: explicitStatus ?? "decided",
-        });
-        const dailySync = await syncQuestionCompletionToDaily(loaded.config, guard, backend, updated.item, {
-          actionItems,
-        });
-        return JSON.stringify({ ok: true, item: updated.item, dailySync }, null, 2);
       }
       if (action === "reopen") {
         const updated = await updateQuestion(loaded.config, guard, backend, { id, status: "open" });
@@ -1071,6 +1146,7 @@ export function apply(ctx: any): void {
         const updated = await updateQuestion(loaded.config, guard, backend, {
           id,
           status: "done",
+          requireDecision: true,
           followupHandled: true,
           ...(conclusion ? { conclusion } : {}),
           ...(evidence ? { evidence } : {}),
@@ -1336,7 +1412,7 @@ export function apply(ctx: any): void {
     let cachedKey = "";
     let cachedText = "";
 
-    const buildLiveSystemSection = (): string => {
+    const buildLiveSystemSection = (origin: QuestionOrigin): string => {
       try {
         const loaded = loadOrBootstrapConfig();
         const { questionsRelPath, writingSpecRelPath } = getLedgerRelPaths(loaded.config);
@@ -1345,8 +1421,8 @@ export function apply(ctx: any): void {
         const qAbs = guard.resolveVaultPath(questionsRelPath).absPath;
 
         const specMtime = fs.existsSync(specAbs) ? fs.statSync(specAbs).mtimeMs : -1;
-        const qMtime = fs.existsSync(qAbs) ? fs.statSync(qAbs).mtimeMs : -1;
-        const key = `${loaded.resolvedVaultPath}|${specMtime}|${qMtime}`;
+        const qMtime = Object.keys(origin).length && fs.existsSync(qAbs) ? fs.statSync(qAbs).mtimeMs : -1;
+        const key = JSON.stringify([loaded.resolvedVaultPath, specMtime, qMtime, origin]);
         if (key === cachedKey && cachedText) {
           return cachedText;
         }
@@ -1361,13 +1437,15 @@ export function apply(ctx: any): void {
                 createdAt: "",
               }));
 
-        const unhandledQuestions: OakQuestionItem[] =
+        const related =
           qMtime >= 0
-            ? parseQuestionsMarkdown(fs.readFileSync(qAbs, "utf8")).filter((q) => isQuestionDecidedPending(q))
+            ? parseQuestionsMarkdown(fs.readFileSync(qAbs, "utf8")).filter((q) => matchesQuestionOrigin(q, origin))
             : [];
+        const unhandledQuestions = related.filter(isQuestionDecidedPending);
+        const active = related.filter((q) => q.status === "open" || q.status === "discussing");
 
         cachedKey = key;
-        cachedText = renderPromptConventionsBlock(conventions, unhandledQuestions);
+        cachedText = renderPromptConventionsBlock(conventions, unhandledQuestions, active);
         reportPromptInjectionStatus({
           ok: true,
           conventionsCount: conventions.filter((c) => c.status === "active").length,
@@ -1401,7 +1479,8 @@ export function apply(ctx: any): void {
             name: "obsidian-agent-kit:writing-conventions",
             order: 850,
             interpolate: false,
-            text: buildLiveSystemSection,
+            // 仅在渲染时确有可识别的会话上下文时展示问题。不能沿用上一次工具调用的会话。
+            text: (context?: unknown) => buildLiveSystemSection(questionOrigin(ctx, context ?? spCtx)),
           }),
         "obsidian-agent-kit: live writing conventions section"
       );

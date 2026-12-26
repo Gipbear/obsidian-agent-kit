@@ -469,7 +469,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       doneMatches: ["老王"],
     });
     const merged = fs.readFileSync(dailyAbs, "utf8");
-    expect(merged).toContain("## 今日目标");
+    expect(merged).not.toContain("## 今日目标");
     expect(merged).toContain("## 今日待办");
     expect(merged).toContain("## 今日进展");
     expect(merged).not.toContain("实打实");
@@ -1530,11 +1530,12 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
       // 1. AI files an open decision question via oak_questions native tool
       const qAddRaw = await registeredTools.get("oak_questions")!.execute({
         action: "add",
+        trackReason: "external",
         question: "超过 10 万行的导出是直接限流还是走后台异步下载中心？",
         context: "目前流式导出在 50 万行时耗时 24s",
         relatedPath: card.relPosixPath,
         configPath: cfgFile,
-      });
+      }, { sessionId: "csv-export" });
       const qAdded = JSON.parse(qAddRaw);
       expect(qAdded.item.status).toBe("open");
 
@@ -1551,7 +1552,8 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
 
       // Live systemPrompt section immediately surfaces both baseline conventions and the newly answered decision!
       expect(registeredPromptSection).toBeTruthy();
-      const livePrompt1 = registeredPromptSection.text();
+      expect(registeredPromptSection.text()).not.toContain("超过 5 万行一律走异步任务并推飞书通知");
+      const livePrompt1 = registeredPromptSection.text({ sessionId: "csv-export" });
       expect(livePrompt1).toContain("超过 5 万行一律走异步任务并推飞书通知");
       expect(livePrompt1).toContain("终态直述");
 
@@ -1676,7 +1678,7 @@ describe("obsidian-agent-kit core & DSH adapter", () => {
         configPath: cfgFile,
       });
 
-      const livePrompt3 = registeredPromptSection.text();
+      const livePrompt3 = registeredPromptSection.text({ sessionId: "csv-export" });
       expect(livePrompt3).not.toContain("用户最新拍板的待落地决策");
 
       // Ended one-shot tasks are cleaned up automatically on next dispatch
@@ -2133,11 +2135,10 @@ describe("nightly Vault checkpoints and morning todos", () => {
     const done = await call("oak_daily_append", morningArgs);
     expect(done.nightlyGitCommit).toMatchObject({ committed: true, changedFilesCount: 2 });
     const morningNote = fs.readFileSync(path.join(vaultRoot, "50_Daily/2026-12-10.md"), "utf8");
-    expect(morningNote).toContain("- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->");
+    expect(morningNote).not.toContain("确认接口超时配置");
     expect(morningNote).not.toContain("昨日完成速览");
     expect(morningNote.slice(morningNote.indexOf("# 2026-12-10 工作日记"))).toBe(
-      "# 2026-12-10 工作日记\n\n## 今日目标\n\n## 今日待办\n- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->\n\n" +
-      "## 今日进展\n\n## 踩坑与转向\n\n## 决策与备忘\n"
+      "# 2026-12-10 工作日记\n"
     );
     expect((await call("oak_daily_append", morningArgs)).nightlyGitCommit.skippedReason).toBe("clean");
     expect(git("log", "--oneline").split(/\r?\n/)).toEqual([
@@ -2151,7 +2152,7 @@ describe("nightly Vault checkpoints and morning todos", () => {
     expect(git("status", "--short")).toBe("");
   }, 20_000);
 
-  it("only inserts new todos in a non-Git Vault and preserves a user's morning note", async () => {
+  it("ignores generated todos in a non-Git Vault and preserves a user's morning note byte for byte", async () => {
     const { vaultRoot, call } = makeNightlyVault();
     const dailyDir = path.join(vaultRoot, "50_Daily");
     const dailyPath = path.join(dailyDir, "2026-12-10.md");
@@ -2173,17 +2174,12 @@ describe("nightly Vault checkpoints and morning todos", () => {
       yesterdaySummary: ["不要插入"], yesterdayDate: "2026-12-09", focus: "不要替换", progress: ["不要追加"],
     });
     expect(done).toMatchObject({ createdNew: false, highlight: true, nightlyGitCommit: skipped });
-    expect(fs.readFileSync(dailyPath, "utf8")).toBe(
-      raw.replace(
-        "- [x] 已完成事项\r\n",
-        "- [x] 已完成事项\r\n- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->\r\n"
-      )
-    );
+    expect(fs.readFileSync(dailyPath, "utf8")).toBe(raw);
 
     fs.writeFileSync(dailyPath, "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行");
     await call("oak_daily_append", morningArgs);
     expect(fs.readFileSync(dailyPath, "utf8")).toBe(
-      "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行\n\n## 今日待办\n\n- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->\n"
+      "# 用户自建日记\n\n## 随手记录\n\n原文无结尾换行"
     );
   });
 
@@ -2216,9 +2212,7 @@ describe("nightly Vault checkpoints and morning todos", () => {
     const persisted = JSON.parse(fs.readFileSync(path.join(root, "nightly-state.json"), "utf8"));
     expect(persisted.lastCompletedAt).toBeUndefined();
     expect(persisted.lastError).toMatch(/Git 提交失败/);
-    expect(fs.readFileSync(done.absPath, "utf8")).toContain(
-      "- [ ] [AI建议] 确认接口超时配置 <!-- id:T-20261210-01 | src:nightly-ai | origin:ai-suggested -->"
-    );
+    expect(fs.readFileSync(done.absPath, "utf8")).toContain("# 2026-12-10 工作日记");
   });
 });
 
@@ -2257,7 +2251,7 @@ describe("DSH open in Obsidian", () => {
     expect(created).toEqual({ status: 200, body: { ok: true, uri, createdDaily: true } });
     const template = fs.readFileSync(dailyPath, "utf8");
     expect(template).toContain(`# ${date} 工作日记`);
-    expect(template).toContain("## 今日待办\n\n- [ ] 暂无待办阻塞项");
+    expect(template).not.toContain("## 今日待办");
 
     const edited = `${template}\n## 手动添加的内容\n\n保留原文。\n`;
     fs.writeFileSync(dailyPath, edited, "utf8");

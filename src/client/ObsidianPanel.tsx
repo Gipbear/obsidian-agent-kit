@@ -18,6 +18,7 @@ import type {
 import type { OakActivityHeatmapDay } from "../core/health.js";
 import type { OakUsageSummary } from "../core/usage.js";
 import { oakClientApi, type OpenInObsidianParams } from "./api.js";
+import { BacklogReview, DailyAgenda } from "./DailyAgenda.js";
 import { formatShortNoteTime, SCOPE_LABELS, SPEC_CATEGORY_LABELS, ObsidianGemIcon, SwitchControl, ActivityHeatmap, UsageSparkBars, TagListEditor, NightlyReviewBar, formatLocalTimestamp, DIR_LABELS } from "./panel-parts.js";
 export { ObsidianGemIcon } from "./panel-parts.js";
 
@@ -34,7 +35,7 @@ export function ObsidianPanel({
   defaultTab?: OakTabKey;
   currentSessionId?: string;
 }): ReactNode {
-  const [tab, setTab] = useState<OakTabKey>(defaultTab);
+  const [tab, setTab] = useState<OakTabKey>(defaultTab === "nightly" ? "config" : defaultTab);
   const [snapshot, setSnapshot] = useState<OakPanelSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -260,8 +261,8 @@ export function ObsidianPanel({
   }, [hasActiveDispatchedTasks, pollDispatchedTasks]);
 
   const handleDateChange = async (nextDate: string) => {
-    setSelectedDate(nextDate);
     if (/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) {
+      setNewTodoText("");
       await refresh(nextDate);
     }
   };
@@ -279,7 +280,9 @@ export function ObsidianPanel({
   const applyUpdatedDaily = (daily: OakPanelSnapshot["daily"], highlight?: boolean) => {
     setSnapshot((prev) => prev ? {
       ...prev,
-      daily,
+      daily: daily.date === prev.daily.date && !daily.yesterdaySummary.length
+        ? { ...daily, yesterdaySummary: prev.daily.yesterdaySummary }
+        : daily,
       activityHeatmap: (prev.activityHeatmap ?? []).map((day) => day.date === daily.date
         ? { ...day, hasDaily: daily.exists, highlight: daily.exists && (highlight ?? day.highlight) }
         : day),
@@ -743,6 +746,11 @@ export function ObsidianPanel({
         ...(currentSessionId ? { currentSessionId } : {}),
       });
       syncQuestionsState(res.questions);
+      if (res.item.status === "discussing") {
+        setBanner({ kind: "ok", text: "已保留为讨论，未关闭待办。" });
+        return;
+      }
+      if (markDecided) await refresh(selectedDate);
       if (dispatchNow) {
         if (res.dispatched?.scheduled) {
           void pollDispatchedTasks();
@@ -756,15 +764,10 @@ export function ObsidianPanel({
             ? `已保存 [${item.id}] 决策并派发至${sessionHint}落地执行（顶部状态条自动跟踪进度）`
             : `已保存 [${item.id}] 决策（${res.dispatched?.error || "将在下次会话或凌晨复盘中自动落地"}）`,
         });
-      } else if (mode === "discuss") {
-        setBanner({
-          kind: "ok",
-          text: `已将 [${item.id}] 标记为「讨论中」（不会提前注入系统提示词或关闭待办）`,
-        });
       } else if (mode === "queue" && replyText) {
         setBanner({
           kind: "ok",
-          text: `已保存 [${item.id}] 决策并加入待落地队列（可攒批后点上方「让 DSH 落地已回复决策」统一处理，或等凌晨复盘自动落地）`,
+          text: "决定已保存，等待执行。可在知识库的决策台账中查看。",
         });
       } else {
         setBanner({
@@ -813,6 +816,7 @@ export function ObsidianPanel({
         status: nextStatus,
       });
       syncQuestionsState(res.questions);
+      if (nextStatus === "dropped") await refresh(selectedDate);
     } catch (err) {
       setBanner({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -1097,9 +1101,13 @@ export function ObsidianPanel({
   const pendingFeedbackCount = snapshot
     ? snapshot.collaboration.feedback.filter((f) => f.status === "pending").length
     : 0;
-  const uncheckedTodosCount = snapshot
-    ? snapshot.daily.todos.filter((t) => !t.checked).length
-    : 0;
+  const sidebar = mode === "sidebar";
+  const workspace = snapshot?.workspaces.find((w) => currentSessionId && w.sessionIds.includes(currentSessionId));
+  const questionsForMe = (snapshot?.collaboration.questions ?? []).filter((q) =>
+    isQOpenLike(q) && (!sidebar ||
+      (currentSessionId && q.sourceSessionId === currentSessionId) ||
+      (workspace && q.sourceWorkspaceId === workspace.id))
+  );
 
   const candidateConventions = useMemo(
     () =>
@@ -1509,7 +1517,7 @@ export function ObsidianPanel({
 
   return (
     <div className={rootClass}>
-      <div className="oak-ui-inner">
+      <div className={`oak-ui-inner ${tab === "today" ? "oak-agenda" : ""}`}>
         {/* Header */}
         <div className="oak-ui-header">
           <div className="oak-ui-brand">
@@ -1518,8 +1526,8 @@ export function ObsidianPanel({
             </div>
             <div className="oak-ui-title-wrap">
               <div className="oak-ui-title">
-                <span>Obsidian WorkOS 控制台</span>
-                {snapshot ? (
+                <span>{sidebar ? "今日" : "Obsidian"}</span>
+                {snapshot && (!sidebar || !snapshot.vaultExists) ? (
                   <span
                     className={`oak-ui-badge ${snapshot.vaultExists ? "oak-ui-badge-ok" : "oak-ui-badge-warn"}`}
                   >
@@ -1527,11 +1535,11 @@ export function ObsidianPanel({
                     <span>{snapshot.vaultExists ? snapshot.vaultName : "知识库路径不存在"}</span>
                   </span>
                 ) : null}
-                {snapshot?.activeBackend ? (
+                {tab === "config" && snapshot?.activeBackend ? (
                   <span className="oak-ui-badge">{snapshot.activeBackend}</span>
                 ) : null}
               </div>
-              {snapshot ? (
+              {tab === "config" && snapshot ? (
                 <div className="oak-ui-subtitle" title={snapshot.resolvedVaultPath}>
                   {snapshot.resolvedVaultPath}
                 </div>
@@ -1553,9 +1561,9 @@ export function ObsidianPanel({
                     });
                   }}
                 >
-                  打开今日日记
+                  打开日记
                 </a>
-                <a
+                {tab !== "today" && <a
                   className="oak-ui-btn oak-ui-btn-sm"
                   href={snapshot.workOsObsidianUri}
                   onClick={(e: MouseEvent<HTMLAnchorElement>) => {
@@ -1564,7 +1572,7 @@ export function ObsidianPanel({
                   }}
                 >
                   WorkOS.base
-                </a>
+                </a>}
               </>
             ) : null}
             <button
@@ -1579,7 +1587,7 @@ export function ObsidianPanel({
         </div>
 
         {/* Navigation Tabs */}
-        <div className="oak-ui-tabs" role="tablist">
+        {!sidebar && <div className="oak-ui-tabs" role="tablist">
           <button
             type="button"
             role="tab"
@@ -1587,52 +1595,15 @@ export function ObsidianPanel({
             className={`oak-ui-tab ${tab === "today" ? "oak-ui-tab-active" : ""}`}
             onClick={() => setTab("today")}
           >
-            今日工作台
-            {openQuestionsCount + uncheckedTodosCount > 0
-              ? ` (${openQuestionsCount + uncheckedTodosCount})`
-              : ""}
+            今日
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "review"}
+          <button type="button" role="tab" aria-selected={tab === "review"}
             className={`oak-ui-tab ${tab === "review" ? "oak-ui-tab-active" : ""}`}
-            onClick={() => setTab("review")}
-          >
-            审阅与规范
-            {pendingFeedbackCount + candidateConventions.length > 0
-              ? ` (${pendingFeedbackCount + candidateConventions.length})`
-              : ""}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "nightly"}
-            className={`oak-ui-tab ${tab === "nightly" ? "oak-ui-tab-active" : ""}`}
-            onClick={() => setTab("nightly")}
-          >
-            凌晨自动复盘
-            {snapshot?.nightlySchedule.status === "active" ? " ●" : ""}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "config"}
+            onClick={() => setTab("review")}>知识库</button>
+          <button type="button" role="tab" aria-selected={tab === "config"}
             className={`oak-ui-tab ${tab === "config" ? "oak-ui-tab-active" : ""}`}
-            onClick={() => setTab("config")}
-          >
-            知识库与护栏配置
-          </button>
-        </div>
-
-        {/* Prompt Injection Health Warning (only shown on failure) */}
-        {snapshot?.promptInjection && !snapshot.promptInjection.ok ? (
-          <div className="oak-ui-banner oak-ui-banner-warn">
-            <span>
-              ⚠️ 写作规范与待落地决策的系统提示词注入失败：{snapshot.promptInjection.error || "未知错误"}（请检查知识库路径或台账文件权限）
-            </span>
-          </div>
-        ) : null}
+            onClick={() => setTab("config")}>设置</button>
+        </div>}
 
         {/* Prompt Injection Health Warning (only shown on failure) */}
         {snapshot?.promptInjection && !snapshot.promptInjection.ok ? (
@@ -1663,7 +1634,7 @@ export function ObsidianPanel({
           const visibleTasks = dispatchedTasks.filter(
             (t) => t.state === "running" || t.state === "queued" || !dismissedDoneIds[t.id]
           );
-          if (visibleTasks.length === 0) return null;
+          if (visibleTasks.length === 0 || tab !== "config") return null;
           const activeTasks = visibleTasks.filter(
             (t) => t.state === "running" || t.state === "queued"
           );
@@ -1802,176 +1773,77 @@ export function ObsidianPanel({
         {/* ==================== TAB 1: TODAY WORKBENCH ==================== */}
         {snapshot && tab === "today" ? (
           <>
-            <div className="oak-ui-nightly-bar">
-              <NightlyReviewBar
-                review={snapshot.nightlyReview}
-                schedule={snapshot.nightlySchedule}
-                time={snapshot.nightlySchedule.time || "03:30"}
-                busy={busy}
-                onEnable={() => void handleSaveSchedule({ active: true })}
-              />
-            </div>
-
-            <div className="oak-ui-stats-grid">
-              <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">{openQuestionsCount}</span>
-                <span className="oak-ui-stat-label">待我决策问题</span>
+            <section className="oak-agenda-day" key={selectedDate}>
+              <div className="oak-ui-card-head">
+                <label className="oak-agenda-title" htmlFor={`oak-focus-${mode}`}>今日主线</label>
+                {!sidebar && <div className="oak-ui-row">
+                  <input type="date" className="oak-ui-input" aria-label="查看日记日期" value={selectedDate}
+                    disabled={busy || loading} onChange={(e: ChangeEvent<HTMLInputElement>) => void handleDateChange(e.target.value)} />
+                  <button type="button" className="oak-ui-btn" disabled={busy} aria-pressed={snapshot.daily.highlight}
+                    title="标为重点日" aria-label="标为重点日" onClick={() => void handleToggleHighlight()}>
+                    {snapshot.daily.highlight ? "★" : "☆"}
+                  </button>
+                </div>}
               </div>
-              <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">
-                  {uncheckedTodosCount} / {snapshot.daily.todos.length}
-                </span>
-                <span className="oak-ui-stat-label">未完成今日待办</span>
-              </div>
-              <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">{pendingFeedbackCount}</span>
-                <span className="oak-ui-stat-label">待改文章批注</span>
-              </div>
-              <div className="oak-ui-stat-box">
-                <span className="oak-ui-stat-num">
-                  {activeConventions.length}
-                  {candidateConventions.length > 0 ? ` (+${candidateConventions.length} 待确认)` : ""}
-                </span>
-                <span className="oak-ui-stat-label">生效编写规范</span>
-              </div>
-            </div>
-
-            <ActivityHeatmap
-              key={snapshot.resolvedVaultPath}
-              activity={snapshot.activityHeatmap ?? []}
-              mode={mode}
-              selectedDate={selectedDate}
-              disabled={loading || busy || !snapshot.vaultExists}
-              onSwitchDay={(date) => void refresh(date)}
-              onCreateDay={(date) => {
-                const dailyDir = snapshot.config.vault.dirs.dailyLogs.replace(/\\/g, "/").replace(/\/+$/, "");
-                void handleOpenInObsidian({ relPosixPath: `${dailyDir}/${date}.md`, ensureDailyDate: date });
-              }}
-            />
-
-            {(() => {
-              const health = snapshot.vaultHealth ?? {
-                totalNotes: 0,
-                orphans: [],
-                orphanCount: 0,
-                brokenLinks: [],
-                brokenLinkCount: 0,
-                staleDrafts: [],
-                staleDraftCount: 0,
-                score: 100,
-              };
-              const usage = snapshot.usage ?? {
-                total: 0,
-                today: 0,
-                last7: 0,
-                last30: 0,
-                byTool: [],
-                daily: [],
-              };
-              const brokenLinks = health.brokenLinks ?? [];
-              const orphans = health.orphans ?? [];
-              const staleDrafts = health.staleDrafts ?? [];
-              const reviewDue = health.reviewDue ?? [];
-              const reviewDueCount = health.reviewDueCount ?? 0;
-              const hasHealthIssues =
-                health.orphanCount > 0 ||
-                health.brokenLinkCount > 0 ||
-                health.staleDraftCount > 0 ||
-                reviewDueCount > 0;
-              const scoreBadgeClass =
-                health.score >= 85 ? "oak-ui-badge oak-ui-badge-ok" : "oak-ui-badge oak-ui-badge-warn";
-              const topTools = (usage.byTool ?? []).slice(0, 6);
-
-              return (
-                <div className="oak-ui-card">
-                  <div className="oak-ui-card-head">
-                    <div className="oak-ui-card-title">
-                      <span>知识库健康与使用概览</span>
-                      <span className={scoreBadgeClass}>健康分 {health.score}/100</span>
-                    </div>
-                    {hasHealthIssues ? (
-                      <button
-                        type="button"
-                        className="oak-ui-btn oak-ui-btn-sm"
-                        onClick={() => setShowHealthDetails((v) => !v)}
-                      >
-                        {showHealthDetails ? "收起详情" : "查看待处理项"}
-                      </button>
-                    ) : null}
-                  </div>
-
-                  <div className="oak-ui-health-grid">
-                    <div className="oak-ui-health-col">
-                      <div className="oak-ui-stat-label">知识库体检（共 {health.totalNotes} 篇笔记）</div>
-                      <div className="oak-ui-health-metrics">
-                        <span>
-                          孤立笔记 <strong>{health.orphanCount}</strong>
-                        </span>
-                        <span>
-                          断链 <strong>{health.brokenLinkCount}</strong>
-                        </span>
-                        <span>
-                          陈旧草稿 <strong>{health.staleDraftCount}</strong>
-                        </span>
-                        <span>
-                          待复审 <strong>{reviewDueCount}</strong>
-                        </span>
-                      </div>
-                      {showHealthDetails && hasHealthIssues ? (
-                        <div className="oak-ui-health-details">
-                          {brokenLinks.length > 0 ? (
-                            <div>
-                              断链示例：
-                              {brokenLinks
-                                .slice(0, 3)
-                                .map((b) => `${b.source} → [[${b.target}]]`)
-                                .join("；")}
-                            </div>
-                          ) : null}
-                          {orphans.length > 0 ? (
-                            <div>孤立笔记：{orphans.slice(0, 4).join("、")}</div>
-                          ) : null}
-                          {staleDrafts.length > 0 ? (
-                            <div>陈旧草稿（&gt;14天）：{staleDrafts.slice(0, 4).join("、")}</div>
-                          ) : null}
-                          {reviewDue.length > 0 ? (
-                            <div>已转正超 180 天未复核：{reviewDue.slice(0, 4).join("、")}</div>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-
-                    <div className="oak-ui-health-col">
-                      <div className="oak-ui-stat-label">Agent 工具调用统计</div>
-                      <div className="oak-ui-health-metrics">
-                        <span>
-                          今日 <strong>{usage.today}</strong>
-                        </span>
-                        <span>
-                          近 7 天 <strong>{usage.last7}</strong>
-                        </span>
-                        <span>
-                          累计 <strong>{usage.total}</strong>
-                        </span>
-                      </div>
-                      <UsageSparkBars daily={usage.daily ?? []} />
-                      {topTools.length > 0 ? (
-                        <div className="oak-ui-tool-tags">
-                          {topTools.map((t) => (
-                            <span key={t.name} className="oak-ui-tool-tag">
-                              {t.name} ×{t.count}
-                            </span>
-                          ))}
-                        </div>
-                      ) : (
-                        <div className="oak-ui-stat-label">暂无工具调用记录</div>
-                      )}
-                    </div>
-                  </div>
+              <input id={`oak-focus-${mode}`} type="text" className="oak-ui-input oak-agenda-focus"
+                placeholder="今天最想推进什么？" value={focusDraft}
+                onChange={(e: ChangeEvent<HTMLInputElement>) => setFocusDraft(e.target.value)}
+                onBlur={() => void handleSaveFocus()}
+                onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                  if (e.key === "Enter" && !e.nativeEvent?.isComposing) e.currentTarget.blur();
+                }} />
+              <div className="oak-agenda-title">今日重点</div>
+              <DailyAgenda daily={snapshot.daily} busy={busy || loading} toggle={handleToggleTodo} remove={handleRemoveTodo}>
+                <div className="oak-ui-row oak-agenda-add">
+                  <input type="text" className="oak-ui-input" placeholder="添加一件要做的事" aria-label="新增重点"
+                    value={newTodoText} disabled={busy || loading}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) => setNewTodoText(e.target.value)}
+                    onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                      if (e.key === "Enter" && !e.nativeEvent?.isComposing) void handleAddTodo();
+                    }} />
+                  <button type="button" className="oak-ui-btn" disabled={busy || loading || !newTodoText.trim()}
+                    onClick={() => void handleAddTodo()}>添加</button>
                 </div>
-              );
-            })()}
+              </DailyAgenda>
+              {questionsForMe.length > 0 && <section className="oak-agenda-questions">
+                <div className="oak-agenda-title">需要你确认</div>
+                {questionsForMe.slice(0, 3).map((q) => (
+                  <details className="oak-ui-fold" key={q.id}>
+                    <summary>{q.question}</summary>
+                    {q.context && <p>{q.context}</p>}
+                    <div className="oak-ui-row">
+                      <input className="oak-ui-input" value={replyDrafts[q.id] ?? q.reply} aria-label={`回复：${q.question}`}
+                        placeholder="写下你的决定" onChange={(e: ChangeEvent<HTMLInputElement>) =>
+                          setReplyDrafts((prev) => ({ ...prev, [q.id]: e.target.value }))} />
+                      <button className="oak-ui-btn" disabled={busy || !(replyDrafts[q.id] ?? q.reply).trim()}
+                        onClick={() => void handleReplyQuestion(q, "queue")}>确认决定</button>
+                      <button className="oak-ui-btn" disabled={busy} onClick={() => void handleToggleQuestionStatus(q)}>无需处理</button>
+                    </div>
+                  </details>
+                ))}
+                {!sidebar && questionsForMe.length > 3 && <button className="oak-ui-btn" onClick={() => setTab("review")}>
+                  查看全部 {questionsForMe.length} 个问题
+                </button>}
+              </section>}
+              {!sidebar && snapshot.daily.yesterdaySummary.length > 0 && <details className="oak-ui-fold oak-agenda-results" open>
+                <summary>昨日成果</summary>
+                <ul>{snapshot.daily.yesterdaySummary.slice(0, 3).map((line, i) => <li key={i}>{line}</li>)}</ul>
+              </details>}
+              {!sidebar && snapshot.daily.progress.length > 0 && <details className="oak-ui-fold">
+                <summary>当日进展</summary>
+                <ul>{snapshot.daily.progress.map((line, i) => <li key={i}>{line}</li>)}</ul>
+              </details>}
+              {!sidebar && snapshot.vaultExists && <BacklogReview date={selectedDate} busy={busy || loading}
+                onChanged={() => refresh(selectedDate)} />}
+            </section>
+          </>
+        ) : null}
 
+        {/* ==================== TAB 2: ARTICLE REVIEW & WRITING CONVENTIONS ==================== */}
+        {snapshot && tab === "review" ? (
+          <>
+            <details className="oak-ui-fold">
+              <summary>决策台账{openQuestionsCount > 0 ? ' · ' + openQuestionsCount + ' 待回答' : ''}</summary>
             {/* 1. Pending Questions & Decisions Card */}
             <div className="oak-ui-card">
               <div className="oak-ui-card-head">
@@ -2109,7 +1981,7 @@ export function ObsidianPanel({
                   return (
                     <div className="oak-ui-card-desc">
                       {snapshot.collaboration.questions.length === 0
-                        ? "当前没有待你拍板的问题。凌晨复盘或日常任务遇到需要你定夺的分叉时会自动汇总到这里。"
+                        ? "没有待确认的问题。需要跨会话跟进时，可以手动添加。"
                         : questionFilter === "handled"
                           ? "暂无已落地的决策记录。"
                           : "当前待回答及待落地决策已全部清零！可切换到「已落地」或「全部」回顾历史记录。"}
@@ -2274,142 +2146,21 @@ export function ObsidianPanel({
               })()}
             </div>
 
-            {renderCandidateConventionsCard()}
-
-            <div className="oak-ui-card">
-              <div className="oak-ui-card-head">
-                <div className="oak-ui-card-title">
-                  <span>晨间工作台与待办接力</span>
-                  <span className="oak-ui-badge">{snapshot.daily.relPosixPath}</span>
-                </div>
-                <div className="oak-ui-row">
-                  <input
-                    type="date"
-                    className="oak-ui-input"
-                    value={selectedDate}
-                    onChange={(e: ChangeEvent<HTMLInputElement>) => void handleDateChange(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className={`oak-ui-btn oak-ui-btn-sm ${snapshot.daily.highlight ? "oak-ui-btn-primary" : ""}`}
-                    disabled={busy}
-                    onClick={() => void handleToggleHighlight()}
-                    aria-pressed={snapshot.daily.highlight}
-                    title={snapshot.daily.highlight ? "取消重点标记" : "添加重点标记"}
-                  >
-                    {snapshot.daily.highlight ? "★ 已加重点标记" : "☆ 添加重点标记"}
-                  </button>
-                </div>
-              </div>
-
-              {/* Focus inline input */}
-              <div className="oak-ui-row">
-                <span className="oak-ui-label" style={{ minWidth: 62 }}>
-                  今日主线:
-                </span>
-                <input
-                  type="text"
-                  className="oak-ui-input"
-                  style={{ flex: 1, minWidth: 180 }}
-                  placeholder="输入今日核心聚焦（回车或失焦保存）"
-                  value={focusDraft}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) => setFocusDraft(e.target.value)}
-                  onBlur={() => void handleSaveFocus()}
-                  onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-                    if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
-                      e.preventDefault();
-                      void handleSaveFocus();
-                    }
-                  }}
-                />
-              </div>
-
-              {/* Yesterday summary callout */}
-              {snapshot.daily.yesterdaySummary.length > 0 ? (
-                <div className="oak-ui-callout">
-                  <strong style={{ fontSize: 12 }}>昨日完成速览</strong>
-                  {snapshot.daily.yesterdaySummary.map((line, i) => (
-                    <div key={i}>• {line}</div>
-                  ))}
-                </div>
-              ) : null}
-
-              {/* Interactive Todo Checklist */}
-              <div className="oak-ui-todo-list">
-                {snapshot.daily.todos.length === 0 ? (
-                  <div style={{ fontSize: 12, opacity: 0.65, padding: "4px 2px" }}>
-                    当日暂无待办阻塞项，可在下方快速补充或由凌晨复盘自动接力生成。
-                  </div>
-                ) : (
-                  snapshot.daily.todos.map((item) => (
-                    <div key={item.id ?? item.index} className="oak-ui-todo-item">
-                      <input
-                        type="checkbox"
-                        className="oak-ui-todo-check"
-                        checked={item.checked}
-                        disabled={busy}
-                        onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                          void handleToggleTodo(item.index, Boolean(e.target.checked), item.text, item.id)
-                        }
-                      />
-                      <span className={`oak-ui-todo-text ${item.checked ? "oak-ui-todo-done" : ""}`}>
-                        {item.text}
-                      </span>
-                      <button
-                        type="button"
-                        className="oak-ui-chip-del"
-                        disabled={busy}
-                        title="删除该条待办"
-                        onClick={() => void handleRemoveTodo(item.index, item.text, item.id)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* Quick Add Todo */}
-              <div className="oak-ui-row">
-                <input
-                  type="text"
-                  className="oak-ui-input"
-                  style={{ flex: 1, minWidth: 180 }}
-                  placeholder="+ 新增今日待办事项（按 Enter 直接写入当日 Markdown 日记）"
-                  value={newTodoText}
-                  disabled={busy}
-                  onChange={(e: ChangeEvent<HTMLInputElement>) => setNewTodoText(e.target.value)}
-                  onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-                    if (e.key === "Enter" && !e.nativeEvent?.isComposing) {
-                      e.preventDefault();
-                      void handleAddTodo();
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="oak-ui-btn oak-ui-btn-primary oak-ui-btn-sm"
-                  disabled={busy || !newTodoText.trim()}
-                  onClick={() => void handleAddTodo()}
-                >
-                  添加待办
-                </button>
-              </div>
-
-              {/* Progress summary if any */}
-              {snapshot.daily.progress.length > 0 ? (
-                <div style={{ borderTop: "0.5px solid var(--oak-border)", paddingTop: 8 }}>
-                  <div className="oak-ui-label" style={{ marginBottom: 4 }}>
-                    今日已记录进展 ({snapshot.daily.progress.length})
-                  </div>
-                  {snapshot.daily.progress.map((p, idx) => (
-                    <div key={idx} style={{ fontSize: 12, padding: "2px 0" }}>
-                      • {p}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
+            </details>
+            <details className="oak-ui-fold">
+              <summary>日记日历与最近沉淀</summary>
+            <ActivityHeatmap
+              key={snapshot.resolvedVaultPath}
+              activity={snapshot.activityHeatmap ?? []}
+              mode={mode}
+              selectedDate={selectedDate}
+              disabled={loading || busy || !snapshot.vaultExists}
+              onSwitchDay={(date) => { setTab("today"); void refresh(date); }}
+              onCreateDay={(date) => {
+                const dailyDir = snapshot.config.vault.dirs.dailyLogs.replace(/\\/g, "/").replace(/\/+$/, "");
+                void handleOpenInObsidian({ relPosixPath: `${dailyDir}/${date}.md`, ensureDailyDate: date });
+              }}
+            />
 
             {/* Recent Cards & Draft Promotion */}
             <div className="oak-ui-card">
@@ -2475,12 +2226,7 @@ export function ObsidianPanel({
                 </div>
               )}
             </div>
-          </>
-        ) : null}
-
-        {/* ==================== TAB 2: ARTICLE REVIEW & WRITING CONVENTIONS ==================== */}
-        {snapshot && tab === "review" ? (
-          <>
+            </details>
             {/* Top Priority: Candidate Conventions Awaiting Confirmation */}
             {renderCandidateConventionsCard()}
 
@@ -3299,7 +3045,144 @@ export function ObsidianPanel({
         ) : null}
 
         {/* ==================== TAB 3: NIGHTLY SCHEDULE ==================== */}
-        {snapshot && tab === "nightly" ? (
+        {snapshot && tab === "config" ? (
+          <>
+            <div className="oak-ui-nightly-bar">
+              <NightlyReviewBar
+                review={snapshot.nightlyReview}
+                schedule={snapshot.nightlySchedule}
+                time={snapshot.nightlySchedule.time || "03:30"}
+                busy={busy}
+                onEnable={() => void handleSaveSchedule({ active: true })}
+              />
+            </div>
+
+            {(() => {
+              const health = snapshot.vaultHealth ?? {
+                totalNotes: 0,
+                orphans: [],
+                orphanCount: 0,
+                brokenLinks: [],
+                brokenLinkCount: 0,
+                staleDrafts: [],
+                staleDraftCount: 0,
+                score: 100,
+              };
+              const usage = snapshot.usage ?? {
+                total: 0,
+                today: 0,
+                last7: 0,
+                last30: 0,
+                byTool: [],
+                daily: [],
+              };
+              const brokenLinks = health.brokenLinks ?? [];
+              const orphans = health.orphans ?? [];
+              const staleDrafts = health.staleDrafts ?? [];
+              const reviewDue = health.reviewDue ?? [];
+              const reviewDueCount = health.reviewDueCount ?? 0;
+              const hasHealthIssues =
+                health.orphanCount > 0 ||
+                health.brokenLinkCount > 0 ||
+                health.staleDraftCount > 0 ||
+                reviewDueCount > 0;
+              const scoreBadgeClass =
+                health.score >= 85 ? "oak-ui-badge oak-ui-badge-ok" : "oak-ui-badge oak-ui-badge-warn";
+              const topTools = (usage.byTool ?? []).slice(0, 6);
+
+              return (
+                <div className="oak-ui-card">
+                  <div className="oak-ui-card-head">
+                    <div className="oak-ui-card-title">
+                      <span>知识库健康与使用概览</span>
+                      <span className={scoreBadgeClass}>健康分 {health.score}/100</span>
+                    </div>
+                    {hasHealthIssues ? (
+                      <button
+                        type="button"
+                        className="oak-ui-btn oak-ui-btn-sm"
+                        onClick={() => setShowHealthDetails((v) => !v)}
+                      >
+                        {showHealthDetails ? "收起详情" : "查看待处理项"}
+                      </button>
+                    ) : null}
+                  </div>
+
+                  <div className="oak-ui-health-grid">
+                    <div className="oak-ui-health-col">
+                      <div className="oak-ui-stat-label">知识库体检（共 {health.totalNotes} 篇笔记）</div>
+                      <div className="oak-ui-health-metrics">
+                        <span>
+                          孤立笔记 <strong>{health.orphanCount}</strong>
+                        </span>
+                        <span>
+                          断链 <strong>{health.brokenLinkCount}</strong>
+                        </span>
+                        <span>
+                          陈旧草稿 <strong>{health.staleDraftCount}</strong>
+                        </span>
+                        <span>
+                          待复审 <strong>{reviewDueCount}</strong>
+                        </span>
+                      </div>
+                      {showHealthDetails && hasHealthIssues ? (
+                        <div className="oak-ui-health-details">
+                          {brokenLinks.length > 0 ? (
+                            <div>
+                              断链示例：
+                              {brokenLinks
+                                .slice(0, 3)
+                                .map((b) => `${b.source} → [[${b.target}]]`)
+                                .join("；")}
+                            </div>
+                          ) : null}
+                          {orphans.length > 0 ? (
+                            <div>孤立笔记：{orphans.slice(0, 4).join("、")}</div>
+                          ) : null}
+                          {staleDrafts.length > 0 ? (
+                            <div>陈旧草稿（&gt;14天）：{staleDrafts.slice(0, 4).join("、")}</div>
+                          ) : null}
+                          {reviewDue.length > 0 ? (
+                            <div>已转正超 180 天未复核：{reviewDue.slice(0, 4).join("、")}</div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="oak-ui-health-col">
+                      <div className="oak-ui-stat-label">Agent 工具调用统计</div>
+                      <div className="oak-ui-health-metrics">
+                        <span>
+                          今日 <strong>{usage.today}</strong>
+                        </span>
+                        <span>
+                          近 7 天 <strong>{usage.last7}</strong>
+                        </span>
+                        <span>
+                          累计 <strong>{usage.total}</strong>
+                        </span>
+                      </div>
+                      <UsageSparkBars daily={usage.daily ?? []} />
+                      {topTools.length > 0 ? (
+                        <div className="oak-ui-tool-tags">
+                          {topTools.map((t) => (
+                            <span key={t.name} className="oak-ui-tool-tag">
+                              {t.name} ×{t.count}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="oak-ui-stat-label">暂无工具调用记录</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+          </>
+        ) : null}
+        {snapshot && tab === "config" ? (
           <div className="oak-ui-card">
             <div className="oak-ui-card-head">
               <div className="oak-ui-card-title">
@@ -3331,7 +3214,7 @@ export function ObsidianPanel({
             </div>
 
             <div className="oak-ui-card-desc">
-              自动扫描昨日 04:00 至今日 04:00 期间本机与远程 (dsh-remote) 工作区的活跃会话：先消化你在工作台留下的文章修改建议与问题决策，再按《文档编写规范》沉淀新卡片、归纳你强调的写作习惯、汇总需要你今早拍板的问题，最后收尾昨日日记并生成今日晨间待办。若夜间电脑休眠，次日早上唤醒 DSH 时会自动补跑。
+              按项目汇总昨日成果，核对已有任务并处理批注和决策。未完成事项保留在原日记，不自动转入今天。
             </div>
 
             <div className="oak-ui-switch-row" style={{ borderTop: "0.5px solid var(--oak-border)", paddingTop: 10 }}>
@@ -3695,7 +3578,7 @@ export function ObsidianPanel({
               </div>
 
               <div className="oak-ui-card-desc">
-                仅下方已确认启用的规范会实时注入 DSH 全局系统提示词（下一轮对话与凌晨复盘立即生效）。你在此处手动新增的规范直接生效；AI 自动提炼的规则一律先进入「审阅与规范」页的「候选规范」等你确认。
+                仅已确认的规范会注入 DSH。手动新增的规范直接生效；AI 提炼的规则在「知识库」的「候选规范」中等待确认。
               </div>
 
               <div className="oak-ui-note-list">

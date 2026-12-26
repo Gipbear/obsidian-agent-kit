@@ -27,11 +27,16 @@ import {
   appendQuestionTodoToDaily,
   getDailyLogRelPath,
   inspectDailyNote,
+  listDailyBacklog,
+  readPreviousDaySummary,
   removeDailyTodo,
+  reviewDailyBacklog,
   syncQuestionCompletionToDaily,
   toggleDailyTodo,
   updateDailyMeta,
   type DailyNoteSnapshot,
+  type BacklogAction,
+  type BacklogItem,
 } from "../core/daily.js";
 import { formatLocalDate, parseMarkdownNote, patchMarkdownFrontmatter, serializeMarkdownNote } from "../core/markdown.js";
 import { modifyNote } from "../core/modify.js";
@@ -87,9 +92,9 @@ export { rejectUntrustedPanelRequest } from "./panel-guard.js";
 export const OAK_API_PATH = "/api/obsidian-agent-kit";
 
 export const NIGHTLY_SCHEDULE_MARKER = "[OAK-NIGHTLY-REVIEW]";
-export const NIGHTLY_SCHEDULE_TITLE = "每日工作会话复盘与今日待办生成";
+export const NIGHTLY_SCHEDULE_TITLE = "每日工作成果复盘与待办核对";
 export const NIGHTLY_WEEKLY_REPORT_MARKER = "[OAK-SUNDAY-WEEKLY-REPORT]";
-export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review" 执行每日凌晨复盘：改动文件前先调用 oak_conventions（action: "list", checkpointBeforeNightly: true）快照 Vault 手改并读取编写规范；处理已回复决策与待改批注，汇总昨日会话并收尾昨日日记。最后调用 oak_daily_append，仅写入今日待办，不动其他内容，并标记复盘完成、单独提交本轮 Vault 改动。严守终态直述原则。`;
+export const NIGHTLY_SCHEDULE_PROMPT = `${NIGHTLY_SCHEDULE_MARKER} 请加载 skill "nightly-review"：改动前先调用 oak_conventions（action: "list", checkpointBeforeNightly: true）快照手改并读取规范。处理批注和已回复决策；按项目归纳昨日成果，有明确证据才按原日期和 ID 回勾。不要猜测待办、复制旧任务或记录会话内已解决的问题。最后调用 oak_daily_append（nightlyCompleted: true）完成对账、生成昨日速览并单独提交本轮改动。`;
 
 export function buildNightlySchedulePrompt(weeklyReportEnabled: boolean): string {
   if (!weeklyReportEnabled) return NIGHTLY_SCHEDULE_PROMPT;
@@ -602,7 +607,7 @@ function isOakNightlyEntry(entry: Record<string, any>): boolean {
   return (
     prompt.includes(NIGHTLY_SCHEDULE_MARKER) ||
     prompt.includes("oak_sessions_digest") ||
-    title === NIGHTLY_SCHEDULE_TITLE
+    title === NIGHTLY_SCHEDULE_TITLE || title === "每日工作会话复盘与今日待办生成"
   );
 }
 
@@ -1451,6 +1456,9 @@ export async function buildOakPanelSnapshot(
     ]);
     vaultStats = statsBundle.stats;
     daily = dailySnap;
+    if (!daily.yesterdaySummary.length) {
+      daily.yesterdaySummary = await readPreviousDaySummary(config, resolved.backend, daily.date).catch(() => []);
+    }
     collaboration = {
       ...collaboration,
       questions,
@@ -1660,6 +1668,18 @@ export async function dispatchOakPanelAction(
         const scaffolded = scaffoldVaultDirectories(loaded.config, guard, { force, refreshTemplates });
         const snapshot = await buildOakPanelSnapshot(ctx, { configPath: loaded.configPath, date });
         return { status: 200, body: { ok: true, scaffolded, snapshot } };
+      }
+
+      case "dailyBacklog":
+      case "dailyReviewBacklog": {
+        const { config } = loadOrBootstrapConfig(configPath);
+        const guard = new VaultSecurityGuard(config);
+        const { backend } = await resolveBackend(config, guard);
+        if (action === "dailyReviewBacklog") {
+          await reviewDailyBacklog(config, guard, backend, payload.items as BacklogItem[], payload.operation as BacklogAction);
+        }
+        const items = await listDailyBacklog(config, guard, backend, date, { includeDismissed: true });
+        return { status: 200, body: { ok: true, items } };
       }
 
       case "dailyToggleTodo": {

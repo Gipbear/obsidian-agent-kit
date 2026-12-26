@@ -52,9 +52,11 @@ export interface SingleSessionDigest {
   firstActiveAt: string;
   lastActiveAt: string;
   userRequestsCount: number;
-  /** User requests in chronological order (trimmed for conciseness). */
+  /** First request plus the seven most recent ones, in chronological order. */
   userRequests: string[];
-  /** Only the final settled assistant conclusions of this session window (avoids early discarded detours). */
+  /** True when the latest user instruction postdates the assistant's reported results. */
+  endsWithUserRequest: boolean;
+  /** Last two assistant messages, not proof that the latest user request was executed. */
   finalSettledConclusions: string[];
   /** Latest todo snapshot from the session if todo tool was used. */
   todos: SessionTodoDigest;
@@ -71,6 +73,8 @@ export interface CrossWorkspaceSessionsDigest {
   delegatedSessionsCount: number;
   filteredSystemCount: number;
   writingGuidance: string;
+  /** Index of returned sessions only; do not repeat their text in the prompt. */
+  projectGroups: Array<{ workspace: string; sessionIds: string[] }>;
   sessions: SingleSessionDigest[];
 }
 
@@ -126,7 +130,11 @@ function extractTextBlocks(content: unknown): string {
 function truncateClean(text: string, maxChars: number): string {
   const compact = text.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   if (compact.length <= maxChars) return compact;
-  return `${compact.slice(0, maxChars).trimEnd()} …[已截断]`;
+  // Long messages often end with a decision or verification result.
+  const gap = " …[已截断]… ";
+  const available = maxChars - gap.length;
+  const head = Math.floor(available / 2);
+  return compact.slice(0, head).trimEnd() + gap + compact.slice(-(available - head)).trimStart();
 }
 
 function isAutomatedReviewPrompt(text: string): boolean {
@@ -147,14 +155,16 @@ function isDelegatedOrSubAgentMessage(text: string): boolean {
   );
 }
 
-function isSystemReminderOnlyMessage(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return true;
-  if (/^<system-reminder>[\s\S]*<\/system-reminder>$/i.test(trimmed)) return true;
-  if (/^<system-reminder>/i.test(trimmed) && trimmed.replace(/<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gi, "").trim() === "") {
-    return true;
+function groupProjects(sessions: SingleSessionDigest[]): CrossWorkspaceSessionsDigest["projectGroups"] {
+  // Workspace labels can collide across roots. Never merge sessions just because their cwd is missing.
+  const groups = new Map<string, { workspace: string; sessionIds: string[] }>();
+  for (const { cwd, workspace, sessionId } of sessions) {
+    const key = cwd ? `cwd:${cwd.replace(/\\/g, "/").replace(/\/+$/, "")}` : `session:${sessionId}`;
+    const group = groups.get(key) ?? { workspace, sessionIds: [] };
+    group.sessionIds.push(sessionId);
+    groups.set(key, group);
   }
-  return false;
+  return [...groups.values()];
 }
 
 const SESSION_READ_CONCURRENCY = 6;
@@ -225,7 +235,9 @@ export async function buildCrossWorkspaceSessionsDigest(
       return;
     }
 
-    const rawUserMessages: string[] = [];
+    let hasUserMessage = false;
+    let skipAutomatedTurn = false;
+    let endsWithUserRequest = false;
     const userRequests: string[] = [];
     const assistantMessages: string[] = [];
 
@@ -235,36 +247,33 @@ export async function buildCrossWorkspaceSessionsDigest(
         if (ev.data?.source?.form === "instructions") {
           continue;
         }
-        const text = extractTextBlocks(ev.data?.content);
+        const raw = extractTextBlocks(ev.data?.content);
+        if (!raw) continue;
+        hasUserMessage = true;
+        const text = raw.replace(/<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/gi, "").trim();
         if (!text) continue;
-        rawUserMessages.push(text);
-        if (isSystemReminderOnlyMessage(text)) {
-          continue;
+        // Classify before clipping, and keep injected turns out of the recent-request budget.
+        const automated = isAutomatedReviewPrompt(text);
+        skipAutomatedTurn = automated || isDelegatedOrSubAgentMessage(text);
+        if (skipAutomatedTurn) {
+          if (userRequests.length > 0) continue;
+          if (automated) filteredSystemCount += 1;
+          else delegatedSessionsCount += 1;
+          return;
         }
-        userRequests.push(truncateClean(text, 280));
-      } else if (ev.type === "assistant/message") {
+        userRequests.push(text);
+        endsWithUserRequest = true;
+      } else if (ev.type === "assistant/message" && !skipAutomatedTurn) {
         const text = extractTextBlocks(ev.data?.message?.content);
         if (text) {
-          assistantMessages.push(truncateClean(text, 600));
+          assistantMessages.push(text);
+          endsWithUserRequest = false;
         }
       }
     }
 
-    if (rawUserMessages.length === 0) {
-      return;
-    }
     if (userRequests.length === 0) {
-      filteredSystemCount += 1;
-      return;
-    }
-    // Automated nightly review sessions (including reused multi-turn review sessions) are excluded.
-    if (userRequests.every(isAutomatedReviewPrompt) || isAutomatedReviewPrompt(userRequests[0]!)) {
-      filteredSystemCount += 1;
-      return;
-    }
-    // Sub-agent / delegated worker sessions (Agent lead messages or [OAK-DISPATCH]) are counted separately.
-    if (userRequests.every(isDelegatedOrSubAgentMessage) || isDelegatedOrSubAgentMessage(userRequests[0]!)) {
-      delegatedSessionsCount += 1;
+      if (hasUserMessage) filteredSystemCount += 1;
       return;
     }
 
@@ -305,8 +314,7 @@ export async function buildCrossWorkspaceSessionsDigest(
     const lastTime = windowEvents[windowEvents.length - 1]!.time!;
     const cwd = snapshot.session?.cwd ?? rec.header?.cwd;
 
-    // Keep only the last 2 assistant messages as final settled conclusions
-    const finalSettledConclusions = assistantMessages.slice(-2);
+    const requests = userRequests.length > 8 ? [userRequests[0]!, ...userRequests.slice(-7)] : userRequests;
 
     digests.push({
       sessionId,
@@ -316,8 +324,9 @@ export async function buildCrossWorkspaceSessionsDigest(
       firstActiveAt: formatEpochLocalShort(firstTime),
       lastActiveAt: formatEpochLocalShort(lastTime),
       userRequestsCount: userRequests.length,
-      userRequests: userRequests.slice(0, 8),
-      finalSettledConclusions,
+      userRequests: requests.map((text) => truncateClean(text, 280)),
+      endsWithUserRequest,
+      finalSettledConclusions: assistantMessages.slice(-2).map((text) => truncateClean(text, 600)),
       todos: latestTodos,
       _sortTime: lastTime,
     });
@@ -339,7 +348,8 @@ export async function buildCrossWorkspaceSessionsDigest(
     delegatedSessionsCount,
     filteredSystemCount,
     writingGuidance:
-      "写作铁律：只以每个会话最终敲定落地的结论 (finalSettledConclusions) 为准。当天对话中途推翻的初版方案或当场修掉的临时小错，禁止当作架构演进写成『相比之前方案一改进为方案二』；日记最多在『踩坑与方案转向』简记一句取舍，正式卡片或文档只直述最终定稿。",
+      "先核对 userRequests 末尾拍板与 finalSettledConclusions 的执行证据；endsWithUserRequest 为真时旧回复不能证明末轮已执行。按 projectGroups 合并同项目，一项目一句成果，终态直述。会话 todos 仅作线索，不转待办；有明确完成证据才按候选原 date 和 id 回勾。",
+    projectGroups: groupProjects(top),
     sessions: top,
   };
 }

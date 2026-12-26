@@ -46,6 +46,7 @@ export interface DailyTodoMeta {
   id?: string;
   source?: string;
   origin?: DailyTodoOrigin;
+  disposition?: "followup" | "dismissed";
   doneAt?: string;
   doneBy?: string;
 }
@@ -86,6 +87,7 @@ export interface DailyReconcileSummary {
   carriedOverCount: number;
   skippedDuplicateCount: number;
   aiSuggestedCount: number;
+  ignoredSuggestionCount: number;
 }
 
 export interface DailyQuestionSyncResult {
@@ -113,7 +115,7 @@ export interface DailyAppendInput {
   strictStyle?: boolean;
   /** Prepare the morning note without rewriting any existing sections or metadata. */
   todosOnly?: boolean;
-  /** Optional explicit source date for deterministic morning rollover (defaults to previous calendar day when todosOnly). */
+  /** 兼容旧参数：只指定对账日期，不再复制任务。 */
   rolloverFromDate?: string;
 }
 
@@ -131,16 +133,14 @@ export interface DailyAppendResult {
   styleWarnings: string[];
 }
 
-export interface DailyTodoItem {
+export interface DailyTodoItem extends DailyTodoMeta {
   index: number;
   text: string;
   checked: boolean;
-  id?: string;
-  source?: string;
-  origin?: DailyTodoOrigin;
-  doneAt?: string;
-  doneBy?: string;
 }
+
+export type BacklogItem = DailyTodoItem & { date: string };
+export type BacklogAction = "done" | "followup" | "dismissed" | "restore";
 
 export interface DailyNoteSnapshot {
   date: string;
@@ -166,11 +166,9 @@ const DAILY_PLACEHOLDERS = new Set([
 
 const VALID_ORIGINS = new Set<DailyTodoOrigin>(["manual", "session", "question", "carryover", "ai-suggested"]);
 const TODO_META_RE = /\s*<!--\s*([^>]+?)\s*-->$/;
-const TODO_ID_RE = /^T-\d{8}-\d{2,}$/;
 const EXPLICIT_REF_RE = /\b((?:Q|F)-\d{8}-\d{2,})\b/g;
 const EXACT_REF_RE = /^(?:T|Q|F)-\d{8}-\d{2,}$/;
 const TODO_TAG_PREFIX_RE = /^(?:\[(?:昨日遗留|今日顺延|待确认|AI建议|AI 建议)\]\s*)+/i;
-const FAKE_CARRYOVER_PREFIX_RE = /^(?:\[(?:昨日遗留|今日顺延)\]\s*)+/i;
 
 function nowReadableTimestamp(now = new Date()): string {
   const y = now.getFullYear();
@@ -209,6 +207,8 @@ export function parseTodoMeta(rawText: string): { text: string; meta: DailyTodoM
     } else if (part.startsWith("origin:")) {
       const v = part.slice("origin:".length).trim() as DailyTodoOrigin;
       if (VALID_ORIGINS.has(v)) meta.origin = v;
+    } else if (part === "state:followup" || part === "state:dismissed") {
+      meta.disposition = part === "state:followup" ? "followup" : "dismissed";
     } else if (part.startsWith("done:")) {
       const v = part.slice("done:".length).trim();
       if (v) meta.doneAt = v;
@@ -225,6 +225,7 @@ function renderTodoMeta(meta: DailyTodoMeta): string {
   if (meta.id) parts.push(`id:${sanitizeMetaValue(meta.id)}`);
   if (meta.source) parts.push(`src:${sanitizeMetaValue(meta.source)}`);
   if (meta.origin) parts.push(`origin:${meta.origin}`);
+  if (meta.disposition) parts.push(`state:${meta.disposition}`);
   if (meta.doneAt) parts.push(`done:${sanitizeMetaValue(meta.doneAt)}`);
   if (meta.doneBy) parts.push(`by:${sanitizeMetaValue(meta.doneBy)}`);
   return parts.length > 0 ? ` <!-- ${parts.join(" | ")} -->` : "";
@@ -237,6 +238,13 @@ function extractExplicitRefIds(text: string): string[] {
     if (!found.includes(m[1]!)) found.push(m[1]!);
   }
   return found;
+}
+
+// 拍板只结束「待确认」，不能顺便勾掉由这次决策产生的执行任务。
+function matchesReference(item: ParsedDocTodo, ref: string): boolean {
+  if (item.meta.id === ref) return true;
+  if (!EXACT_REF_RE.test(ref) || item.meta.source === `decision:${ref}`) return false;
+  return item.meta.source === ref || item.explicitRefs.includes(ref);
 }
 
 function normalizeTodoForDedup(text: string): string {
@@ -708,6 +716,7 @@ class DailyDoc {
 
   /** 将指定行勾选为已完成，并写入完成时间与来源（幂等：已勾选行绝不改写）。 */
   private markTodoLineDone(item: ParsedDocTodo, doneAt: string, doneBy?: string): boolean {
+    if (item.meta.disposition === "dismissed") return false;
     const rawLine = this.lines[item.lineIndex]!;
     if (!/^\s*[-*+]\s+\[ \]\s+/.test(rawLine)) return false;
     const eol = rawLine.match(/\r?\n$/)?.[0] ?? "";
@@ -749,12 +758,7 @@ class DailyDoc {
     for (const rawId of options.doneIds ?? []) {
       const ref = rawId.trim();
       if (!ref) continue;
-      const matches = items.filter(
-        (item) =>
-          item.meta.id === ref ||
-          item.meta.source === ref ||
-          (EXACT_REF_RE.test(ref) && item.explicitRefs.includes(ref))
-      );
+      const matches = items.filter((item) => matchesReference(item, ref));
       if (matches.length === 0) {
         unmatchedDone.push({ query: ref, reason: "not_found" });
         continue;
@@ -796,9 +800,7 @@ class DailyDoc {
 
       // If caller passed a T-/Q-/F- exact ref inside doneMatches, handle deterministically.
       if (EXACT_REF_RE.test(kw)) {
-        const refMatches = items.filter(
-          (item) => item.meta.id === kw || item.meta.source === kw || item.explicitRefs.includes(kw)
-        );
+        const refMatches = items.filter((item) => matchesReference(item, kw));
         if (refMatches.length === 0) {
           unmatchedDone.push({ query: kw, reason: "not_found" });
           continue;
@@ -901,6 +903,25 @@ class DailyDoc {
     }
   }
 
+  /** 不删除历史，不把放弃伪装成已完成。仅编辑本插件的状态尾注。 */
+  public setDisposition(item: ParsedDocTodo, state?: DailyTodoMeta["disposition"]): void {
+    const raw = this.lines[item.lineIndex]!;
+    const eol = raw.match(/\r?\n$/)?.[0] ?? "";
+    const line = lineText(raw);
+    const comment = TODO_META_RE.exec(line);
+    const parts = comment?.[1]?.split("|").map((p) => p.trim())
+      .filter((p) => p && p !== "state:followup" && p !== "state:dismissed") ?? [];
+    if (state) parts.push(`state:${state}`);
+    const body = comment ? line.slice(0, comment.index) : line;
+    this.lines[item.lineIndex] = `${body}${parts.length ? ` <!-- ${parts.join(" | ")} -->` : ""}${eol}`;
+  }
+
+  public dismissConfirmation(ref: string): void {
+    for (const item of this.todoItems()) {
+      if (!item.checked && matchesReference(item, ref)) this.setDisposition(item, "dismissed");
+    }
+  }
+
   /** 删除一条待办及其缩进更深的子行。 */
   public removeTodo(lineIndex: number): void {
     const indent = /^\s*/.exec(lineText(this.lines[lineIndex]!))![0].length;
@@ -916,15 +937,8 @@ class DailyDoc {
 
 function buildFreshDailySkeleton(date: string, focus: string, highlight: boolean): string {
   return serializeMarkdownNote(
-    { date, type: "daily-log", focus, highlight, tags: ["daily"] },
-    [
-      `# ${date} 工作日记`,
-      `${GOAL_HEADING}\n\n- ${focus}`,
-      `${DAILY_SECTIONS.todos}\n\n- [ ] 暂无待办阻塞项`,
-      `${DAILY_SECTIONS.progress}\n\n- 暂无记录`,
-      `${DAILY_SECTIONS.insights}\n\n- 暂无踩坑或方案转向记录`,
-      `${DAILY_SECTIONS.memos}\n\n- 暂无会议拍板备忘`,
-    ].join("\n\n")
+    { date, type: "daily-log", ...(focus ? { focus } : {}), highlight, tags: ["daily"] },
+    `# ${date} 工作日记` + (focus ? `\n\n${GOAL_HEADING}\n\n- ${focus}` : "")
   );
 }
 
@@ -962,7 +976,7 @@ function mergeDailyDocument(
   highlight: boolean;
 } {
   const requestedFocus = input.focus?.trim();
-  const base = raw ?? buildFreshDailySkeleton(date, requestedFocus || DEFAULT_FOCUS, Boolean(input.highlight));
+  const base = raw ?? buildFreshDailySkeleton(date, requestedFocus || "", Boolean(input.highlight));
   const { frontmatter: fm, broken } = readFrontmatterSafe(base);
   const fmFocus = typeof fm.focus === "string" && fm.focus.trim() ? fm.focus.trim() : undefined;
 
@@ -971,24 +985,24 @@ function mergeDailyDocument(
 
   const doc = new DailyDoc(base);
   const bodyGoal = raw === undefined ? undefined : doc.goalText();
-  const focus = requestedFocus || bodyGoal || fmFocus || DEFAULT_FOCUS;
+  const focus = requestedFocus || bodyGoal || fmFocus;
 
   if (raw !== undefined) {
     if (requestedFocus) {
       doc.setGoal(requestedFocus);
-    } else if (!doc.section("goal") || (!bodyGoal && focus !== DEFAULT_FOCUS)) {
+    } else if (!bodyGoal && focus && !FOCUS_PLACEHOLDERS.has(focus)) {
       doc.setGoal(focus);
     }
     doc.normalizeHeadings();
   }
 
   doc.mergeYesterdayCallout(input.yesterdayDate, input.yesterdaySummary);
+  const addedTodos = doc.appendTodosDetailed(date, collectIncomingTodos(input));
   const checkResult = doc.checkOffTodosDetailed({
     doneIds: input.doneIds,
     doneMatches: input.doneMatches,
     doneBy: input.doneBy,
   });
-  const addedTodos = doc.appendTodosDetailed(date, collectIncomingTodos(input));
   if (input.consolidateProgress && input.consolidateProgress.length > 0) {
     doc.replaceItems("progress", input.consolidateProgress, formatBullet);
   }
@@ -1001,7 +1015,7 @@ function mergeDailyDocument(
     markdown = patchMarkdownFrontmatter(markdown, {
       ...(fm.date === undefined ? { date } : {}),
       ...(fm.type === undefined ? { type: "daily-log" } : {}),
-      ...(fm.focus !== focus ? { focus } : {}),
+      ...(focus && fm.focus !== focus ? { focus } : {}),
       ...(fm.highlight !== mergedHighlight ? { highlight: mergedHighlight } : {}),
       ...(fm.tags === undefined ? { tags: ["daily"] } : {}),
     });
@@ -1016,165 +1030,7 @@ function mergeDailyDocument(
   };
 }
 
-function prepareMorningNote(
-  date: string,
-  raw: string | undefined,
-  inputs: DailyTodoInput[],
-  options?: { yesterdayDate?: string; yesterdaySummary?: string[] }
-): { markdown: string; addedTodos: DailyTodoAddedItem[] } {
-  const existingTodos = raw !== undefined ? new DailyDoc(raw).todoItems() : [];
-  const usedIds = new Set<string>(existingTodos.map((i) => i.meta.id).filter((id): id is string => Boolean(id)));
-  const existingById = new Map<string, ParsedDocTodo>();
-  const existingByExplicitSrc = new Map<string, ParsedDocTodo>();
-  const existingByNorm = new Map<string, ParsedDocTodo>();
-
-  for (const item of existingTodos) {
-    if (item.meta.id) existingById.set(item.meta.id, item);
-    if (item.meta.source && EXACT_REF_RE.test(item.meta.source)) {
-      existingByExplicitSrc.set(item.meta.source, item);
-    }
-    for (const ref of item.explicitRefs) {
-      if (!existingByExplicitSrc.has(ref)) existingByExplicitSrc.set(ref, item);
-    }
-    const norm = normalizeTodoForDedup(item.text);
-    if (norm && !existingByNorm.has(norm)) existingByNorm.set(norm, item);
-  }
-
-  const freshLines: string[] = [];
-  const addedTodos: DailyTodoAddedItem[] = [];
-
-  for (const rawInput of inputs) {
-    const { text: parsedText, meta: inlineMeta } = parseTodoMeta(cleanTodoBody(rawInput.text));
-    if (!parsedText) continue;
-
-    const explicitRefs = extractExplicitRefIds(parsedText);
-    const source = rawInput.source?.trim() || inlineMeta.source || explicitRefs[0];
-    const origin = rawInput.origin ?? inlineMeta.origin;
-    const requestedId = rawInput.id?.trim() || inlineMeta.id;
-    const norm = normalizeTodoForDedup(parsedText);
-
-    const dup =
-      (requestedId ? existingById.get(requestedId) : undefined) ??
-      (source && EXACT_REF_RE.test(source) ? existingByExplicitSrc.get(source) : undefined) ??
-      (norm ? existingByNorm.get(norm) : undefined);
-
-    if (dup) {
-      addedTodos.push({
-        id: dup.meta.id ?? requestedId ?? "",
-        text: dup.text,
-        ...(dup.meta.source ? { source: dup.meta.source } : {}),
-        ...(dup.meta.origin ? { origin: dup.meta.origin } : {}),
-        deduplicated: true,
-      });
-      continue;
-    }
-
-    const id = requestedId && !usedIds.has(requestedId) ? requestedId : allocateNextTodoId(date, usedIds);
-    usedIds.add(id);
-    const meta: DailyTodoMeta = {
-      id,
-      ...(source ? { source } : {}),
-      ...(origin ? { origin } : {}),
-    };
-
-    const synthetic: ParsedDocTodo = { lineIndex: -1, text: parsedText, checked: false, meta, explicitRefs };
-    existingById.set(id, synthetic);
-    if (source && EXACT_REF_RE.test(source)) existingByExplicitSrc.set(source, synthetic);
-    for (const ref of explicitRefs) {
-      if (!existingByExplicitSrc.has(ref)) existingByExplicitSrc.set(ref, synthetic);
-    }
-    if (norm) existingByNorm.set(norm, synthetic);
-
-    freshLines.push(formatTodoLine(parsedText, meta, false));
-    addedTodos.push({
-      id,
-      text: parsedText,
-      ...(source ? { source } : {}),
-      ...(origin ? { origin } : {}),
-    });
-  }
-
-  if (raw === undefined) {
-    const yesterdayCallout =
-      options?.yesterdaySummary && options.yesterdaySummary.length > 0
-        ? buildYesterdayCallout([], options.yesterdayDate, options.yesterdaySummary)
-        : undefined;
-    return {
-      markdown: serializeMarkdownNote(
-        { date, type: "daily-log", highlight: false, tags: ["daily"] },
-        [
-          `# ${date} 工作日记`,
-          ...(yesterdayCallout && yesterdayCallout.length > 0 ? [yesterdayCallout.join("\n")] : []),
-          GOAL_HEADING,
-          [DAILY_SECTIONS.todos, ...freshLines].join("\n"),
-          DAILY_SECTIONS.progress,
-          DAILY_SECTIONS.insights,
-          DAILY_SECTIONS.memos,
-        ].join("\n\n")
-      ),
-      addedTodos,
-    };
-  }
-  if (freshLines.length === 0) return { markdown: raw, addedTodos };
-
-  // Splice into the original Markdown instead of serializing it: custom sections,
-  // callouts, spacing and even YAML comments must survive byte for byte.
-  const lines = raw.split(/(?<=\n)/);
-  const eol = raw.match(/\r?\n/)?.[0] ?? "\n";
-  const yamlEnd = /^\uFEFF?---\s*$/.test(lines[0] ?? "")
-    ? lines.findIndex((line, i) => i > 0 && /^(?:---|\.\.\.)\s*$/.test(line))
-    : -1;
-  let sectionStart = -1;
-  let sectionEnd = lines.length;
-  let fence: { marker: string; index: number } | undefined;
-  for (let i = yamlEnd + 1; i < lines.length; i++) {
-    const line = lines[i]!.replace(/\r?\n$/, "");
-    const fenceLine = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      if (fenceLine && fenceLine[1]![0] === fence.marker[0] &&
-          fenceLine[1]!.length >= fence.marker.length && !fenceLine[2]!.trim()) {
-        fence = undefined;
-      }
-      continue;
-    }
-    if (fenceLine) {
-      fence = { marker: fenceLine[1]!, index: i };
-      continue;
-    }
-    const heading = /^ {0,3}(#{1,2})\s+(\S.*)$/.exec(line.replace(/^\uFEFF/, ""));
-    if (heading) {
-      if (sectionStart !== -1) {
-        sectionEnd = i;
-        break;
-      }
-      if (heading[1] === "##" && classifySection(heading[2]!) === "todos") sectionStart = i;
-      continue;
-    }
-  }
-
-  let insertAt = fence?.index ?? sectionEnd;
-  while (insertAt > (sectionStart === -1 ? yamlEnd + 1 : sectionStart + 1) &&
-         !lines[insertAt - 1]!.trim()) {
-    insertAt--;
-  }
-  const before = lines.slice(0, insertAt).join("");
-  const after = lines.slice(insertAt).join("");
-  const section = sectionStart === -1 ? `${DAILY_SECTIONS.todos}${eol}${eol}` : "";
-  const separator = !before || before.endsWith("\n") ? "" : eol;
-  const headingGap = section && before && !/\n[ \t]*\r?\n$/.test(before) ? eol : "";
-  return {
-    markdown: `${before}${separator}${headingGap}${section}${freshLines.join(eol)}${eol}${after}`,
-    addedTodos,
-  };
-}
-
-/**
- * 凌晨复盘确定性对账与跨天滚转：
- * 1. 先按 Pending_Questions.md 中已解决的 Q-xxx 补勾昨日未勾待办（不改写用户已手勾或编辑的行）；
- * 2. 只承接昨日仍未完成的真实待办，保留原文、稳定 ID 与来源；
- * 3. AI 新传入的待办与滚转项去重，非滚转的新建议剥离冒用的 [昨日遗留]/[今日顺延] 并单独标识 [AI建议]。
- */
-function extractDeterministicYesterdaySummary(yesterdayDoc: DailyDoc, maxItems = 5): string[] {
+function extractDeterministicYesterdaySummary(yesterdayDoc: DailyDoc, maxItems = 3): string[] {
   const results: string[] = [];
   const seen = new Set<string>();
 
@@ -1192,40 +1048,54 @@ function extractDeterministicYesterdaySummary(yesterdayDoc: DailyDoc, maxItems =
     results.push(cleaned.length > 100 ? `${cleaned.slice(0, 99)}…` : cleaned);
   };
 
-  // 1. 优先提取昨日「今日进展」中的最终结果条目
+  // 同一项目优先最后一条结果，避免当天的多次增量记录占满速览；保留原日记全文。
   const progressSection = yesterdayDoc.section("progress");
   if (progressSection) {
+    const outcomes = new Map<string | number, string>();
     for (const line of yesterdayDoc.bodyLines(progressSection)) {
-      const m = /^\s*[-*+]\s+(.+)$/.exec(line.text);
-      if (m?.[1]) pushSummary(m[1]);
+      if (line.fenced) continue;
+      const text = /^[-*+]\s+(.+)$/.exec(line.text)?.[1];
+      if (!text || /^\[[ xX]\]\s/.test(text)) continue;
+      const project = /^\[([^\[\]]+)\]\s+/.exec(text)?.[1];
+      outcomes.set(project ?? line.index, text);
     }
+    for (const outcome of outcomes.values()) pushSummary(outcome);
   }
 
   // 2. 补充昨日已勾选 [x] 的完成待办
   for (const item of yesterdayDoc.todoItems()) {
-    if (item.checked) pushSummary(item.text);
+    if (item.checked && !isSuggested(item.text, item.meta)) pushSummary(item.text);
   }
 
   return results;
 }
 
-async function reconcileAndBuildMorningTodos(
+/** 即使今天已手写日记或尚未运行复盘，面板也能只读展示昨日成果。 */
+export async function readPreviousDaySummary(
+  config: ObsidianKitConfig,
+  backend: ObsidianBackend,
+  date: string
+): Promise<string[]> {
+  const path = getDailyLogRelPath(config, previousCalendarDate(date));
+  return await backend.exists(path) ? extractDeterministicYesterdaySummary(new DailyDoc(await backend.readNote(path))) : [];
+}
+
+async function reconcileMorning(
   config: ObsidianKitConfig,
   guard: VaultSecurityGuard,
   backend: ObsidianBackend,
-  targetDate: string,
   yesterdayDate: string,
-  aiInputs: DailyTodoInput[]
-): Promise<{ todos: DailyTodoInput[]; yesterdaySummary: string[]; summary: DailyReconcileSummary }> {
+  ignoredSuggestionCount: number
+): Promise<{ yesterdaySummary: string[]; summary: DailyReconcileSummary }> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(yesterdayDate)) throw new Error("无效的对账日期");
   const reconciledDone: DailyReconcileSummary["reconciledDone"] = [];
-  const carriedOver: DailyTodoInput[] = [];
   let yesterdaySummary: string[] = [];
   const yesterdayRel = getDailyLogRelPath(config, yesterdayDate);
   let yesterdayExists = false;
 
   if (await backend.exists(yesterdayRel)) {
     yesterdayExists = true;
-    // Step 1: Reconcile decided/closed questions against yesterday's unchecked todos
+    // 只处理有明确台账依据的确认项。
     let resolvedQuestions: OakQuestionItem[] = [];
     try {
       const allQuestions = await listQuestions(config, guard, backend);
@@ -1237,20 +1107,26 @@ async function reconcileAndBuildMorningTodos(
     }
 
     if (resolvedQuestions.length > 0) {
+      guard.assertCanWrite(yesterdayRel);
       const resolvedById = new Map(resolvedQuestions.map((q) => [q.id, q]));
       await modifyNote(backend, yesterdayRel, (raw) => {
         if (raw === undefined) return { content: undefined, result: undefined };
         const doc = new DailyDoc(raw);
         let changed = false;
         for (const item of doc.todoItems()) {
-          if (item.checked) continue;
+          if (item.checked || item.meta.disposition === "dismissed") continue;
           const refs = new Set<string>([
             ...(item.meta.source && EXACT_REF_RE.test(item.meta.source) ? [item.meta.source] : []),
             ...item.explicitRefs,
           ]);
           for (const ref of refs) {
             const q = resolvedById.get(ref);
-            if (!q) continue;
+            if (!q || !matchesReference(item, ref)) continue;
+            if (q.status === "dropped") {
+              doc.setDisposition(item, "dismissed");
+              changed = true;
+              break;
+            }
             const doneAt = q.resolvedAt || nowReadableTimestamp();
             const res = doc.checkOffTodosDetailed({
               doneIds: [ref],
@@ -1279,81 +1155,19 @@ async function reconcileAndBuildMorningTodos(
       });
     }
 
-    // Step 2: Deterministically carry over remaining unchecked todos from yesterday & extract summary
-    const yesterdayRaw = await backend.readNote(yesterdayRel);
-    const yesterdayDoc = new DailyDoc(yesterdayRaw);
-    yesterdaySummary = extractDeterministicYesterdaySummary(yesterdayDoc);
-    const yesterdayItems = yesterdayDoc.todoItems();
-    const usedYesterdayIds = new Set<string>(
-      yesterdayItems.map((i) => i.meta.id).filter((id): id is string => Boolean(id))
-    );
-    for (const item of yesterdayItems) {
-      if (item.checked) continue;
-      let id = item.meta.id;
-      if (!id) {
-        id = allocateNextTodoId(yesterdayDate, usedYesterdayIds);
-        usedYesterdayIds.add(id);
-      }
-      carriedOver.push({
-        id,
-        text: item.text,
-        ...(item.meta.source ? { source: item.meta.source } : {}),
-        origin: "carryover",
-      });
-    }
-  }
-
-  // Step 3: Deduplicate AI-provided todos against carried-over items and tag new AI suggestions
-  const carriedIds = new Set(carriedOver.map((t) => t.id).filter((id): id is string => Boolean(id)));
-  const carriedSrcs = new Set(
-    carriedOver
-      .flatMap((t) => [t.source, ...extractExplicitRefIds(t.text)])
-      .filter((s): s is string => Boolean(s && EXACT_REF_RE.test(s)))
-  );
-  const carriedNorms = new Set(carriedOver.map((t) => normalizeTodoForDedup(t.text)).filter(Boolean));
-
-  const aiSuggestions: DailyTodoInput[] = [];
-  let skippedDuplicateCount = 0;
-
-  for (const rawItem of aiInputs) {
-    const { text: parsedText, meta: inlineMeta } = parseTodoMeta(cleanTodoBody(rawItem.text));
-    if (!parsedText) continue;
-
-    const id = rawItem.id?.trim() || inlineMeta.id;
-    const refs = extractExplicitRefIds(parsedText);
-    const source = rawItem.source?.trim() || inlineMeta.source || refs[0];
-    const norm = normalizeTodoForDedup(parsedText);
-
-    if (
-      (id && carriedIds.has(id)) ||
-      (source && carriedSrcs.has(source)) ||
-      refs.some((r) => carriedSrcs.has(r)) ||
-      (norm && carriedNorms.has(norm))
-    ) {
-      skippedDuplicateCount += 1;
-      continue;
-    }
-
-    // Strip misleading [昨日遗留]/[今日顺延] prefixes from AI-originated suggestions and label them independently.
-    const strippedFake = parsedText.replace(FAKE_CARRYOVER_PREFIX_RE, "").trim();
-    const labeledText = /^\[AI\s*建议\]/i.test(strippedFake) ? strippedFake : `[AI建议] ${strippedFake}`;
-    aiSuggestions.push({
-      ...(id ? { id } : {}),
-      text: labeledText,
-      source: source ?? "nightly-ai",
-      origin: "ai-suggested",
-    });
+    yesterdaySummary = extractDeterministicYesterdaySummary(new DailyDoc(await backend.readNote(yesterdayRel)));
   }
 
   return {
-    todos: [...carriedOver, ...aiSuggestions],
     yesterdaySummary,
     summary: {
       ...(yesterdayExists ? { reconciledDate: yesterdayDate } : {}),
       reconciledDone,
-      carriedOverCount: carriedOver.length,
-      skippedDuplicateCount,
-      aiSuggestedCount: aiSuggestions.length,
+      // 保留旧调用方依赖的计数字段。
+      carriedOverCount: 0,
+      skippedDuplicateCount: 0,
+      aiSuggestedCount: 0,
+      ignoredSuggestionCount,
     },
   };
 }
@@ -1373,22 +1187,13 @@ export async function appendDailyLog(
   // 即使内容没有变化也要先过一遍写权限检查（只读区 / 隐私区照常拦截）
   const location = guard.assertCanWrite(relPosixPath);
 
-  let morningTodos: DailyTodoInput[] | undefined;
   let morningYesterdayDate: string | undefined;
   let morningYesterdaySummary: string[] | undefined;
   let reconcileSummary: DailyReconcileSummary | undefined;
   if (input.todosOnly) {
     const yesterdayDate = input.rolloverFromDate ?? input.yesterdayDate ?? previousCalendarDate(date, 1);
     morningYesterdayDate = yesterdayDate;
-    const prepared = await reconcileAndBuildMorningTodos(
-      config,
-      guard,
-      backend,
-      date,
-      yesterdayDate,
-      collectIncomingTodos(input)
-    );
-    morningTodos = prepared.todos;
+    const prepared = await reconcileMorning(config, guard, backend, yesterdayDate, collectIncomingTodos(input).length);
     morningYesterdaySummary =
       input.yesterdaySummary && input.yesterdaySummary.length > 0
         ? input.yesterdaySummary
@@ -1399,28 +1204,22 @@ export async function appendDailyLog(
   // 读-改-写期间如果 Obsidian / 面板改动了同一篇日记，modifyNote 会基于最新内容重算，不覆盖对方的改动。
   const outcome = await modifyNote(backend, relPosixPath, (raw) => {
     if (input.todosOnly) {
-      const prepared = prepareMorningNote(date, raw, morningTodos ?? [], {
-        yesterdayDate: morningYesterdayDate,
-        yesterdaySummary: morningYesterdaySummary,
-      });
-      let highlight = false;
-      try {
-        highlight = raw !== undefined && Boolean(parseMarkdownNote(raw).frontmatter.highlight);
-      } catch {
-        // An existing malformed metadata block can still be preserved as-is.
-      }
-      const inspection = guard.assertContentSafeForWrite(prepared.markdown, {
+      // 不改写已有晨记；待跟进事项在原日记处理，不复制到今天。
+      const doc = new DailyDoc(raw ?? buildFreshDailySkeleton(date, "", false));
+      if (raw === undefined) doc.mergeYesterdayCallout(morningYesterdayDate, morningYesterdaySummary);
+      const markdown = doc.toString();
+      const inspection = guard.assertContentSafeForWrite(markdown, {
         strictStyle: input.strictStyle,
         allowProcessNotes: true,
       });
       return {
-        content: prepared.markdown === raw ? undefined : prepared.markdown,
+        content: markdown === raw ? undefined : markdown,
         result: {
           checkedOffCount: 0,
           checkedOff: [] as DailyTodoCheckedOffItem[],
           unmatchedDone: [] as DailyTodoUnmatchedItem[],
-          addedTodos: prepared.addedTodos,
-          highlight,
+          addedTodos: [] as DailyTodoAddedItem[],
+          highlight: Boolean(readFrontmatterSafe(raw).frontmatter.highlight),
           styleWarnings: inspection.matchedForbiddenPhrases,
         },
       };
@@ -1493,6 +1292,12 @@ export async function syncQuestionCompletionToDaily(
       const outcome = await modifyNote(backend, relPosixPath, (raw) => {
         if (raw === undefined) return { content: undefined, result: [] as DailyTodoCheckedOffItem[] };
         const doc = new DailyDoc(raw);
+        if (question.status === "dropped") {
+          doc.dismissConfirmation(question.id);
+          const next = doc.toString();
+          if (next !== raw) guard.assertContentSafeForWrite(next, { allowProcessNotes: true });
+          return { content: next === raw ? undefined : next, result: [] as DailyTodoCheckedOffItem[] };
+        }
         const res = doc.checkOffTodosDetailed({
           doneIds: [question.id],
           doneBy: question.id,
@@ -1520,7 +1325,7 @@ export async function syncQuestionCompletionToDaily(
   }
 
   const addedTodos: DailyQuestionSyncResult["addedTodos"] = [];
-  const cleanActions = (options.actionItems ?? []).map((a) => a.trim()).filter(Boolean);
+  const cleanActions = question.status === "dropped" ? [] : (options.actionItems ?? []).map((a) => a.trim()).filter(Boolean);
   if (cleanActions.length > 0) {
     const appended = await appendDailyLog(config, guard, backend, {
       date: todayDate,
@@ -1621,23 +1426,90 @@ export async function inspectDailyNote(
     date,
     relPosixPath,
     exists: true,
-    focus: doc.goalText() ?? (typeof frontmatter.focus === "string" ? frontmatter.focus : ""),
+    focus: doc.goalText() ?? (typeof frontmatter.focus === "string" && !FOCUS_PLACEHOLDERS.has(frontmatter.focus) ? frontmatter.focus : ""),
     highlight: Boolean(frontmatter.highlight),
     yesterdaySummary,
     todos: doc.todoItems().map((item, index) => ({
       index,
       text: item.text,
       checked: item.checked,
-      ...(item.meta.id ? { id: item.meta.id } : {}),
-      ...(item.meta.source ? { source: item.meta.source } : {}),
-      ...(item.meta.origin ? { origin: item.meta.origin } : {}),
-      ...(item.meta.doneAt ? { doneAt: item.meta.doneAt } : {}),
-      ...(item.meta.doneBy ? { doneBy: item.meta.doneBy } : {}),
+      ...item.meta,
+      ...(isSuggested(item.text, item.meta) ? { origin: "ai-suggested" as const } : {}),
     })),
     progress: cleanList("progress"),
     insights: cleanList("insights"),
     memos: cleanList("memos"),
   };
+}
+
+function isSuggested(text: string, meta: DailyTodoMeta): boolean {
+  return meta.origin === "ai-suggested" || meta.source === "nightly-ai" ||
+    /^(?:\[(?:昨日遗留|今日顺延)\]\s*)*\[AI\s*建议\]/i.test(text);
+}
+
+/** 按需读取近 30 天。旧版滚转的多个副本以最近一份为准，已关闭的 ID 不再冒出来。 */
+export async function listDailyBacklog(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  date = formatLocalDate(),
+  { includeDismissed = false, days = 30 }: { includeDismissed?: boolean; days?: number } = {}
+): Promise<BacklogItem[]> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error("无效的日记日期");
+  const seen = new Set<string>();
+  const result: BacklogItem[] = [];
+  for (let offset = 0; offset < Math.min(days, 30); offset++) {
+    const day = previousCalendarDate(date, offset);
+    const rel = getDailyLogRelPath(config, day);
+    guard.assertCanRead(rel);
+    if (!(await backend.exists(rel))) continue;
+    const doc = new DailyDoc(await backend.readNote(rel));
+    for (const [index, item] of doc.todoItems().entries()) {
+      const { meta, text, checked } = item;
+      if (meta.id && seen.has(meta.id)) continue;
+      if (meta.id) seen.add(meta.id);
+      if (checked || isSuggested(text, meta) || (!includeDismissed && meta.disposition === "dismissed")) continue;
+      if (!/^\s*[-*+]\s+\[ \]\s+/.test(doc.lines[item.lineIndex]!)) continue;
+      result.push({ date: day, index, text, checked, ...meta });
+    }
+  }
+  return result;
+}
+
+/** 一篇日记一次写入；同一批逐行校验原文、ID 和状态，避免误改手写内容。 */
+export async function reviewDailyBacklog(
+  config: ObsidianKitConfig,
+  guard: VaultSecurityGuard,
+  backend: ObsidianBackend,
+  items: BacklogItem[],
+  action: BacklogAction
+): Promise<void> {
+  if (!["done", "followup", "dismissed", "restore"].includes(action) ||
+      !Array.isArray(items) || !items.length || items.length > 100) throw new Error("无效的批量操作（每次 1–100 项）");
+  const groups = new Map<string, BacklogItem[]>();
+  for (const item of items) {
+    if (!item || typeof item.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(item.date) ||
+        typeof item.text !== "string" || !item.text.trim() || !Number.isInteger(item.index) || item.index < 0) {
+      throw new Error("待办缺少有效日期、原文或序号");
+    }
+    const group = groups.get(item.date) ?? [];
+    group.push(item);
+    groups.set(item.date, group);
+  }
+  for (const [date, group] of groups) {
+    await editExistingDaily(config, guard, backend, date, (doc) => {
+      for (const input of group) {
+        const target = resolveTodo(doc, input);
+        if (target.meta.id !== input.id || target.text !== input.text || target.checked ||
+            target.meta.disposition !== input.disposition || isSuggested(target.text, target.meta) ||
+            !/^\s*[-*+]\s+\[ \]\s+/.test(doc.lines[target.lineIndex]!)) {
+          throw new Error(`${date} 的待办有变化，请刷新后重试`);
+        }
+        if (action === "done") doc.setTodoChecked(target.lineIndex, true, "manual");
+        else doc.setDisposition(target, action === "restore" ? undefined : action);
+      }
+    });
+  }
 }
 
 /** 对已存在的日记做定点编辑；不存在时报错。读-改-写期间被外部改动会自动基于最新内容重算。 */

@@ -18,7 +18,7 @@ import type {
   WritingConventionCategory,
   WritingConventionStatus,
 } from "../core/collaboration.js";
-import type { DailyNoteSnapshot } from "../core/daily.js";
+import type { BacklogAction, BacklogItem, DailyNoteSnapshot } from "../core/daily.js";
 
 const API_ROUTE = "api/obsidian-agent-kit";
 
@@ -101,6 +101,14 @@ export const oakClientApi = {
       force,
       refreshTemplates,
     });
+  },
+
+  getBacklog(date: string): Promise<{ items: BacklogItem[] }> {
+    return callOakAction("dailyBacklog", { date });
+  },
+
+  reviewBacklog(date: string, items: BacklogItem[], operation: BacklogAction): Promise<{ items: BacklogItem[] }> {
+    return callOakAction("dailyReviewBacklog", { date, items, operation });
   },
 
   toggleTodo(params: {

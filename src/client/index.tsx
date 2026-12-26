@@ -64,7 +64,7 @@ function RightSidebarTabTitle(): ReactNode {
 function PluginDetailConfigSurface(props: { view?: "summary" | "page" }): ReactNode {
   const currentSessionId = useCurrentDshSessionId();
   if (props?.view === "summary") {
-    return <span>可视化管理 Obsidian 知识库路径、今日待办接力、凌晨自动复盘与安全护栏配置</span>;
+    return <span>管理知识库、自动复盘和读写权限</span>;
   }
   return <ObsidianPanel mode="embedded" defaultTab="config" currentSessionId={currentSessionId} />;
 }
@@ -157,7 +157,7 @@ export function apply(ctx: ClientContextLike): void {
                 order: 26,
                 title: () => "Obsidian WorkOS",
                 description: () =>
-                  "查看与勾选今日待办、昨日完成速览、一键触发凌晨复盘及调整知识库护栏配置",
+                  "查看今日主线、勾选重点任务，处理当前会话或项目的待确认问题",
               },
             ],
           }),

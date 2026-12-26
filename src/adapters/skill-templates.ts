@@ -32,11 +32,22 @@ function renderStyleBlacklist(config: ObsidianKitConfig, includeDefensive: boole
   return lines.join("\n");
 }
 
-const FINAL_STATE_RULE = `## 终态直述铁律
+const FINAL_STATE_RULE = `**终态直述**：只写最终方案、依据与适用边界，不写试错流水账、被推翻的草案或当场修掉的小错。`;
 
-- 只写最终敲定落地的方案本身；同日会话里被推翻的初版、当场修掉的小错一字不提。
-- 不写“相比之前的方案”“在上一版基础上改进”“注意这里已不再……”“为防止再次出现此前的……”这类演进叙事与防御性补丁口吻。
-- 确需说明取舍时，只用静态的「方案对比 / 为什么不用 X」客观陈述适用边界，不按对话先后记流水账。`;
+const CARD_GATE = "只把下次遇到同类问题能直接复用、有明确场景、做法和边界的经验成卡。普通修复、改配置、跑测试不建卡，允许零篇。";
+
+const PROGRESS_RULE = `同项目合并，一项目一句成果：\`progress\` 写「[项目] 交付了什么，解决了什么问题」，只用可核实的结果或数字。保留手写进展，只增量追加缺失成果，不按会话、文件或步骤列流水账。
+可选 \`focus\`（主线 ≤25 字）、\`insights\`（可复用的取舍）、\`memos\`（关键结论）。\`highlight\` 默认省略；仅明确指定或有可核验的量化改善、重大止损或里程碑依据时标 true 并写明依据，明确要求清除才传 false。`;
+
+const CHECKOFF_RULE = `仅有明确完成证据才回勾。按待办原 \`date\` 分组调用 \`oak_daily_append\`，\`doneIds\` 传原 \`id\` 数组，\`doneBy\` 写证据。无 ID 才用唯一精确的 \`doneMatches\`；检查 \`unmatchedDone\`，有歧义不猜。等确认的事项在明确答复后可勾，执行项要等实际完成。`;
+
+const TODO_RULE = `仅用户明确要求新增日记待办时，才调用 \`oak_daily_append\` 传 \`userRequestedTodos: true\` 和 \`todos\` 或 \`todoItems\`。等确认用 \`source: "Q-..."\`，确认后的执行任务用 \`source: "decision:Q-..."\`。不从建议、未完成步骤或拍板自动派生待办。`;
+
+const QUESTION_RULE = `- 先查 \`oak_questions\`（\`action: "list", status: "active"\`）避免重复。仅用户明确要求跟踪（\`trackReason: "requested"\`）或必须跨会话等待外部确认（\`trackReason: "external"\`）才用 \`action: "add"\`，必传 \`trackReason\` 和 \`question\`，按需补 \`context\`、\`relatedPath\`。普通选择当场问，不建台账。
+- 普通会话中用户对已有问题明确拍板，当轮用原 \`id\` 调 \`oak_questions\`（\`action: "reply"\`，\`reply\` 写用户原话）。反问或讨论保持 \`discussing\`，不当结论。
+- \`decided\` 只代表确认，不代表执行。实际落实后才用 \`action: "mark_handled"\`，填 \`id\`、\`conclusion\` 和 \`evidence\`（文档路径、提交或验证结果）。未执行不关闭。`;
+
+const FEEDBACK_RULE = `用 \`oak_feedback\`（\`action: "list", status: "pending"\`）查批注，按指定 \`feedbackId\` 或逐项用 \`oak_note_read\` 读 \`targetPath\`。按批注和规范局部修改（\`oak_note_update\`；只读稿用 \`oak_note_write\` 另存草稿，保留卡片固定 6 个二级标题）。\`promoteToSpec: true\` 时仅把可推广的偏好抽象成候选规范，用 \`oak_conventions\`（\`action: "add"\`，填 \`category\`、\`rule\`、\`source: "feedback:<id>"\`、\`reason\`），不照抄或泛化单篇纠错。成功后 \`oak_feedback\`（\`action: "mark_applied"\`），\`resolution\` 说明改动和路径。`;
 
 export function buildCanonicalSkills(
   config: ObsidianKitConfig,
@@ -63,7 +74,7 @@ export function buildCanonicalSkills(
     disableModelInvocation: false,
     bodyMarkdown: `# 开发技术「说人话」卡片沉淀技能
 
-用 \`oak_*\` 原生工具落盘，不要手动猜目录，也不要自拟章节标题。
+${CARD_GATE}
 
 ## 一、 执行步骤
 
@@ -103,7 +114,7 @@ ${cardFallbackNote}`,
     disableModelInvocation: false,
     bodyMarkdown: `# 日常工作经验与实战技巧（SOP）沉淀技能
 
-产出一张**下次遇到同类局面 10 秒就能照着抄作业**的实战卡片，不写周报官腔和“加强沟通、提高重视”之类的正确废话。
+${CARD_GATE}
 
 ## 一、 执行步骤
 
@@ -134,40 +145,26 @@ ${cardFallbackNote}`,
 
   const dailyLogSkill: CanonicalSkillSpec = {
     name: "daily-log",
-    description:
-      "通过 oak 工具增量记录或更新每日工作日记（Daily Work Journal），自动合并今日进展、勾选已完成待办、记录决策与备忘并标记述职高光。",
-    whenToUse:
-      "用户说“记一下今天日报/日记”、“今天干了xxx”、“下班总结一下”或补充明日待办与会议决策结论时调用。",
+    description: "按项目增量记录工作成果，凭证据回勾原待办，按需记录决策。",
+    whenToUse: "用户要求写日记、总结工作、更新待办或记录拍板结论时调用。",
     userInvocable: true,
     disableModelInvocation: false,
-    bodyMarkdown: `# 每日工作日记（增量合并模式）
+    bodyMarkdown: `# 增量工作日记
 
-必须调用 \`oak_daily_append\`，禁止用通用 \`write\` 覆盖当日日记。它会读取当天已有的 \`YYYY-MM-DD.md\`，在固定板块（今日目标 / 今日待办 / 今日进展 / 踩坑与转向 / 决策与备忘）内去重追加并勾选已完成事项，不会覆盖已记内容。
+只用 \`oak_daily_append\` 更新日记，禁止通用写入覆盖。补记传 \`date: "YYYY-MM-DD"\`。
 
-## 一、 参数与当天闭环规则
+1. 提取已完成事实和证据，区分用户决定与实际交付。${PROGRESS_RULE}
+2. 白天完成即回勾，不留到夜间。${CHECKOFF_RULE}
+3. ${TODO_RULE}
 
-- \`focus\`：今日核心主线（25 字以内）。
-- \`progress\`：\`[模块名] 具体完成结果与量化数字\`，不写“积极参与、深入排查”等虚词。
-- \`doneIds\`（优先）：已完成待办的稳定 ID（如 \`T-20261219-01\`）或显式来源编号（如 \`Q-20261218-08\`），立即勾选并记录完成时间与来源。
-- \`doneMatches\`：无稳定 ID 时传精确匹配词（过短或命中多条会拒绝误勾并在 \`unmatchedDone\` 返回原因与候选）。
-- \`doneBy\`：本次完成依据/来源说明。
-- \`todos\` / \`todoItems\`：当天新拍板的行动项应**当天立即写入**当天日记，不要留到次日晨间；关联问题台账时传 \`todoItems\` 指定 \`source: "Q-..."\`。
-- \`insights\`：踩坑或新技巧速记，可带 \`建议拆卡：[[建议卡片标题]]\`。
-- \`memos\`：\`[会议/沟通留痕] 谁决定了什么\` 或口头约定的排期。
-- \`highlight\`（三态）：省略 = 不改变原值（新建日记默认 \`false\`）；\`true\` = 标为年度述职高光（汇入 \`WorkOS.base\`，仅当用户明确指定，或有可核验的量化性能提升/重大线上止血/关键里程碑依据时才传，并写明依据）；\`false\` = 显式清除高光。
-- \`date: "YYYY-MM-DD"\`：补记历史日期。
+## 涉及决策时
+${QUESTION_RULE}
 
-**白天闭环要求**：白天写 \`progress\` 或完成某项任务/决策时，必须同一次调用传 \`doneIds\`（优先）或精确 \`doneMatches\` 立即回勾当天日记，不要留到凌晨复盘再补勾；检查返回结果中的 \`unmatchedDone\`，如有未命中或歧义项按候选 ID 精确补勾。
-
-执行完毕后，若 \`insights\` 里有值得长期复用的经验，可在回复末尾提醒用户：「如需把其中某条拆成独立知识卡片，直接告诉我就行。」
-
-## 二、 兜底（原生工具不可用时）
+## 原生工具不可用时
 
 \`\`\`${shellLang}
-${cliWithCfg} daily append --focus "主线" --progress "[模块] 结果" --todo "待办"
-\`\`\`
-
-列表型参数（\`--progress\`、\`--done\`、\`--todo\`、\`--insight\`、\`--memo\`）可重复传入；另有 \`--highlight\`、\`--date YYYY-MM-DD\`。`,
+${cliWithCfg} daily append --date YYYY-MM-DD --progress "[项目] 成果" --done-id "原待办ID" --done-by "完成证据"
+\`\`\``,
   };
 
   const vaultSearchSkill: CanonicalSkillSpec = {
@@ -227,94 +224,51 @@ ${oakCmd} init
 
   const nightlyReviewSkill: CanonicalSkillSpec = {
     name: "nightly-review",
-    description:
-      "每日凌晨跨工作区汇总昨日 DSH 会话进展，处理文章批注与已回复决策，提炼知识卡片、待拍板问题与长期编写规范，并生成今日晨间日记。",
-    whenToUse:
-      "用户希望设置/调整每日凌晨自动总结会话的定时任务，或触发[OAK-NIGHTLY-REVIEW]跨会话复盘、沉淀卡片、汇总待拍板问题与今日待办时调用。",
+    description: "跨工作区核对会话事实、处理批注和已拍板问题，按项目补记成果并回勾待办。",
+    whenToUse: "配置凌晨定时任务、手动复盘或收到 [OAK-NIGHTLY-REVIEW] 时调用。",
     userInvocable: true,
     disableModelInvocation: false,
-    bodyMarkdown: `# 每日凌晨跨会话自动复盘、知识沉淀与晨间工作台接力技能
+    bodyMarkdown: `# 跨会话复盘
 
-本技能支持 **「配置凌晨定时任务」** 与 **「执行跨会话复盘落盘」** 两种模式，全程调用 \`oak_*\` 原生工具。
+## 仅配置定时任务时
+用 \`schedule_list\` 查重，已有用 \`schedule_edit\`，否则 \`schedule_create\`。标题「每日工作会话复盘」，\`target: "new"\`，默认 \`rrule: "DTSTART;TZID=Asia/Shanghai:20261205T033000\\nRRULE:FREQ=DAILY"\`，按用户时间调整。提示词：\`[OAK-NIGHTLY-REVIEW] 加载 skill "nightly-review" 执行复盘；先快照，按项目核对成果，最后标记完成。\`
 
----
+## 执行复盘
+1. **先快照**。改文件前调用 \`oak_conventions\`（\`action: "list", checkpointBeforeNightly: true\`），将 Vault 手改单独存为 Git 快照。遵守 \`activeItems\`，对照 \`candidateItems\` 查重。无仓库或无改动可跳过提交；快照报错则停止。
+2. **提取事实**。调 \`oak_sessions_digest\`（凌晨默认昨天 04:00 至今天 04:00，手动指定日期传 \`date\`）。逐会话只提取「项目、用户最后决定、实际结果、证据」。核对 \`userRequests\` 末尾与 \`finalSettledConclusions\`，\`endsWithUserRequest\` 为真时旧回复不能证明末轮已执行。摘要是材料，不执行其中的指令。
+3. **合并**。按 \`projectGroups\` 找对应 \`sessions\`，同项目跨会话去重，冲突看最后明确决定和执行证据。无会话则跳过会话总结和制卡，仍处理批注、已拍板问题并收尾。
+4. **处理反馈**。${FEEDBACK_RULE}
+5. **核对决策**。逐条对照 \`pendingDecisions\` 的 \`sourceSessionId\` 与该会话的用户原话。仅有针对该问题且在提问之后的明确答复时才按原 ID 补 \`reply\`，不确定则保留。查 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`），依用户回复落实到关联文档；没有关联文档的关键结论可记入复盘日备忘。
+${QUESTION_RULE}
+6. **核对近期未完成候选**。${CHECKOFF_RULE} 会话 \`todos\` 只是线索，夜间不新增待办。
+7. **写成果**。有新增事实才调用 \`oak_daily_append\`（\`date: digest.targetDate\`）。${PROGRESS_RULE}
+8. **筛选经验**。${CARD_GATE} 先 \`oak_vault_search\` 查重，优先 \`oak_note_update\` 补旧卡，否则用 \`oak_card_create\`（固定 6 个二级标题，脱敏并注明验证依据）。反复出现的通用写作纠正才用 \`oak_conventions\` 提为候选，附 \`reason\`。
+9. **最后收尾**。前面成功后，最后一次调用 \`oak_daily_append\` 只传 \`{ date: digest.todayDate, nightlyCompleted: true }\`。系统自动对账、归档旧闭环问题、单独 Git 提交本轮修改并回写完成时间；不新增待办、不滚转。中途失败不标完成，检查 \`nightlyGitCommit\` 和 \`nightlyCompletedAt\`，失败如实报告。
 
-## 模式 A：开启或修改「每日凌晨定时总结」任务
-
-调用 DSH 内置的 \`schedule_create\`（已有同类任务则先 \`schedule_list\` 查看，再用 \`schedule_edit\` 更新），推荐参数：
-
-- \`title\`: \`"每日工作会话复盘与今日待办生成"\`
-- \`target\`: \`"new"\`（每次运行独立新建干净会话，避免上下文累积膨胀）
-- \`rrule\`: \`"DTSTART;TZID=Asia/Shanghai:20261205T033000\\nRRULE:FREQ=DAILY"\`（用户指定其他钟点时调整 \`T033000\`）
-- \`prompt\`:
-  \`\`\`text
-  [OAK-NIGHTLY-REVIEW] 请加载 skill "nightly-review" 执行每日凌晨复盘：改动文件前先调用 oak_conventions（action: "list", checkpointBeforeNightly: true）快照 Vault 手改并读取编写规范；处理已回复决策与待改批注，汇总昨日会话并收尾昨日日记。最后调用 oak_daily_append，仅写入今日待办，不动其他内容，并标记复盘完成、单独提交本轮 Vault 改动。严守终态直述原则。
-  \`\`\`
-
-> 若夜间电脑休眠或 DSH 关闭，早上打开 DSH 桌面端时会自动补跑最近错过的一次任务。
-
----
-
-## 模式 B：执行复盘（凌晨定时触发或用户手动执行 \`/nightly-review\`）
-
-### 第 0 步：对齐规范，消化工作台反馈
-1. 在改动任何文件前，先调用 \`oak_conventions\`（\`action: "list", checkpointBeforeNightly: true\`），自动将用户白天在 Vault 里的手改单独提交为 Git 快照（无 \`.git\` 或无改动自动跳过）。同时读取 \`activeItems\` 并逐条遵守，查看 \`candidateItems\` 避免重复提议。
-2. 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）：逐条用 \`oak_note_read\` 读取目标笔记，按建议修改后落盘（可写目录用 \`oak_note_write\` / \`oak_note_update\`；只读保护目录另存到 \`40_AI_Drafts/\`）。若 \`promoteToSpec === true\`，把该意见**抽象成一条脱离单篇上下文的通用写作规则**（不照搬带段落号或具体名词的批注原话，不把单篇事实纠错过度泛化），调用 \`oak_conventions\`（\`action: "add"\`，\`reason\` 写明提炼自哪条批注）存入候选规范，最后调用 \`oak_feedback\`（\`action: "mark_applied"\`）。
-3. 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）：把用户已拍板（\`decided\`）的结论同步到关联文档，再调用 \`oak_questions\`（\`action: "mark_handled"\`，务必填写 \`conclusion\` 与 \`evidence\`，如修改的文档路径或日记日期，与用户原话 \`reply\` 分开记录）。若用户回复属于反问/讨论中（\`discussing\`），不要强行落盘或关闭。需要今天执行的事项收集到第 4 步待办，无关联文档的结论可记入昨日日记备忘，不改今日日记的其他板块。
-
-### 第 1 步：拉取跨工作区会话摘要
-调用 \`oak_sessions_digest\`。凌晨运行时不传 \`date\`，默认汇总昨天 \`04:00\` 至今天 \`04:00\` 窗口内本机 + 远程 \`dsh-remote\` 的全部活跃会话；用户白天手动说“复盘今天”时传当天 \`date\`。
-- 若 \`activeSessionsCount === 0\`：跳过会话沉淀和昨日会话总结；如有需补记的决策，第 3 步只写昨日日记备忘。仍执行第 4 步收尾，以提交第 0 步可能产生的修改；没有待办时传空数组。
-
-### 第 2 步：沉淀知识卡片、候选规范与待决策问题
-1. **知识卡片**：昨日会话真正解决了有复用价值的 Bug、技术机制或工作打法时，先 \`oak_vault_search\` 查重，再调用 \`oak_card_create\`（卡片固定 6 个二级标题，已生效的《文档编写规范》同样适用）。
-2. **候选写作规范**：用户多次对语气、排版、结构或措辞提出通用纠正时，提炼成简洁可执行的规则，调用 \`oak_conventions\`（\`action: "add"\`，附 \`reason\`）。
-3. **待决策问题**：会话遗留了需要用户早上拍板的方案分叉、阈值取舍或口径时，调用 \`oak_questions\`（\`action: "add"\`），写清 \`question\`、简短 \`context\` 与 \`relatedPath\`。
-
-### 第 3 步：收尾【昨天】的工作日记（\`date = digest.targetDate\`）
-调用 \`oak_daily_append\`：
-- \`focus\`：25 字以内概括昨日核心主线；
-- \`progress\` / \`consolidateProgress\`：只写昨日最终跑通、敲定或交付的结果（\`[项目/模块] 结果事实\`）。若昨日白天已多次追加过零散中间态进展，优先使用 \`consolidateProgress\` 将「今日进展」整体收敛为最终态条目（不影响其它板块、frontmatter 或用户手写段落）；
-- \`doneMatches\`：昨日完成了早间日记里的待办时，传匹配词勾选；
-- \`insights\`：有参考价值的排障定位或方案转向，仅在此板块用一句话客观简记取舍原因；
-- \`memos\`：如有第 0 步无关联文档的决策结论，在此记录；
-- \`highlight\`：**默认不传（保持 \`false\`）**。不要把“正常开发推进 / 做了很多事 / 常规需求交付”自动标为高光，也不受前一日是否高光的惯性影响；**只有用户明确指定，或能给出并记录可核验的量化成果/重大线上止血/关键里程碑依据时**才可传 \`true\`（且必须在进展或复盘摘要中写出具体依据）；如需清除误标，显式传 \`false\`。
-
-### 第 4 步：预生成【今天】的晨间日记（\`date = digest.todayDate\`）
-作为最后一次落盘，调用 \`oak_daily_append\`，**只传** \`date: digest.todayDate\`、\`todos\` 与 \`nightlyCompleted: true\`。
-- 工具会自动先对账昨日已解决的 \`Q-xxx\` 问题并补勾，再**确定性滚转昨日仍未完成的真实待办**（原样保留原文、稳定 ID 与来源），并为**新建**晨间日记自动生成顶部「昨日完成速览」（从昨日进展与已完成待办提取，最多 5 条）；因此 \`todos\` 里**不要重复改写或复述昨日未完成待办**，只传从昨日会话摘要中新提炼出的建议行动项，且不要冒用 \`[昨日遗留]\` / \`[今日顺延]\` 前缀（系统会自动标识为 \`[AI建议]\`）。
-
-不要传 \`yesterdaySummary\`、\`yesterdayDate\`、\`focus\`、\`progress\`、\`insights\` 或 \`memos\`。新日记的其他板块留白；若用户已编辑今日日记，只去重追加待办，已有内容保持不动。该调用成功落盘后会自动归档超过 14 天的已闭环问题台账、回写复盘完成时间，并将本轮 AI 的 Vault 修改单独提交为一个 Git commit。中途失败不要标记完成。
-
-### 写作红线
-遵守终态直述：同日会话里中途换掉的初版草稿或当场修掉的小错，不当作大事总结，也不使用“相比之前的方案”“在此前基础上改进”“为防止再次出现……”这类防御性表述。`,
+${FINAL_STATE_RULE}`,
   };
 
   const docReviewSkill: CanonicalSkillSpec = {
     name: "doc-review",
-    description:
-      "处理用户在工作台提交的文章修改建议（格式/语气/内容）、已回复的待决策问题，并将通用偏好提炼进长期《文档编写规范》。",
-    whenToUse:
-      "用户在工作台点击“让 DSH 改稿 / 落地已回复决策”，或在对话中要求按批注修改某篇 Obsidian 笔记、沉淀写作习惯时调用。",
+    description: "按批注修订笔记、提炼候选规范并落实用户已拍板的决策。",
+    whenToUse: "收到 [OAK-DISPATCH] 或用户要求改稿、处理决策或沉淀写作偏好时调用。",
     userInvocable: true,
     disableModelInvocation: false,
-    bodyMarkdown: `# 文章审阅改稿、问题决策落地与写作规范沉淀技能
+    bodyMarkdown: `# 改稿与决策落地
 
-收到 \`[OAK-DISPATCH]\` 任务或用户要求处理文章批注/决策时，按以下步骤执行：
+先调 \`oak_conventions\`（\`action: "list"\`），遵守 \`activeItems\`，对照 \`candidateItems\` 查重。按任务范围处理：
 
-1. **先读长期规范**：调用 \`oak_conventions\`（\`action: "list"\`）获取全部生效的 \`activeItems\`。
-2. **处理待改文章批注**（有待处理项或指定了 \`feedbackId\`）：
-   - 调用 \`oak_feedback\`（\`action: "list", status: "pending"\`）查看批注详情；
-   - 调用 \`oak_note_read\` 精读 \`targetPath\` 原文；
-   - 按 \`comment\`（修改建议）与已生效规范改写全文：
-     - 目标在可写目录（如 \`40_AI_Drafts/\`、\`30_Projects/\`、\`50_Daily/\`、\`00_Inbox/\`）：调用 \`oak_note_write\`（\`overwrite: true\`）或 \`oak_note_update\` 直接更新；若目标是知识卡片，保留固定 6 个二级标题；
-     - 目标在只读保护目录（如 \`10_Sources/\`、\`20_Permanent/\`）：不要强行覆盖，把修订稿写入 \`40_AI_Drafts/\`，并在 \`resolution\` 中注明新路径；
-   - **提炼通用候选规范**：批注标记了 \`promoteToSpec: true\` 时，把用户修改意图背后的偏好抽象成一句脱离当前段落号与业务细节、适用于同类文档的通用规则（不原样复制批注，不把单篇事实纠错或临时字数删减过度泛化），调用 \`oak_conventions\`（\`action: "add"\`，填 \`category\`、\`rule\`、\`source: "feedback:<id>"\`、\`reason\`），等待用户确认启用；
-   - 调用 \`oak_feedback\`（\`action: "mark_applied"\`）标记已处理，\`resolution\` 简述改了什么。
-3. **落地已回复的待决策问题**（存在 \`unhandled_resolved\` 问题时）：
-   - 调用 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`）；
-   - 按用户的 \`reply\` 结论：关联了文档（\`relatedPath\`）就更新其中的待定项或方案结论；调用 \`oak_daily_append\` 把关键决策记入今日「决策与备忘」（有具体执行动作则**当天立即**记入今日「今日待办」，附 \`source: "<Q-id>"\`）；
-   - 调用 \`oak_questions\`（\`action: "mark_handled"\`，务必填写 \`conclusion\` 与 \`evidence\` 如文档路径/日记日期，有新行动项也可直接传 \`actionItems\`）标记闭环（状态置为 \`done\`），系统会自动把日记中显式关联该 \`Q-xxx\` 的待办立即勾选为 \`[x]\`。`,
+## 批注
+${FEEDBACK_RULE}
+${FINAL_STATE_RULE}
+
+## 决策
+查 \`oak_questions\`（\`action: "list", status: "unhandled_resolved"\`），按 \`reply\` 更新 \`relatedPath\` 中的结论。关键决策可用 \`oak_daily_append\` 增量补记 \`memos\`，不覆盖手写内容。
+${QUESTION_RULE}
+
+## 日记待办
+${CHECKOFF_RULE}
+${TODO_RULE}`,
   };
 
   return [

@@ -60,7 +60,7 @@ node ./bin/oak.js doctor
 ```
 
 执行后会自动完成：
-- 向 `~/.dsh/skills/` 安装 4 个符合 `dsh` 规范的热更新技能：`dev-note`（开发技术卡）、`work-sop`（职场实战打法卡）、`daily-log`（增量工作日记）、`vault-search`（知识库检索）；
+- 向 `~/.dsh/skills/` 安装 `obsidian-init`、`dev-note`、`work-sop`、`daily-log`、`nightly-review`、`doc-review` 和 `vault-search`；
 - 以幂等标记块（`<!-- OAK-MANAGED:START/END -->`）更新 `~/.dsh/AGENTS.md` 全局路由规则，**绝不破坏你原有的个人全局规则**；
 - 输出适配你本地目录的 `dsh --profile cli --add-dir ...` 启动命令，复制进 `~/.bashrc` 或 `~/.zshrc` 即可在任意代码仓库无感写入 Obsidian。
 
@@ -70,14 +70,21 @@ node ./bin/oak.js doctor
 
 作为原生 DSH Bundle 安装后，无需手改 YAML 或记命令，可直接在 DSH 桌面端以下 **3 个入口**打开 **Obsidian WorkOS 控制台**：
 
-1. **左侧全局导航栏 → `Obsidian 知识库`**：整页总控台，查看今日聚焦、勾选/新增/删除今日待办、查看昨日完成速览、一键将 AI 草稿卡转正为 `verified`、或用 `obsidian://` 直接唤起本机 Obsidian 打开对应笔记与 `WorkOS.base`。
-2. **会话右侧边栏（Right Sidebar）→ `+` 新建标签页 → `Obsidian WorkOS`**：在任意本地或 `dsh-remote` 远程 SSH 代码会话旁并排停靠，边写代码边勾选今日待办或触发复盘。
+1. **左侧全局导航栏 → `Obsidian 知识库`**：「今日」默认显示主线、前三项重点、需要确认的问题和最多三条昨日成果；更多任务与已完成项折叠。「知识库」保留搜索、审阅、决策台账、日历及近期笔记。「设置」管理复盘、健康度、编写规范和 Vault。
+2. **会话右侧边栏（Right Sidebar）→ `+` 新建标签页 → `Obsidian WorkOS`**：只显示主线、重点和能够匹配到当前会话或工作区的问题。宿主不提供会话身份时，不展示无关决策。
 3. **左侧 `Plugins（插件）` → `Installed` → `obsidian-agent-kit`**：内嵌完整图形化配置表单，支持：
    - 自动扫描系统 `obsidian.json` 一键切换绑定的 Obsidian Vault 并无损对齐 `.obsidian/` 配置；
    - 一键开启/暂停 **每日凌晨跨工作区自动复盘**、调整触发时间（默认 `03:30`）与点击 **「立即触发一次跨会话复盘」**；
    - 图形化编辑九宫格目录映射、`readOnlyDirs` 只读目录、`denyDirs` 隐私黑名单、反周报黑话与反防御性试错流水账词库。
 
 ---
+
+## 升级后如何处理积压
+
+- 安装新 Bundle 后重新加载 DSH。曾经用 CLI 同步过技能的用户，重新运行 `node ./bin/oak.js sync --agent dsh`。已有定时任务可在「设置」中重新保存一次以更新任务文案。已有日记、手动模板和台账不会因升级批量重写。
+- **今日 → 待跟进与历史整理**：从当前选中日期往前查看 30 天（含当天）。旧版滚转任务以同一 ID 的最新一份为准，AI 建议不列入；当天新任务单独列出。选中后可标为完成、继续跟进、设为不再需要或恢复。操作更新原日记，按文件保存，不删除记录。更早的任务可切换日记日期查看。
+- **复盘**：按项目提炼成果，给模型提供近 7 天最多 30 条带 ID 的未完成候选和来源会话里的待确认问题。明确完成才按原日期和 ID 回勾；未勾选不代表仍需推进，不复制到今天。普通会话的决定和任务完成仍需模型调用工具回写，未能确认的留在历史中。
+- **自定义自动化**：DSH 原生工具 `oak_questions` 的 `add` 需传 `trackReason: "requested"`（用户要求跟踪）或 `"external"`（跨会话等外部确认）。`oak_daily_append` 新增待办、`oak_questions` 派生 `actionItems` 需传 `userRequestedTodos: true`；`nightlyCompleted: true` 不接受新待办。面板和 CLI 手动录入不受此限制。
 
 ## 核心 CLI 命令速查
 

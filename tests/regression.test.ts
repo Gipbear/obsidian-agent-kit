@@ -22,6 +22,7 @@ import {
   inspectDailyNote,
   inspectVaultHealth,
   isQuestionBackReply,
+  listDailyBacklog,
   listQuestions,
   loadConfig,
   modifyNote,
@@ -31,6 +32,7 @@ import {
   patchMarkdownFrontmatter,
   removeDailyTodo,
   renderPromptConventionsBlock,
+  reviewDailyBacklog,
   saveStructuredCard,
   scaffoldVaultDirectories,
   searchVaultNotes,
@@ -682,7 +684,7 @@ describe("daily todo closed-loop, stable IDs, deterministic rollover and reconci
     expect(snap.todos[1]?.checked).toBe(false);
   });
 
-  it("deterministically rolls over only yesterday's unfinished todos with stable IDs, reconciles resolved Q-xxx, and isolates AI suggestions", async () => {
+  it("reconciles yesterday's confirmations without copying tasks or adding model suggestions", async () => {
     const { config, guard, backend } = makeVault();
     const yesterday = "2026-12-18";
     const today = "2026-12-19";
@@ -722,9 +724,9 @@ describe("daily todo closed-loop, stable IDs, deterministic rollover and reconci
 
     expect(morning.reconcileSummary).toMatchObject({
       reconciledDate: yesterday,
-      carriedOverCount: 3,
-      skippedDuplicateCount: 1,
-      aiSuggestedCount: 1,
+      carriedOverCount: 0,
+      aiSuggestedCount: 0,
+      ignoredSuggestionCount: 2,
     });
     expect(morning.reconcileSummary?.reconciledDone).toHaveLength(1);
     expect(morning.reconcileSummary?.reconciledDone[0]?.questionId).toBe(resolvedQ.item.id);
@@ -734,20 +736,57 @@ describe("daily todo closed-loop, stable IDs, deterministic rollover and reconci
     expect(ySnap.todos[0]?.checked).toBe(true);
     expect(ySnap.todos[0]?.doneBy).toBe(`nightly-reconcile:${resolvedQ.item.id}`);
 
-    // Today's note has ONLY the 3 real unfinished items with unchanged IDs & verbatim text + 1 labeled [AI建议]
     const tSnap = await inspectDailyNote(config, guard, backend, today);
-    expect(tSnap.todos).toHaveLength(4);
-    expect(tSnap.todos.slice(0, 3).map((t) => ({ id: t.id, text: t.text, origin: t.origin }))).toEqual([
-      { id: seeded.addedTodos[1]!.id, text: "补齐热力图周一对齐单测", origin: "carryover" },
-      { id: seeded.addedTodos[2]!.id, text: "验证 DSH 桌面端重启自动加载", origin: "carryover" },
-      { id: seeded.addedTodos[3]!.id, text: "整理本周研发周报数据", origin: "carryover" },
-    ]);
-    expect(tSnap.todos[3]).toMatchObject({
-      text: "[AI建议] 清理个人 Wiki 两张临时 PNG",
-      source: "nightly-ai",
-      origin: "ai-suggested",
-      checked: false,
+    expect(tSnap.todos).toEqual([]);
+    const backlog = await listDailyBacklog(config, guard, backend, today);
+    expect(backlog.map((t) => t.id)).toEqual(seeded.addedTodos.slice(1, 4).map((t) => t.id));
+    expect(backlog.every((t) => t.date === yesterday)).toBe(true);
+  });
+
+  it("reviews the latest legacy copies in place, with reversible dismissal and no AI or stale updates", async () => {
+    const { config, guard, backend } = makeVault();
+    const date = "2026-12-18";
+    const original = await appendDailyLog(config, guard, backend, { date, todos: ["已交付", "等反馈", "取消发布"] });
+    const next = "2026-12-19";
+    await appendDailyLog(config, guard, backend, {
+      date: next,
+      todoItems: [
+        { ...original.addedTodos[0]!, origin: "carryover" },
+        { text: "[昨日遗留] [AI建议] 优化文案", origin: "carryover" },
+      ],
     });
+    const list = () => listDailyBacklog(config, guard, backend, next);
+    const tasks = await list();
+    expect(tasks.map((t) => t.text)).toEqual(["已交付", "等反馈", "取消发布"]);
+    expect(tasks[0]?.date).toBe(next);
+    await expect(reviewDailyBacklog(config, guard, backend, [
+      tasks[1]!, { ...tasks[2]!, text: "过期内容" },
+    ], "done")).rejects.toThrow(/刷新/);
+    expect(await list()).toEqual(tasks);
+    await reviewDailyBacklog(config, guard, backend, tasks.slice(0, 2), "done");
+    await reviewDailyBacklog(config, guard, backend, [tasks[2]!], "dismissed");
+    expect(await list()).toEqual([]);
+    const hidden = await listDailyBacklog(config, guard, backend, next, { includeDismissed: true });
+    expect(hidden).toMatchObject([{ text: "取消发布", checked: false, disposition: "dismissed" }]);
+    await reviewDailyBacklog(config, guard, backend, hidden, "restore");
+    await reviewDailyBacklog(config, guard, backend, await list(), "followup");
+    expect(await list()).toMatchObject([{ text: "取消发布", disposition: "followup" }]);
+    expect((await inspectDailyNote(config, guard, backend, date)).todos[1]?.checked).toBe(true);
+  });
+
+  it("does not close execution work when the decision is made or mass-complete by a generic source", async () => {
+    const { config, guard, backend } = makeVault();
+    const date = "2026-12-18";
+    const q = await addQuestion(config, guard, backend, { question: "灰度范围？" });
+    await appendQuestionTodoToDaily(config, guard, backend, q.item, date);
+    await syncQuestionCompletionToDaily(config, guard, backend, q.item, {
+      todayDate: date, actionItems: [`执行灰度 (${q.item.id})`],
+    });
+    await syncQuestionCompletionToDaily(config, guard, backend, q.item, { todayDate: date });
+    await appendDailyLog(config, guard, backend, {
+      date, todoItems: [{ text: "部署完成后验收", source: "manual" }], doneIds: ["manual"],
+    });
+    expect((await inspectDailyNote(config, guard, backend, date)).todos.map((t) => t.checked)).toEqual([true, false, false]);
   });
 
   it("treats daily highlight as tri-state (default false, omitted preserves, explicit false clears, panel toggle works)", async () => {
@@ -1156,12 +1195,13 @@ describe("batch B: 5-state question ledger, archival, custom section preservatio
     expect(morning.createdNew).toBe(true);
     const mContent = fs.readFileSync(path.join(vaultDir, "50_Daily/2026-12-19.md"), "utf8");
     expect(mContent).toContain("> [!summary] 昨日完成速览（[[2026-12-18|查看昨日完整日记]]）\n> - ");
-    expect(mContent).toContain("[OAK] 完成 5 态问题台账与 14 天自动归档");
+    expect(mContent).not.toContain("[OAK] 完成 5 态问题台账与 14 天自动归档");
+    expect(mContent).toContain("[OAK] 支持 consolidateProgress 与自动昨日速览");
     expect(mContent).toContain("补齐回归测试");
-    expect(mContent).toContain("发布 v0.10.0");
-    expect(mContent).toContain("[AI建议] 检查夜间 Git 提交");
+    expect(mContent).not.toContain("发布 v0.10.0");
+    expect(mContent).not.toContain("检查夜间 Git 提交");
     const morningSnap = await inspectDailyNote(config, guard, backend, "2026-12-19");
-    expect(morningSnap.yesterdaySummary).toContain("[OAK] 完成 5 态问题台账与 14 天自动归档");
+    expect(morningSnap.yesterdaySummary).toContain("[OAK] 支持 consolidateProgress 与自动昨日速览");
     expect(morningSnap.yesterdaySummary).toContain("补齐回归测试");
   });
 });
